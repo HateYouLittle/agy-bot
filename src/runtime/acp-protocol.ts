@@ -109,6 +109,9 @@ export type AcpStreamEvent =
       kind?: string;
       status: string;
       rawInput?: Record<string, unknown>;
+      locations?: Array<{ path?: string; line?: number }>;
+      content?: unknown;
+      rawOutput?: unknown;
     }
   | {
       type: 'tool_call_update';
@@ -117,7 +120,10 @@ export type AcpStreamEvent =
       title?: string;
       kind?: string;
       status?: string;
+      rawInput?: Record<string, unknown>;
+      locations?: Array<{ path?: string; line?: number }>;
       content?: unknown;
+      rawOutput?: unknown;
     }
   | { type: 'config_options_update'; sessionId: string; configOptions: AcpConfigOption[] }
   | { type: 'mode_update'; sessionId: string; currentModeId: string }

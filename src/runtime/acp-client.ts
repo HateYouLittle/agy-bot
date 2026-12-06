@@ -362,6 +362,11 @@ export class AcpClient extends EventEmitter {
           update.rawInput && typeof update.rawInput === 'object'
             ? (update.rawInput as Record<string, unknown>)
             : undefined,
+        locations: Array.isArray(update.locations)
+          ? (update.locations as Array<{ path?: string; line?: number }>)
+          : undefined,
+        content: update.content,
+        rawOutput: update.rawOutput,
       });
       return;
     }
@@ -374,7 +379,15 @@ export class AcpClient extends EventEmitter {
         title: typeof update.title === 'string' ? update.title : undefined,
         kind: typeof update.kind === 'string' ? update.kind : undefined,
         status: typeof update.status === 'string' ? update.status : undefined,
+        rawInput:
+          update.rawInput && typeof update.rawInput === 'object'
+            ? (update.rawInput as Record<string, unknown>)
+            : undefined,
+        locations: Array.isArray(update.locations)
+          ? (update.locations as Array<{ path?: string; line?: number }>)
+          : undefined,
         content: update.content,
+        rawOutput: update.rawOutput,
       });
       return;
     }

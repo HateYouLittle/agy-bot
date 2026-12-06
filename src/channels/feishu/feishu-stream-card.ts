@@ -1,5 +1,10 @@
 import type * as lark from '@larksuiteoapi/node-sdk';
-import type { ChannelStreamHandle, DeliveryTarget, StreamOptions } from '../../semantic/types.js';
+import type {
+  ChannelStreamHandle,
+  DeliveryTarget,
+  ProgressEvent,
+  StreamOptions,
+} from '../../semantic/types.js';
 import type { FeishuProgressReporter } from './feishu-progress.js';
 
 export const STREAM_ELEMENT_ID = 'stream_md';
@@ -216,11 +221,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     return card;
   }
 
-  async pushProgress(event: {
-    kind: 'thought' | 'tool_start' | 'tool_end';
-    title: string;
-    detail?: string;
-  }): Promise<void> {
+  async pushProgress(event: ProgressEvent): Promise<void> {
     if (this.progress) {
       await this.progress.push(event);
     }

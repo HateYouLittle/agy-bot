@@ -50,10 +50,19 @@ export interface StreamOptions {
   onReplyThreadId?: (threadId: string | null) => Promise<void> | void;
 }
 
+export interface ProgressEvent {
+  kind: 'thought' | 'tool_start' | 'tool_end';
+  title: string;
+  detail?: string;
+  toolCallId?: string;
+  toolKind?: string;
+  isError?: boolean;
+}
+
 export interface ChannelStreamHandle {
   readonly messageId: string;
   setContent(content: string, opts?: { transient?: boolean; final?: boolean }): Promise<void>;
-  pushProgress?(event: { kind: 'thought' | 'tool_start' | 'tool_end'; title: string; detail?: string }): Promise<void>;
+  pushProgress?(event: ProgressEvent): Promise<void>;
   rotate(): Promise<void>;
   interactionPresented(): void;
   finish(finalContent: string): Promise<{ providerMessageIds: string[] }>;

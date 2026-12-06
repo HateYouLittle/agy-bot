@@ -49,6 +49,91 @@ export interface TurnCompletedHookPayload {
   assistantText: string;
 }
 
+function truncateProgressText(text: string, maxChars = 1500): string {
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
+}
+
+export function formatToolInput(
+  rawInput?: Record<string, unknown>,
+  locations?: Array<{ path?: string; line?: number }>,
+): string {
+  if (rawInput && Object.keys(rawInput).length > 0) {
+    try {
+      return truncateProgressText(JSON.stringify(rawInput, null, 2));
+    } catch {
+      // fallback to locations if rawInput cannot be serialized
+    }
+  }
+  if (locations && locations.length > 0) {
+    const locText = locations
+      .map((loc) => (loc.path ? (loc.line !== undefined ? `${loc.path}:${loc.line}` : loc.path) : ''))
+      .filter(Boolean)
+      .join('\n');
+    if (locText) return truncateProgressText(locText);
+  }
+  return '';
+}
+
+function formatContentItem(item: unknown): string {
+  if (typeof item === 'string') return item;
+  if (!item || typeof item !== 'object') return '';
+  const block = item as Record<string, unknown>;
+  if (block.type === 'text' && typeof block.text === 'string') {
+    return block.text;
+  }
+  if (block.type === 'content' && block.content && typeof block.content === 'object') {
+    const nested = block.content as Record<string, unknown>;
+    if (nested.type === 'text' && typeof nested.text === 'string') {
+      return nested.text;
+    }
+    return formatContentItem(nested);
+  }
+  if (block.type === 'diff') {
+    const filePath = typeof block.path === 'string' ? block.path : 'file';
+    const body =
+      typeof block.newText === 'string'
+        ? block.newText
+        : typeof block.oldText === 'string'
+          ? block.oldText
+          : '';
+    return body ? `[diff] ${filePath}\n${body}` : `[diff] ${filePath}`;
+  }
+  if (block.type === 'terminal' && typeof block.terminalId === 'string') {
+    return `[terminal:${block.terminalId}]`;
+  }
+  try {
+    return JSON.stringify(block, null, 2);
+  } catch {
+    return String(item);
+  }
+}
+
+export function extractToolResultText(content?: unknown, rawOutput?: unknown): string {
+  if (Array.isArray(content)) {
+    const joined = content.map(formatContentItem).filter(Boolean).join('\n').trim();
+    if (joined) return truncateProgressText(joined);
+  } else if (content !== undefined && content !== null) {
+    const formatted = formatContentItem(content).trim();
+    if (formatted) return truncateProgressText(formatted);
+  }
+
+  if (typeof rawOutput === 'string') {
+    const trimmed = rawOutput.trim();
+    if (trimmed) return truncateProgressText(trimmed);
+  } else if (rawOutput !== undefined && rawOutput !== null) {
+    try {
+      const json = JSON.stringify(rawOutput, null, 2);
+      if (json && json !== '{}' && json !== '[]') {
+        return truncateProgressText(json);
+      }
+    } catch {
+      const str = String(rawOutput).trim();
+      if (str) return truncateProgressText(str);
+    }
+  }
+  return '';
+}
+
 export interface TurnCoordinatorOptions {
   customHome?: string;
   runtimePool: BotRuntimePool;
@@ -475,6 +560,10 @@ export class TurnCoordinator {
 
     let fullText = '';
     const toolSummaries: string[] = [];
+    const toolStates = new Map<
+      string,
+      { title: string; kind?: string; argsText: string; outputText: string; ended: boolean }
+    >();
 
     const onUpdate = (evt: AcpStreamEvent) => {
       if (evt.sessionId !== sessionId) return;
@@ -485,21 +574,94 @@ export class TurnCoordinator {
         void stream.pushProgress?.({ kind: 'thought', title: '思考中', detail: evt.text });
       } else if (evt.type === 'tool_call') {
         sessionCtx.toolCallCount += 1;
+        const toolCallId = evt.toolCallId.trim() || `tool_${sessionCtx.toolCallCount}`;
+        const argsText = formatToolInput(evt.rawInput, evt.locations);
+        const outputText = extractToolResultText(evt.content, evt.rawOutput);
+        const isTerminal = evt.status === 'completed' || evt.status === 'failed';
+
+        toolStates.set(toolCallId, {
+          title: evt.title,
+          kind: evt.kind,
+          argsText,
+          outputText,
+          ended: isTerminal,
+        });
         toolSummaries.push(`${evt.title} (${evt.status})`);
         void stream.pushProgress?.({
           kind: 'tool_start',
+          toolCallId,
           title: evt.title,
-          detail: evt.rawInput ? JSON.stringify(evt.rawInput).slice(0, 300) : undefined,
+          toolKind: evt.kind,
+          detail: argsText || undefined,
         });
+        if (isTerminal) {
+          void stream.pushProgress?.({
+            kind: 'tool_end',
+            toolCallId,
+            title: evt.title,
+            toolKind: evt.kind,
+            isError: evt.status === 'failed',
+            detail:
+              outputText ||
+              (argsText
+                ? `参数:\n${argsText}\n\n状态: ${evt.status}`
+                : evt.status === 'failed'
+                  ? '执行失败'
+                  : '执行完成（无返回输出）'),
+          });
+        }
         if (!fullText) {
           void stream.setContent(`🔧 正在调用工具：\`${evt.title}\`…`, { transient: true });
         }
       } else if (evt.type === 'tool_call_update') {
-        if (evt.status === 'completed' || evt.status === 'failed') {
+        const toolCallId =
+          evt.toolCallId.trim() ||
+          Array.from(toolStates.keys()).at(-1) ||
+          `tool_${Math.max(1, sessionCtx.toolCallCount)}`;
+        const nextArgs = formatToolInput(evt.rawInput, evt.locations);
+        const nextOutput = extractToolResultText(evt.content, evt.rawOutput);
+        let state = toolStates.get(toolCallId);
+
+        if (!state) {
+          sessionCtx.toolCallCount += 1;
+          state = {
+            title: evt.title ?? 'tool',
+            kind: evt.kind,
+            argsText: nextArgs,
+            outputText: nextOutput,
+            ended: false,
+          };
+          toolStates.set(toolCallId, state);
+          void stream.pushProgress?.({
+            kind: 'tool_start',
+            toolCallId,
+            title: state.title,
+            toolKind: state.kind,
+            detail: state.argsText || undefined,
+          });
+        } else {
+          if (evt.title && evt.title !== 'tool') state.title = evt.title;
+          if (evt.kind) state.kind = evt.kind;
+          if (nextArgs) state.argsText = nextArgs;
+          if (nextOutput) state.outputText = nextOutput;
+        }
+
+        if ((evt.status === 'completed' || evt.status === 'failed') && !state.ended) {
+          state.ended = true;
+          const detail =
+            state.outputText ||
+            (state.argsText
+              ? `参数:\n${state.argsText}\n\n状态: ${evt.status}`
+              : evt.status === 'failed'
+                ? '执行失败'
+                : '执行完成（无返回输出）');
           void stream.pushProgress?.({
             kind: 'tool_end',
-            title: evt.title ?? 'tool',
-            detail: evt.status,
+            toolCallId,
+            title: state.title,
+            toolKind: state.kind,
+            isError: evt.status === 'failed',
+            detail,
           });
         }
       }
