@@ -306,6 +306,21 @@ export class CommandRouter {
       case 'status': {
         const bot = new BotRegistry(this.deps.customHome).getBot(botId);
         const sess = this.deps.sessionStore.getSession(botId, target.chatKey);
+        const liveOpts = this.getCachedConfigOptions(target.chatKey);
+        const modelVal =
+          liveOpts.find((o) => o.id === 'model')?.currentValue ??
+          sess?.model ??
+          bot.runtime.defaultModel ??
+          'default';
+        const effortVal =
+          liveOpts.find((o) => o.id === 'thought_level')?.currentValue ??
+          sess?.effort ??
+          bot.runtime.defaultEffort ??
+          'default';
+        const modeVal =
+          liveOpts.find((o) => o.id === 'mode')?.currentValue ??
+          sess?.mode ??
+          bot.runtime.defaultMode;
         const store = this.deps.sessionStore.getStore(botId);
         const memCount = store.listMemoryNotes().length;
         const pendingProps = store.listProposals('pending').length;
@@ -315,7 +330,7 @@ export class CommandRouter {
           `- **Bot**: ${bot.name} (\`${bot.id}\`)`,
           `- **渠道状态**: ${adapter.type} (${statusInfo.state})`,
           `- **当前会话**: ${sess ? `\`${sess.agySessionId}\`` : '_未创建_'}`,
-          `- **模型 / 推理 / 模式**: \`${sess?.model ?? bot.runtime.defaultModel ?? 'default'}\` / \`${sess?.effort ?? bot.runtime.defaultEffort ?? 'default'}\` / \`${sess?.mode ?? bot.runtime.defaultMode}\``,
+          `- **模型 / 推理 / 模式**: \`${modelVal}\` / \`${effortVal}\` / \`${modeVal}\``,
           `- **审批策略**: \`${bot.runtime.approvalPolicy}\`（\`smart\` 智能放行读操作 / \`turbo\` 零审批 / \`strict\` 逐项审批）`,
           `- **任务状态**: ${busy ? '⏳ 执行中' : '🟢 空闲'}（排队 ${this.deps.dispatcher.queueDepth(target.chatKey)}）`,
           `- **长期记忆**: ${memCount} 条`,
@@ -434,8 +449,10 @@ export class CommandRouter {
       const updated = await client.setConfigOption(sessionId, configId, action.selectedOption);
       const nextOpts = updated.configOptions ?? configOptions;
       this.cacheConfigOptions(target.chatKey, nextOpts);
-      this.persistConfigSelection(botId, target, configId, action.selectedOption);
-      return `✅ 已切换 ${configId} → ${action.selectedOption}（已保存为 Bot 默认）`;
+      const effectiveValue =
+        nextOpts.find((o) => o.id === configId)?.currentValue ?? action.selectedOption;
+      this.persistConfigSelection(botId, target, configId, effectiveValue);
+      return `✅ 已切换 ${configId} → ${effectiveValue}（已保存为 Bot 默认）`;
     }
 
     if (act === 'menu_set_approval' && action.selectedOption) {
@@ -500,13 +517,16 @@ export class CommandRouter {
 
     const client = await this.deps.runtimePool.getClient(botId);
     const res = await client.setConfigOption(sessionId, configId, chosen.value);
+    const nextOpts = res.configOptions ?? allOpts;
     if (res.configOptions) {
       this.cacheConfigOptions(target.chatKey, res.configOptions);
     }
-    this.persistConfigSelection(botId, target, configId, chosen.value);
+    const effectiveValue =
+      nextOpts.find((o) => o.id === configId)?.currentValue ?? chosen.value;
+    this.persistConfigSelection(botId, target, configId, effectiveValue);
     await adapter.sendText(
       target,
-      `✅ 已将 **${opt.name}** 切换为 \`${chosen.value}\` (${chosen.name})，并已保存为当前 Bot 的默认配置（后续 \`/new\` 新会话自动生效）。`,
+      `✅ 已将 **${opt.name}** 切换为 \`${effectiveValue}\` (${chosen.name})，并已保存为当前 Bot 的默认配置（后续 \`/new\` 新会话自动生效）。`,
     );
   }
 

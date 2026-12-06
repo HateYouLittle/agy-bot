@@ -134,6 +134,45 @@ export function extractToolResultText(content?: unknown, rawOutput?: unknown): s
   return '';
 }
 
+export function readLiveConfigValue(
+  configOptions: AcpConfigOption[],
+  id: string,
+): string | undefined {
+  return configOptions.find((o) => o.id === id)?.currentValue;
+}
+
+/**
+ * Replays desired runtime defaults onto a newly created or reloaded ACP session when the live
+ * ACP `configOptions` differ, keeping ACP state aligned with persisted bot/session settings.
+ */
+export async function applySessionRuntimeConfig(
+  client: Pick<AcpClient, 'setConfigOption'>,
+  sessionId: string,
+  initialConfigOptions: AcpConfigOption[],
+  desired: { model?: string | null; effort?: string | null; mode?: string | null },
+): Promise<AcpConfigOption[]> {
+  let configOptions = initialConfigOptions;
+  const entries: Array<[id: string, value: string | null | undefined]> = [
+    ['model', desired.model],
+    ['thought_level', desired.effort],
+    ['mode', desired.mode],
+  ];
+
+  for (const [configId, targetValue] of entries) {
+    if (!targetValue) continue;
+    const liveValue = readLiveConfigValue(configOptions, configId);
+    if (liveValue === targetValue) continue;
+    if (configId === 'mode' && targetValue === 'default' && !liveValue) continue;
+    try {
+      const res = await client.setConfigOption(sessionId, configId, targetValue);
+      if (res.configOptions) configOptions = res.configOptions;
+    } catch {
+      // ignore if option is unavailable in current session
+    }
+  }
+  return configOptions;
+}
+
 export interface TurnCoordinatorOptions {
   customHome?: string;
   runtimePool: BotRuntimePool;
@@ -349,7 +388,25 @@ export class TurnCoordinator {
           return await client.resumeSession(existing.agySessionId, cwd, mcpServers);
         });
         this.markSessionLoaded(client, existing.agySessionId);
-        const configOptions = loaded.configOptions ?? [];
+        const configOptions = await applySessionRuntimeConfig(
+          client,
+          existing.agySessionId,
+          loaded.configOptions ?? [],
+          {
+            model: existing.model ?? bot.runtime.defaultModel,
+            effort: existing.effort ?? bot.runtime.defaultEffort,
+            mode: existing.mode ?? bot.runtime.defaultMode,
+          },
+        );
+        this.options.sessionStore.saveSession(botId, {
+          chatKey: target.chatKey,
+          channelId: target.channelId,
+          agySessionId: existing.agySessionId,
+          title: existing.title,
+          model: readLiveConfigValue(configOptions, 'model') ?? existing.model ?? null,
+          effort: readLiveConfigValue(configOptions, 'thought_level') ?? existing.effort ?? null,
+          mode: readLiveConfigValue(configOptions, 'mode') ?? existing.mode ?? null,
+        });
         this.commandRouter.cacheConfigOptions(target.chatKey, configOptions);
         return { sessionId: existing.agySessionId, configOptions };
       } catch {
@@ -374,37 +431,16 @@ export class TurnCoordinator {
       },
     });
 
-    let configOptions = created.configOptions ?? [];
-
-    // Apply bot defaults if configured
-    if (bot.runtime.defaultModel) {
-      try {
-        const res = await client.setConfigOption(created.sessionId, 'model', bot.runtime.defaultModel);
-        if (res.configOptions) configOptions = res.configOptions;
-      } catch {
-        // ignore if default model unavailable
-      }
-    }
-    if (bot.runtime.defaultEffort) {
-      try {
-        const res = await client.setConfigOption(
-          created.sessionId,
-          'thought_level',
-          bot.runtime.defaultEffort,
-        );
-        if (res.configOptions) configOptions = res.configOptions;
-      } catch {
-        // ignore
-      }
-    }
-    if (bot.runtime.defaultMode && bot.runtime.defaultMode !== 'default') {
-      try {
-        const res = await client.setConfigOption(created.sessionId, 'mode', bot.runtime.defaultMode);
-        if (res.configOptions) configOptions = res.configOptions;
-      } catch {
-        // ignore
-      }
-    }
+    const configOptions = await applySessionRuntimeConfig(
+      client,
+      created.sessionId,
+      created.configOptions ?? [],
+      {
+        model: bot.runtime.defaultModel,
+        effort: bot.runtime.defaultEffort,
+        mode: bot.runtime.defaultMode,
+      },
+    );
 
     this.markSessionLoaded(client, created.sessionId);
     this.options.sessionStore.saveSession(botId, {
@@ -412,9 +448,15 @@ export class TurnCoordinator {
       channelId: target.channelId,
       agySessionId: created.sessionId,
       title: opts?.title ?? existing?.title ?? '',
-      model: bot.runtime.defaultModel ?? created.models?.currentModelId ?? null,
-      effort: bot.runtime.defaultEffort ?? null,
-      mode: bot.runtime.defaultMode ?? created.modes?.currentModeId ?? null,
+      model:
+        readLiveConfigValue(configOptions, 'model') ??
+        created.models?.currentModelId ??
+        null,
+      effort: readLiveConfigValue(configOptions, 'thought_level') ?? null,
+      mode:
+        readLiveConfigValue(configOptions, 'mode') ??
+        created.modes?.currentModeId ??
+        null,
     });
     this.commandRouter.cacheConfigOptions(target.chatKey, configOptions);
     return { sessionId: created.sessionId, configOptions };
@@ -662,6 +704,20 @@ export class TurnCoordinator {
             toolKind: state.kind,
             isError: evt.status === 'failed',
             detail,
+          });
+        }
+      } else if (evt.type === 'config_options_update') {
+        this.commandRouter.cacheConfigOptions(target.chatKey, evt.configOptions);
+        const currentSession = this.options.sessionStore.getSession(botId, target.chatKey);
+        if (currentSession) {
+          this.options.sessionStore.saveSession(botId, {
+            chatKey: target.chatKey,
+            channelId: target.channelId,
+            agySessionId: currentSession.agySessionId,
+            model: readLiveConfigValue(evt.configOptions, 'model') ?? currentSession.model,
+            effort:
+              readLiveConfigValue(evt.configOptions, 'thought_level') ?? currentSession.effort,
+            mode: readLiveConfigValue(evt.configOptions, 'mode') ?? currentSession.mode,
           });
         }
       }
