@@ -1,0 +1,259 @@
+import type {
+  ApprovalDecision,
+  ApprovalPrompt,
+  EvolutionProposalView,
+  MenuState,
+  QuestionAnswer,
+  QuestionPrompt,
+} from '../../semantic/types.js';
+
+function plainText(content: string) {
+  return { tag: 'plain_text', content };
+}
+
+function markdown(content: string) {
+  return { tag: 'markdown', content };
+}
+
+function buttonElement(
+  label: string,
+  value: Record<string, unknown>,
+  type: 'default' | 'primary' | 'danger' = 'default',
+) {
+  return {
+    tag: 'button',
+    text: plainText(label),
+    type,
+    width: 'fill',
+    behaviors: [{ type: 'callback', value }],
+  };
+}
+
+function buttonRow(
+  buttons: Array<{ label: string; value: Record<string, unknown>; type?: 'default' | 'primary' | 'danger' }>,
+) {
+  return {
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: buttons.map((b) => ({
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      elements: [buttonElement(b.label, b.value, b.type ?? 'default')],
+    })),
+  };
+}
+
+/**
+ * Feishu Schema 2.0 `select_static` MUST use 1-based `initial_index` (0 = none),
+ * NEVER `selected: true` on options (which triggers error 230099).
+ */
+function initialIndex(options: Array<{ value: string }>, currentValue: string): number {
+  const idx = options.findIndex((o) => o.value === currentValue);
+  return idx >= 0 ? idx + 1 : 0;
+}
+
+function wrapCard(title: string, template: string, elements: unknown[]): string {
+  return JSON.stringify({
+    schema: '2.0',
+    header: {
+      title: plainText(title),
+      template,
+    },
+    body: { elements },
+  });
+}
+
+export function buildMenuCard(state: MenuState): string {
+  const elements: unknown[] = [
+    markdown(
+      `**Bot**: ${state.botName} (\`${state.botId}\`) · **记忆**: ${state.memoryCount} 条 · **技能**: ${state.skillCount} 个 · **待审提案**: ${state.pendingProposals}`,
+    ),
+    buttonRow([
+      { label: '🆕 新会话', value: { kind: 'menu', action: 'menu_new_session' }, type: 'primary' },
+      { label: '🛑 停止任务', value: { kind: 'menu', action: 'menu_stop' }, type: 'danger' },
+    ]),
+    buttonRow([
+      { label: '🗜️ 压缩上下文', value: { kind: 'menu', action: 'menu_compact' } },
+      { label: '🧬 立即反思进化', value: { kind: 'menu', action: 'menu_evolve' } },
+      { label: '📊 状态面板', value: { kind: 'menu', action: 'menu_status' } },
+    ]),
+  ];
+
+  for (const opt of state.configOptions) {
+    if (opt.options.length === 0) continue;
+    const selectOpts = opt.options.slice(0, 50).map((o) => ({
+      text: plainText(o.name),
+      value: o.value,
+    }));
+    elements.push(markdown(`**${opt.name}**`));
+    elements.push({
+      tag: 'select_static',
+      placeholder: plainText(`选择${opt.name}`),
+      initial_index: initialIndex(opt.options, opt.currentValue),
+      options: selectOpts,
+      behaviors: [
+        {
+          type: 'callback',
+          value: { kind: 'menu', action: 'menu_set_config', configId: opt.id },
+        },
+      ],
+    });
+  }
+
+  return wrapCard(`控制台 · ${state.botName}`, 'blue', elements);
+}
+
+export function buildApprovalCard(
+  req: ApprovalPrompt,
+  resolved?: ApprovalDecision,
+): string {
+  const elements: unknown[] = [
+    markdown(`**操作**: ${req.toolTitle}${req.toolKind ? ` (\`${req.toolKind}\`)` : ''}`),
+  ];
+
+  if (req.inputSummary) {
+    elements.push(markdown(`\`\`\`json\n${req.inputSummary}\n\`\`\``));
+  }
+
+  if (resolved) {
+    const badge =
+      resolved.outcome === 'selected'
+        ? `✅ **已处理**：${resolved.label ?? resolved.optionId}`
+        : '❌ **已拒绝 / 取消**';
+    elements.push(markdown(badge));
+    return wrapCard(
+      '工具执行审批（已处理）',
+      resolved.outcome === 'selected' ? 'green' : 'grey',
+      elements,
+    );
+  }
+
+  const buttons = req.options.map((o) => ({
+    label: o.name,
+    type: (o.kind.startsWith('allow') ? 'primary' : 'danger') as 'primary' | 'danger',
+    value: {
+      kind: 'approval',
+      requestId: req.requestId,
+      optionId: o.optionId,
+      label: o.name,
+    },
+  }));
+  if (buttons.length > 0) {
+    elements.push(buttonRow(buttons));
+  }
+
+  return wrapCard('⚠️ 需要工具执行审批', 'orange', elements);
+}
+
+export function buildQuestionCard(
+  req: QuestionPrompt,
+  answered?: QuestionAnswer,
+): string {
+  const elements: unknown[] = [markdown(req.prompt)];
+
+  if (answered) {
+    elements.push(
+      markdown(
+        answered.action === 'accept'
+          ? `✅ **已选择**：${answered.selectedOptionId ?? answered.text}`
+          : '❌ **已取消**',
+      ),
+    );
+    return wrapCard(`${req.title}（已回复）`, 'green', elements);
+  }
+
+  if (req.options.length > 0) {
+    const buttons = req.options.slice(0, 4).map((o) => ({
+      label: o.label,
+      type: 'primary' as const,
+      value: {
+        kind: 'question',
+        requestId: req.requestId,
+        optionId: o.id,
+      },
+    }));
+    elements.push(buttonRow(buttons));
+  } else {
+    elements.push(
+      buttonRow([
+        {
+          label: '确认继续',
+          type: 'primary',
+          value: { kind: 'question', requestId: req.requestId, optionId: 'confirm' },
+        },
+        {
+          label: '取消',
+          type: 'danger',
+          value: { kind: 'question', requestId: req.requestId },
+        },
+      ]),
+    );
+  }
+
+  return wrapCard(`❓ ${req.title}`, 'indigo', elements);
+}
+
+export function buildEvolutionProposalCard(
+  proposal: EvolutionProposalView,
+  resolution?: { status: 'applied' | 'rejected'; detail?: string },
+): string {
+  const typeLabel =
+    proposal.targetType === 'skill_create'
+      ? '新建技能'
+      : proposal.targetType === 'skill_patch'
+        ? '修订技能'
+        : '更新规则';
+
+  const previewDiff =
+    proposal.diffText.length > 1600
+      ? `${proposal.diffText.slice(0, 1600)}\n... (完整内容点击下方按钮查看)`
+      : proposal.diffText;
+
+  const elements: unknown[] = [
+    markdown(`**类型**: ${typeLabel} · **目标**: \`${proposal.targetName}\` · **提案 ID**: \`${proposal.id}\``),
+    markdown(`**提炼依据**: ${proposal.rationale}`),
+    markdown(`\`\`\`diff\n${previewDiff}\n\`\`\``),
+  ];
+
+  if (resolution) {
+    elements.push(
+      markdown(
+        resolution.status === 'applied'
+          ? `✅ **已批准生效**${resolution.detail ? `（${resolution.detail}）` : ''}`
+          : '🚫 **已拒绝该提案**',
+      ),
+    );
+    return wrapCard(
+      `🧬 自进化提案（${resolution.status === 'applied' ? '已生效' : '已拒绝'}）`,
+      resolution.status === 'applied' ? 'green' : 'grey',
+      elements,
+    );
+  }
+
+  elements.push(
+    buttonRow([
+      {
+        label: '✅ 批准生效',
+        type: 'primary',
+        value: { kind: 'evolution', action: 'approve', botId: proposal.botId, proposalId: proposal.id },
+      },
+      {
+        label: '❌ 拒绝',
+        type: 'danger',
+        value: { kind: 'evolution', action: 'reject', botId: proposal.botId, proposalId: proposal.id },
+      },
+      {
+        label: '📄 查看全文',
+        type: 'default',
+        value: { kind: 'evolution', action: 'view_full', botId: proposal.botId, proposalId: proposal.id },
+      },
+    ]),
+  );
+
+  return wrapCard(`🧬 自进化提案待审批 · ${proposal.targetName}`, 'purple', elements);
+}
+
+export function buildStatusCard(title: string, bodyMarkdown: string, template = 'blue'): string {
+  return wrapCard(title, template, [markdown(bodyMarkdown)]);
+}

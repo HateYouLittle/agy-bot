@@ -1,0 +1,364 @@
+import { existsSync, readdirSync } from 'node:fs';
+import { BotRegistry } from '../bots/bot-registry.js';
+import { getBotPaths } from '../config/paths.js';
+import { syncBotMemoryMarkdown } from '../memory/markdown-sync.js';
+import type { EvolutionProposalRecord } from '../memory/sqlite-store.js';
+import { runHeadlessStructured } from '../runtime/headless-runner.js';
+import type { ChannelAdapter, ChannelManager } from '../semantic/channel-adapter.js';
+import type { SessionStore } from '../semantic/session-store.js';
+import type { CardActionEvent, DeliveryTarget, EvolutionProposalView } from '../semantic/types.js';
+import type { TurnCompletedHookPayload } from '../semantic/turn-coordinator.js';
+import { ProposalManager } from './proposal-manager.js';
+import {
+  REFLECTION_JSON_SCHEMA,
+  ReflectionOutputSchema,
+  type ReflectionOutput,
+} from './reflection-schema.js';
+
+export interface EvolutionEngineOptions {
+  customHome?: string;
+  sessionStore: SessionStore;
+  channelManager: ChannelManager;
+  onEvent?: (event: { type: string; data: unknown }) => void;
+}
+
+export class EvolutionEngine {
+  private readonly proposalManager: ProposalManager;
+  private readonly inFlight = new Set<string>();
+  private readonly timers: NodeJS.Timeout[] = [];
+
+  constructor(private readonly options: EvolutionEngineOptions) {
+    this.proposalManager = new ProposalManager(options.customHome);
+  }
+
+  startBackgroundConsolidators(): void {
+    const bots = new BotRegistry(this.options.customHome).listBots();
+    for (const bot of bots) {
+      const intervalMin = bot.evolution.consolidationIntervalMinutes;
+      if (intervalMin > 0) {
+        const timer = setInterval(() => {
+          void this.runReflection(bot.id).catch(() => undefined);
+        }, intervalMin * 60_000);
+        timer.unref();
+        this.timers.push(timer);
+      }
+    }
+  }
+
+  stop(): void {
+    for (const t of this.timers.splice(0)) {
+      clearInterval(t);
+    }
+  }
+
+  handleTurnCompleted(payload: TurnCompletedHookPayload): void {
+    const bot = new BotRegistry(this.options.customHome).getBot(payload.botId);
+    if (!bot.evolution.reflectAfterComplexTurn) return;
+    if (payload.toolCallCount < bot.evolution.complexTurnToolThreshold) return;
+    if (this.inFlight.has(payload.botId)) return;
+
+    const target = this.resolveTargetFromChatKey(payload.botId, payload.chatKey);
+    void this.runReflection(payload.botId, target ?? undefined).catch(() => undefined);
+  }
+
+  async runReflection(botId: string, notifyTarget?: DeliveryTarget): Promise<string> {
+    if (this.inFlight.has(botId)) {
+      return '该 Bot 已有反思任务正在后台运行中，请稍候。';
+    }
+    this.inFlight.add(botId);
+
+    try {
+      const registry = new BotRegistry(this.options.customHome);
+      const bot = registry.getBot(botId);
+      const { user, memory } = registry.readIdentityFiles(botId);
+      const store = this.options.sessionStore.getStore(botId);
+      const recentMsgs = store.getRecentBotMessages(12);
+
+      if (recentMsgs.length === 0) {
+        return '暂无近期对话轨迹可供反思。';
+      }
+
+      const paths = getBotPaths(botId, this.options.customHome);
+      const existingSkills = existsSync(paths.skillsDir)
+        ? readdirSync(paths.skillsDir, { withFileTypes: true })
+            .filter((d) => d.isDirectory())
+            .map((d) => d.name)
+        : [];
+
+      const transcriptText = recentMsgs
+        .map(
+          (m) =>
+            `[${m.role}]${m.toolSummaryJson ? ` (tools: ${m.toolSummaryJson})` : ''}: ${m.content.slice(0, 800)}`,
+        )
+        .join('\n\n');
+
+      const prompt = `You are the offline self-evolution & memory consolidation engine for bot "${bot.name}" (${bot.id}).
+Analyze the recent conversation transcript and current MEMORY.md / USER.md, then output strictly valid JSON matching the schema.
+
+Guidelines:
+1. Only extract durable, high-signal facts into memory_ops and user_profile_ops (avoid transient chatter).
+2. Propose a new skill (skill_proposals) or rule (rule_proposals) ONLY if a genuinely reusable multi-step workflow or important lesson/pitfall was discovered. Otherwise leave those arrays empty.
+3. Existing private skills: ${existingSkills.join(', ') || 'none'}.
+
+Current USER.md:
+${user.slice(0, 2500)}
+
+Current MEMORY.md:
+${memory.slice(0, 3500)}
+
+Recent Transcript:
+${transcriptText}`;
+
+      const result = await runHeadlessStructured<unknown>({
+        botId,
+        prompt,
+        jsonSchema: REFLECTION_JSON_SCHEMA,
+        model: bot.runtime.defaultModel,
+        customHome: this.options.customHome,
+      });
+
+      const parsed = ReflectionOutputSchema.parse(result.structured_output ?? {});
+      return await this.applyReflectionOutput(botId, parsed, notifyTarget);
+    } finally {
+      this.inFlight.delete(botId);
+    }
+  }
+
+  async applyReflectionOutput(
+    botId: string,
+    output: ReflectionOutput,
+    notifyTarget?: DeliveryTarget,
+  ): Promise<string> {
+    const bot = new BotRegistry(this.options.customHome).getBot(botId);
+    const store = this.options.sessionStore.getStore(botId);
+
+    let memApplied = 0;
+    if (bot.evolution.memoryAutoUpdate) {
+      for (const op of output.memory_ops) {
+        if (op.op === 'delete') {
+          if (store.deleteMemoryNote(op.key)) memApplied += 1;
+        } else if (op.content.trim()) {
+          store.upsertMemoryNote({
+            scope: 'memory',
+            category: op.category,
+            key: op.key,
+            content: op.content,
+            salience: op.salience,
+          });
+          memApplied += 1;
+        }
+      }
+      for (const op of output.user_profile_ops) {
+        if (op.op === 'delete') {
+          if (store.deleteMemoryNote(op.key)) memApplied += 1;
+        } else if (op.content.trim()) {
+          store.upsertMemoryNote({
+            scope: 'user',
+            category: op.category,
+            key: op.key,
+            content: op.content,
+            salience: op.salience,
+          });
+          memApplied += 1;
+        }
+      }
+      if (memApplied > 0) {
+        syncBotMemoryMarkdown(botId, store, {
+          customHome: this.options.customHome,
+          commitGit: true,
+          commitMessage: `[memory] Evolution consolidation (${memApplied} updates)`,
+        });
+      }
+    }
+
+    const createdProposals: Array<{ proposal: EvolutionProposalRecord; autoApplied: boolean }> = [];
+    if (bot.evolution.skillGovernance !== 'manual') {
+      for (const sp of output.skill_proposals) {
+        const content = sp.content.trimStart().startsWith('---')
+          ? sp.content
+          : `---\nname: ${sp.name}\ndescription: ${sp.description || sp.rationale}\n---\n\n${sp.content}\n`;
+        createdProposals.push(
+          this.proposalManager.createOrApplyProposal({
+            botId,
+            targetType: sp.action === 'patch' ? 'skill_patch' : 'skill_create',
+            targetName: sp.name,
+            rationale: sp.rationale,
+            fullContent: content,
+            notifyChatKey: notifyTarget?.chatKey ?? null,
+            store,
+          }),
+        );
+      }
+
+      for (const rp of output.rule_proposals) {
+        createdProposals.push(
+          this.proposalManager.createOrApplyProposal({
+            botId,
+            targetType: 'rule_update',
+            targetName: rp.name,
+            rationale: rp.rationale,
+            fullContent: rp.content,
+            notifyChatKey: notifyTarget?.chatKey ?? null,
+            store,
+          }),
+        );
+      }
+    }
+
+    // Dispatch approval cards or auto-applied notices
+    for (const item of createdProposals) {
+      if (!item.autoApplied && notifyTarget) {
+        await this.dispatchProposalCard(botId, item.proposal.id, notifyTarget);
+      } else if (item.autoApplied && notifyTarget) {
+        const adapter = this.options.channelManager.get(notifyTarget.channelId);
+        await adapter?.sendText(
+          notifyTarget,
+          `🧬 已自动应用自进化${item.proposal.targetType === 'rule_update' ? '规则' : '技能'} \`${item.proposal.targetName}\`（Git \`${item.proposal.gitCommit?.slice(0, 7) ?? 'committed'}\`，可发送 \`/rollback\` 回滚）。`,
+        );
+      }
+    }
+
+    this.options.onEvent?.({
+      type: 'evolution_completed',
+      data: {
+        botId,
+        memApplied,
+        proposalsCount: createdProposals.length,
+      },
+    });
+
+    const lines = [
+      output.summary ? `**反思摘要**: ${output.summary}` : '**反思分析已完成**',
+      `- **记忆自动更新**: ${memApplied} 项`,
+      `- **技能/规则提案**: ${createdProposals.length} 项`,
+    ];
+    return lines.join('\n');
+  }
+
+  async dispatchProposalCard(
+    botId: string,
+    proposalId: string,
+    target?: DeliveryTarget,
+  ): Promise<void> {
+    const store = this.options.sessionStore.getStore(botId);
+    const proposal = store.getProposal(proposalId);
+    if (!proposal || proposal.status !== 'pending') return;
+
+    const resolvedTarget =
+      target ?? (proposal.notifyChatKey ? this.resolveTargetFromChatKey(botId, proposal.notifyChatKey) : null);
+    if (!resolvedTarget) return;
+
+    const adapter = this.options.channelManager.get(resolvedTarget.channelId);
+    if (!adapter) return;
+
+    const view: EvolutionProposalView = {
+      id: proposal.id,
+      botId,
+      targetType: proposal.targetType,
+      targetName: proposal.targetName,
+      rationale: proposal.rationale,
+      diffText: proposal.diffText,
+      fullContent: proposal.fullContent,
+    };
+    const cardRef = await adapter.sendEvolutionProposalCard(resolvedTarget, view);
+    store.updateProposalStatus(proposal.id, {
+      status: 'pending',
+      cardMessageId: cardRef.messageId,
+    });
+    this.options.onEvent?.({
+      type: 'evolution_proposal_pushed',
+      data: { botId, proposalId: proposal.id, chatKey: resolvedTarget.chatKey },
+    });
+  }
+
+  async handleEvolutionCardAction(
+    adapter: ChannelAdapter,
+    action: CardActionEvent,
+  ): Promise<Record<string, unknown>> {
+    const act = String(action.value.action ?? '');
+    const botId = String(action.value.botId ?? adapter.botId);
+    const proposalId = String(action.value.proposalId ?? '');
+
+    const store = this.options.sessionStore.getStore(botId);
+    const proposal = store.getProposal(proposalId);
+    if (!proposal) {
+      return { toast: { type: 'error', content: '提案不存在' } };
+    }
+
+    const view: EvolutionProposalView = {
+      id: proposal.id,
+      botId,
+      targetType: proposal.targetType,
+      targetName: proposal.targetName,
+      rationale: proposal.rationale,
+      diffText: proposal.diffText,
+      fullContent: proposal.fullContent,
+    };
+
+    const ref = {
+      channelId: action.channelId,
+      messageId: action.messageId,
+      chatId: action.chatId,
+    };
+
+    if (act === 'view_full') {
+      await adapter.sendStatusCard(
+        {
+          channelId: action.channelId,
+          channelType: adapter.type,
+          chatId: action.chatId,
+          chatType: 'p2p',
+          chatKey: `${action.channelId}:p2p:${action.chatId}`,
+        },
+        `提案全文 · ${proposal.targetName}`,
+        `\`\`\`markdown\n${proposal.fullContent.slice(0, 12000)}\n\`\`\``,
+      );
+      return { toast: { type: 'info', content: '已发送提案完整内容' } };
+    }
+
+    if (proposal.status !== 'pending') {
+      return { toast: { type: 'info', content: `该提案已处于 ${proposal.status} 状态` } };
+    }
+
+    if (act === 'approve') {
+      const applied = this.proposalManager.applyProposal(botId, proposalId, store);
+      await adapter.updateEvolutionProposalCard(
+        ref,
+        view,
+        'applied',
+        `Git ${applied.gitCommit?.slice(0, 7) ?? ''}`,
+      );
+      return { toast: { type: 'success', content: `✅ 已生效: ${proposal.targetName}` } };
+    }
+
+    if (act === 'reject') {
+      this.proposalManager.rejectProposal(botId, proposalId, store);
+      await adapter.updateEvolutionProposalCard(ref, view, 'rejected');
+      return { toast: { type: 'info', content: `已拒绝: ${proposal.targetName}` } };
+    }
+
+    return { toast: { type: 'info', content: '未知操作' } };
+  }
+
+  private resolveTargetFromChatKey(botId: string, chatKey: string): DeliveryTarget | null {
+    // Format: <channelId>:<p2p|group>:<chatId>[:topic:<threadId>]
+    const parts = chatKey.split(':');
+    if (parts.length < 3) return null;
+    const channelId = parts[0];
+    const chatType = parts[1] === 'group' ? 'group' : 'p2p';
+    const chatId = parts[2];
+    const threadId = parts[3] === 'topic' ? parts[4] : undefined;
+    const adapter = this.options.channelManager.get(channelId);
+    if (!adapter || adapter.botId !== botId) return null;
+
+    return {
+      channelId,
+      channelType: adapter.type,
+      chatId,
+      chatType,
+      threadId,
+      replyInThread: Boolean(threadId),
+      chatKey,
+    };
+  }
+}

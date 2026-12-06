@@ -1,0 +1,32 @@
+{
+  "name": "agy-bot",
+  "version": "0.1.0",
+  "description": "Multi-bot, multi-channel, self-evolving IM agent platform built on Antigravity CLI (agy)",
+  "type": "module",
+  "bin": {
+    "agy-bot": "./dist/bin/agy-bot.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsx bin/agy-bot.ts",
+    "test": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:all": "vitest run"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.43.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "commander": "^13.1.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

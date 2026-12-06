@@ -1,0 +1,402 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import type {
+  AcpConfigOption,
+  AcpContentBlock,
+  AcpNewSessionParams,
+  AcpNewSessionResult,
+  AcpQuestionParams,
+  AcpRequestPermissionParams,
+  AcpStreamEvent,
+  JsonRpcResponse,
+} from './acp-protocol.js';
+
+export interface AcpClientOptions {
+  agyBinary: string;
+  cwd: string;
+  geminiDir?: string;
+  includeDefaultCustomizations?: boolean;
+  sandbox?: boolean;
+  addDirs?: string[];
+  env?: Record<string, string | undefined>;
+  requestTimeoutMs?: number;
+}
+
+export type PermissionHandler = (
+  params: AcpRequestPermissionParams,
+) => Promise<{ outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }>;
+
+export type QuestionHandler = (
+  method: string,
+  params: AcpQuestionParams,
+) => Promise<Record<string, unknown>>;
+
+export class AcpClient extends EventEmitter {
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private nextId = 1;
+  private buffer = '';
+  private stderrTail: string[] = [];
+  private readonly pending = new Map<
+    number,
+    { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+  >();
+  private initialized = false;
+  private permissionHandler: PermissionHandler | null = null;
+  private questionHandler: QuestionHandler | null = null;
+
+  constructor(private readonly options: AcpClientOptions) {
+    super();
+  }
+
+  get isRunning(): boolean {
+    return this.proc !== null && !this.proc.killed && this.proc.exitCode === null;
+  }
+
+  get diagnosticStderr(): string {
+    return this.stderrTail.join('\n');
+  }
+
+  setPermissionHandler(handler: PermissionHandler): void {
+    this.permissionHandler = handler;
+  }
+
+  setQuestionHandler(handler: QuestionHandler): void {
+    this.questionHandler = handler;
+  }
+
+  async start(): Promise<void> {
+    if (this.proc) return;
+
+    const args = ['acp'];
+    if (this.options.includeDefaultCustomizations === false) {
+      args.push('--include-default-customizations=false');
+    }
+    if (this.options.geminiDir) {
+      args.push('--gemini-dir', this.options.geminiDir);
+    }
+    if (this.options.sandbox) {
+      args.push('--sandbox');
+    }
+    for (const dir of this.options.addDirs ?? []) {
+      args.push('--add-dir', dir);
+    }
+
+    const proc = spawn(this.options.agyBinary, args, {
+      cwd: this.options.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ...(this.options.env ?? {}) },
+    });
+    this.proc = proc;
+
+    proc.stdout.on('data', (chunk: Buffer) => this.handleStdout(chunk));
+    proc.stderr.on('data', (chunk: Buffer) => {
+      const lines = chunk.toString('utf8').split('\n').filter(Boolean);
+      this.stderrTail.push(...lines);
+      if (this.stderrTail.length > 100) {
+        this.stderrTail.splice(0, this.stderrTail.length - 100);
+      }
+    });
+    proc.on('exit', (code, signal) => {
+      this.proc = null;
+      this.initialized = false;
+      const reason = new Error(
+        `agy acp exited (code=${code}, signal=${signal})${this.stderrTail.length ? `: ${this.stderrTail.slice(-5).join(' | ')}` : ''}`,
+      );
+      for (const [, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.reject(reason);
+      }
+      this.pending.clear();
+      this.emit('exit', { code, signal });
+    });
+
+    await this.initialize();
+  }
+
+  private async initialize(): Promise<unknown> {
+    if (this.initialized) return;
+    const result = await this.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      },
+      clientInfo: { name: 'agy-bot', version: '0.1.0' },
+    });
+    this.initialized = true;
+    return result;
+  }
+
+  async newSession(params: AcpNewSessionParams): Promise<AcpNewSessionResult> {
+    await this.start();
+    return (await this.request('session/new', params)) as AcpNewSessionResult;
+  }
+
+  async loadSession(
+    sessionId: string,
+    cwd: string,
+    mcpServers: AcpNewSessionParams['mcpServers'],
+  ): Promise<AcpNewSessionResult> {
+    await this.start();
+    return (await this.request('session/load', { sessionId, cwd, mcpServers })) as AcpNewSessionResult;
+  }
+
+  async resumeSession(
+    sessionId: string,
+    cwd: string,
+    mcpServers: AcpNewSessionParams['mcpServers'],
+  ): Promise<AcpNewSessionResult> {
+    await this.start();
+    return (await this.request('session/resume', { sessionId, cwd, mcpServers })) as AcpNewSessionResult;
+  }
+
+  async prompt(
+    sessionId: string,
+    prompt: AcpContentBlock[],
+    timeoutMs = 10 * 60_000,
+  ): Promise<{ stopReason?: string; [key: string]: unknown }> {
+    await this.start();
+    return (await this.request('session/prompt', { sessionId, prompt }, timeoutMs)) as {
+      stopReason?: string;
+    };
+  }
+
+  async cancel(sessionId: string): Promise<void> {
+    if (!this.isRunning) return;
+    this.notify('session/cancel', { sessionId });
+  }
+
+  async setConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string,
+  ): Promise<{ configOptions?: AcpConfigOption[] }> {
+    await this.start();
+    return (await this.request('session/set_config_option', { sessionId, configId, value })) as {
+      configOptions?: AcpConfigOption[];
+    };
+  }
+
+  async setMode(sessionId: string, modeId: string): Promise<void> {
+    await this.start();
+    await this.request('session/set_mode', { sessionId, modeId });
+  }
+
+  async stop(): Promise<void> {
+    const proc = this.proc;
+    if (!proc) return;
+    this.proc = null;
+    proc.kill('SIGTERM');
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, 2000);
+      proc.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  private notify(method: string, params: unknown): void {
+    if (!this.proc?.stdin.writable) return;
+    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  }
+
+  private request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
+    const proc = this.proc;
+    if (!proc || !proc.stdin.writable) {
+      return Promise.reject(new Error(`ACP process is not running (method=${method})`));
+    }
+    const id = this.nextId++;
+    const effectiveTimeout = timeoutMs ?? this.options.requestTimeoutMs ?? 60_000;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`ACP request timeout after ${effectiveTimeout}ms: ${method}`));
+      }, effectiveTimeout);
+
+      this.pending.set(id, { resolve, reject, timer });
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  }
+
+  private handleStdout(chunk: Buffer): void {
+    this.buffer += chunk.toString('utf8');
+    let idx = this.buffer.indexOf('\n');
+    while (idx !== -1) {
+      const line = this.buffer.slice(0, idx).trim();
+      this.buffer = this.buffer.slice(idx + 1);
+      if (line) {
+        this.dispatchLine(line);
+      }
+      idx = this.buffer.indexOf('\n');
+    }
+  }
+
+  private dispatchLine(line: string): void {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    // Response to our outbound request
+    if (typeof msg.id === 'number' && !msg.method) {
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      const resp = msg as unknown as JsonRpcResponse;
+      if (resp.error) {
+        entry.reject(new Error(`ACP error (${resp.error.code}): ${resp.error.message}`));
+      } else {
+        entry.resolve(resp.result);
+      }
+      return;
+    }
+
+    // Incoming request from agent -> client (permission / elicitation)
+    if (typeof msg.method === 'string' && msg.id !== undefined) {
+      void this.handleAgentRequest(msg.id as number | string, msg.method, msg.params);
+      return;
+    }
+
+    // Notification (session/update)
+    if (msg.method === 'session/update' && msg.params && typeof msg.params === 'object') {
+      this.handleSessionUpdate(msg.params as Record<string, unknown>);
+    }
+  }
+
+  private async handleAgentRequest(
+    id: number | string,
+    method: string,
+    params: unknown,
+  ): Promise<void> {
+    const sendReply = (result: unknown) => {
+      if (this.proc?.stdin.writable) {
+        this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`);
+      }
+    };
+    const sendError = (code: number, message: string) => {
+      if (this.proc?.stdin.writable) {
+        this.proc.stdin.write(
+          `${JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } })}\n`,
+        );
+      }
+    };
+
+    try {
+      if (method === 'session/request_permission') {
+        const permParams = params as AcpRequestPermissionParams;
+        if (this.permissionHandler) {
+          const outcome = await this.permissionHandler(permParams);
+          sendReply(outcome);
+          return;
+        }
+        const firstReject = permParams.options.find((o) => o.kind.startsWith('reject'));
+        sendReply(
+          firstReject
+            ? { outcome: { outcome: 'selected', optionId: firstReject.optionId } }
+            : { outcome: { outcome: 'cancelled' } },
+        );
+        return;
+      }
+
+      if (method === 'elicitation/create' || method.includes('question') || method.includes('elicit')) {
+        if (this.questionHandler) {
+          const answer = await this.questionHandler(method, (params ?? {}) as AcpQuestionParams);
+          sendReply(answer);
+          return;
+        }
+        sendReply({ action: 'cancel' });
+        return;
+      }
+
+      sendError(-32601, `Unsupported client method: ${method}`);
+    } catch (err) {
+      sendError(-32000, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private handleSessionUpdate(params: Record<string, unknown>): void {
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+    const update = (params.update ?? {}) as Record<string, unknown>;
+    const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
+
+    const emitEvent = (evt: AcpStreamEvent) => {
+      this.emit('session_update', evt);
+    };
+
+    if (kind === 'agent_message_chunk') {
+      const content = update.content as { type?: string; text?: string } | undefined;
+      if (content?.type === 'text' && typeof content.text === 'string') {
+        emitEvent({ type: 'text_delta', sessionId, text: content.text });
+      }
+      return;
+    }
+
+    if (kind === 'agent_thought_chunk') {
+      const content = update.content as { type?: string; text?: string } | undefined;
+      if (content?.type === 'text' && typeof content.text === 'string') {
+        emitEvent({ type: 'thought_delta', sessionId, text: content.text });
+      }
+      return;
+    }
+
+    if (kind === 'tool_call') {
+      emitEvent({
+        type: 'tool_call',
+        sessionId,
+        toolCallId: String(update.toolCallId ?? ''),
+        title: String(update.title ?? 'tool'),
+        kind: typeof update.kind === 'string' ? update.kind : undefined,
+        status: String(update.status ?? 'in_progress'),
+        rawInput:
+          update.rawInput && typeof update.rawInput === 'object'
+            ? (update.rawInput as Record<string, unknown>)
+            : undefined,
+      });
+      return;
+    }
+
+    if (kind === 'tool_call_update') {
+      emitEvent({
+        type: 'tool_call_update',
+        sessionId,
+        toolCallId: String(update.toolCallId ?? ''),
+        title: typeof update.title === 'string' ? update.title : undefined,
+        kind: typeof update.kind === 'string' ? update.kind : undefined,
+        status: typeof update.status === 'string' ? update.status : undefined,
+        content: update.content,
+      });
+      return;
+    }
+
+    if (kind === 'config_options_update' && Array.isArray(update.configOptions)) {
+      emitEvent({
+        type: 'config_options_update',
+        sessionId,
+        configOptions: update.configOptions as AcpConfigOption[],
+      });
+      return;
+    }
+
+    if (kind === 'current_mode_update' && typeof update.currentModeId === 'string') {
+      emitEvent({
+        type: 'mode_update',
+        sessionId,
+        currentModeId: update.currentModeId,
+      });
+      return;
+    }
+
+    emitEvent({ type: 'raw_update', sessionId, update });
+  }
+}

@@ -1,0 +1,569 @@
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import { getBotPaths } from '../config/paths.js';
+import { ensureDir } from '../config/store.js';
+import { dirname } from 'node:path';
+
+export interface SessionRecord {
+  id: string;
+  chatKey: string;
+  channelId: string;
+  agySessionId: string;
+  title: string;
+  model: string | null;
+  effort: string | null;
+  mode: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MessageRecord {
+  id: number;
+  sessionId: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  toolSummaryJson: string | null;
+  createdAt: number;
+}
+
+export interface MemoryNoteRecord {
+  id: string;
+  scope: 'memory' | 'user';
+  category: string;
+  key: string;
+  content: string;
+  salience: number;
+  accessCount: number;
+  sourceSessionId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface EvolutionProposalRecord {
+  id: string;
+  targetType: 'skill_create' | 'skill_patch' | 'rule_update';
+  targetName: string;
+  targetPath: string;
+  rationale: string;
+  diffText: string;
+  fullContent: string;
+  status: 'pending' | 'approved' | 'rejected' | 'applied';
+  notifyChatKey: string | null;
+  cardMessageId: string | null;
+  gitCommit: string | null;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+
+export interface OutboundArtifactQueueItem {
+  id: string;
+  chatKey: string;
+  filePath: string;
+  caption: string | null;
+  status: 'pending' | 'sent' | 'failed';
+  createdAt: number;
+}
+
+export class BotSqliteStore {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    ensureDir(dirname(dbPath));
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.migrate();
+  }
+
+  static forBot(botId: string, customHome?: string): BotSqliteStore {
+    return new BotSqliteStore(getBotPaths(botId, customHome).stateDbFile);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        chat_key TEXT NOT NULL UNIQUE,
+        channel_id TEXT NOT NULL,
+        agy_session_id TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        model TEXT,
+        effort TEXT,
+        mode TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tool_summary_json TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id DESC);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        content,
+        session_id UNINDEXED,
+        role UNINDEXED,
+        content='messages',
+        content_rowid='id'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts(rowid, content, session_id, role)
+        VALUES (new.id, new.content, new.session_id, new.role);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, content, session_id, role)
+        VALUES ('delete', old.id, old.content, old.session_id, old.role);
+      END;
+
+      CREATE TABLE IF NOT EXISTS memory_notes (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL CHECK(scope IN ('memory', 'user')),
+        category TEXT NOT NULL DEFAULT 'general',
+        key TEXT NOT NULL,
+        content TEXT NOT NULL,
+        salience REAL NOT NULL DEFAULT 0.5,
+        access_count INTEGER NOT NULL DEFAULT 0,
+        source_session_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(scope, key)
+      );
+
+      CREATE TABLE IF NOT EXISTS evolution_proposals (
+        id TEXT PRIMARY KEY,
+        target_type TEXT NOT NULL,
+        target_name TEXT NOT NULL,
+        target_path TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        diff_text TEXT NOT NULL,
+        full_content TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        notify_chat_key TEXT,
+        card_message_id TEXT,
+        git_commit TEXT,
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS outbound_artifacts_queue (
+        id TEXT PRIMARY KEY,
+        chat_key TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        caption TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  // ── Sessions ─────────────────────────────────────────────────────────────
+
+  getSessionByChatKey(chatKey: string): SessionRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM sessions WHERE chat_key = ?')
+      .get(chatKey) as Record<string, unknown> | undefined;
+    return row ? this.mapSession(row) : null;
+  }
+
+  upsertSession(input: {
+    chatKey: string;
+    channelId: string;
+    agySessionId: string;
+    title?: string;
+    model?: string | null;
+    effort?: string | null;
+    mode?: string | null;
+  }): SessionRecord {
+    const now = Date.now();
+    const existing = this.getSessionByChatKey(input.chatKey);
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE sessions
+           SET agy_session_id = ?, channel_id = ?, title = ?, model = ?, effort = ?, mode = ?, updated_at = ?
+           WHERE chat_key = ?`,
+        )
+        .run(
+          input.agySessionId,
+          input.channelId,
+          input.title ?? existing.title,
+          input.model !== undefined ? input.model : existing.model,
+          input.effort !== undefined ? input.effort : existing.effort,
+          input.mode !== undefined ? input.mode : existing.mode,
+          now,
+          input.chatKey,
+        );
+      return this.getSessionByChatKey(input.chatKey)!;
+    }
+
+    const id = randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO sessions (id, chat_key, channel_id, agy_session_id, title, model, effort, mode, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.chatKey,
+        input.channelId,
+        input.agySessionId,
+        input.title ?? '',
+        input.model ?? null,
+        input.effort ?? null,
+        input.mode ?? null,
+        now,
+        now,
+      );
+    return this.getSessionByChatKey(input.chatKey)!;
+  }
+
+  listSessions(limit = 20): SessionRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSession(r));
+  }
+
+  private mapSession(row: Record<string, unknown>): SessionRecord {
+    return {
+      id: String(row.id),
+      chatKey: String(row.chat_key),
+      channelId: String(row.channel_id),
+      agySessionId: String(row.agy_session_id),
+      title: String(row.title ?? ''),
+      model: row.model ? String(row.model) : null,
+      effort: row.effort ? String(row.effort) : null,
+      mode: row.mode ? String(row.mode) : null,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  // ── Messages & FTS5 Search ───────────────────────────────────────────────
+
+  appendMessage(input: {
+    sessionId: string;
+    role: 'user' | 'assistant' | 'system';
+    content: string;
+    toolSummaryJson?: string | null;
+  }): number {
+    const res = this.db
+      .prepare(
+        `INSERT INTO messages (session_id, role, content, tool_summary_json, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(input.sessionId, input.role, input.content, input.toolSummaryJson ?? null, Date.now());
+    return Number(res.lastInsertRowid);
+  }
+
+  getRecentMessages(sessionId: string, limit = 6): MessageRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?')
+      .all(sessionId, limit) as Array<Record<string, unknown>>;
+    return rows.reverse().map((r) => this.mapMessage(r));
+  }
+
+  getRecentBotMessages(limit = 12): MessageRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM messages ORDER BY id DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.reverse().map((r) => this.mapMessage(r));
+  }
+
+  searchMessages(query: string, limit = 10): MessageRecord[] {
+    const cleaned = query.trim();
+    if (!cleaned) return [];
+
+    // Try FTS5 MATCH first (works great for English/tokenized queries)
+    try {
+      const ftsQuery = cleaned
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((tok) => `"${tok.replace(/"/g, '""')}"`)
+        .join(' OR ');
+      if (ftsQuery) {
+        const rows = this.db
+          .prepare(
+            `SELECT m.* FROM messages_fts f
+             JOIN messages m ON m.id = f.rowid
+             WHERE messages_fts MATCH ?
+             ORDER BY bm25(messages_fts)
+             LIMIT ?`,
+          )
+          .all(ftsQuery, limit) as Array<Record<string, unknown>>;
+        if (rows.length > 0) {
+          return rows.map((r) => this.mapMessage(r));
+        }
+      }
+    } catch {
+      // Fall back to LIKE below on syntax issues or CJK substring queries
+    }
+
+    // Fallback LIKE search for CJK unspaced substrings
+    const likePattern = `%${cleaned}%`;
+    const rows = this.db
+      .prepare('SELECT * FROM messages WHERE content LIKE ? ORDER BY id DESC LIMIT ?')
+      .all(likePattern, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapMessage(r));
+  }
+
+  private mapMessage(row: Record<string, unknown>): MessageRecord {
+    return {
+      id: Number(row.id),
+      sessionId: String(row.session_id),
+      role: row.role as 'user' | 'assistant' | 'system',
+      content: String(row.content),
+      toolSummaryJson: row.tool_summary_json ? String(row.tool_summary_json) : null,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  // ── Memory Notes ─────────────────────────────────────────────────────────
+
+  upsertMemoryNote(input: {
+    scope: 'memory' | 'user';
+    category?: string;
+    key: string;
+    content: string;
+    salience?: number;
+    sourceSessionId?: string | null;
+  }): MemoryNoteRecord {
+    const now = Date.now();
+    const category = input.category?.trim() || 'general';
+    const salience = Math.max(0, Math.min(1, input.salience ?? 0.7));
+
+    const existing = this.db
+      .prepare('SELECT * FROM memory_notes WHERE scope = ? AND key = ?')
+      .get(input.scope, input.key) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE memory_notes
+           SET category = ?, content = ?, salience = ?, access_count = access_count + 1, source_session_id = COALESCE(?, source_session_id), updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(category, input.content, salience, input.sourceSessionId ?? null, now, String(existing.id));
+      return this.mapMemoryNote(
+        this.db.prepare('SELECT * FROM memory_notes WHERE id = ?').get(String(existing.id)) as Record<
+          string,
+          unknown
+        >,
+      );
+    }
+
+    const id = randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO memory_notes (id, scope, category, key, content, salience, access_count, source_session_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.scope,
+        category,
+        input.key,
+        input.content,
+        salience,
+        input.sourceSessionId ?? null,
+        now,
+        now,
+      );
+    return this.mapMemoryNote(
+      this.db.prepare('SELECT * FROM memory_notes WHERE id = ?').get(id) as Record<string, unknown>,
+    );
+  }
+
+  deleteMemoryNote(idOrKey: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM memory_notes WHERE id = ? OR key = ?')
+      .run(idOrKey, idOrKey);
+    return Number(res.changes) > 0;
+  }
+
+  listMemoryNotes(scope?: 'memory' | 'user'): MemoryNoteRecord[] {
+    const rows = scope
+      ? (this.db
+          .prepare(
+            'SELECT * FROM memory_notes WHERE scope = ? ORDER BY salience DESC, updated_at DESC',
+          )
+          .all(scope) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM memory_notes ORDER BY scope ASC, salience DESC, updated_at DESC')
+          .all() as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapMemoryNote(r));
+  }
+
+  searchMemoryNotes(query: string, limit = 10): MemoryNoteRecord[] {
+    const pattern = `%${query.trim()}%`;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memory_notes
+         WHERE key LIKE ? OR content LIKE ? OR category LIKE ?
+         ORDER BY salience DESC, updated_at DESC
+         LIMIT ?`,
+      )
+      .all(pattern, pattern, pattern, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapMemoryNote(r));
+  }
+
+  private mapMemoryNote(row: Record<string, unknown>): MemoryNoteRecord {
+    return {
+      id: String(row.id),
+      scope: row.scope as 'memory' | 'user',
+      category: String(row.category),
+      key: String(row.key),
+      content: String(row.content),
+      salience: Number(row.salience),
+      accessCount: Number(row.access_count),
+      sourceSessionId: row.source_session_id ? String(row.source_session_id) : null,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  // ── Evolution Proposals ──────────────────────────────────────────────────
+
+  insertProposal(input: {
+    id?: string;
+    targetType: 'skill_create' | 'skill_patch' | 'rule_update';
+    targetName: string;
+    targetPath: string;
+    rationale: string;
+    diffText: string;
+    fullContent: string;
+    status?: 'pending' | 'approved' | 'rejected' | 'applied';
+    notifyChatKey?: string | null;
+    cardMessageId?: string | null;
+    gitCommit?: string | null;
+  }): EvolutionProposalRecord {
+    const id = input.id ?? `prop_${randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO evolution_proposals (id, target_type, target_name, target_path, rationale, diff_text, full_content, status, notify_chat_key, card_message_id, git_commit, created_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.targetType,
+        input.targetName,
+        input.targetPath,
+        input.rationale,
+        input.diffText,
+        input.fullContent,
+        input.status ?? 'pending',
+        input.notifyChatKey ?? null,
+        input.cardMessageId ?? null,
+        input.gitCommit ?? null,
+        now,
+        input.status === 'applied' ? now : null,
+      );
+    return this.getProposal(id)!;
+  }
+
+  getProposal(id: string): EvolutionProposalRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM evolution_proposals WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapProposal(row) : null;
+  }
+
+  listProposals(status?: string): EvolutionProposalRecord[] {
+    const rows = status
+      ? (this.db
+          .prepare('SELECT * FROM evolution_proposals WHERE status = ? ORDER BY created_at DESC')
+          .all(status) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM evolution_proposals ORDER BY created_at DESC')
+          .all() as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapProposal(r));
+  }
+
+  updateProposalStatus(
+    id: string,
+    updates: {
+      status: 'pending' | 'approved' | 'rejected' | 'applied';
+      gitCommit?: string | null;
+      cardMessageId?: string | null;
+    },
+  ): EvolutionProposalRecord | null {
+    const resolvedAt = updates.status === 'pending' ? null : Date.now();
+    this.db
+      .prepare(
+        `UPDATE evolution_proposals
+         SET status = ?,
+             git_commit = COALESCE(?, git_commit),
+             card_message_id = COALESCE(?, card_message_id),
+             resolved_at = COALESCE(?, resolved_at)
+         WHERE id = ?`,
+      )
+      .run(updates.status, updates.gitCommit ?? null, updates.cardMessageId ?? null, resolvedAt, id);
+    return this.getProposal(id);
+  }
+
+  private mapProposal(row: Record<string, unknown>): EvolutionProposalRecord {
+    return {
+      id: String(row.id),
+      targetType: row.target_type as EvolutionProposalRecord['targetType'],
+      targetName: String(row.target_name),
+      targetPath: String(row.target_path),
+      rationale: String(row.rationale),
+      diffText: String(row.diff_text),
+      fullContent: String(row.full_content),
+      status: row.status as EvolutionProposalRecord['status'],
+      notifyChatKey: row.notify_chat_key ? String(row.notify_chat_key) : null,
+      cardMessageId: row.card_message_id ? String(row.card_message_id) : null,
+      gitCommit: row.git_commit ? String(row.git_commit) : null,
+      createdAt: Number(row.created_at),
+      resolvedAt: row.resolved_at !== null && row.resolved_at !== undefined ? Number(row.resolved_at) : null,
+    };
+  }
+
+  // ── Outbound Artifact Queue ──────────────────────────────────────────────
+
+  enqueueOutboundArtifact(chatKey: string, filePath: string, caption?: string): OutboundArtifactQueueItem {
+    const id = `art_${randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO outbound_artifacts_queue (id, chat_key, file_path, caption, status, created_at)
+         VALUES (?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(id, chatKey, filePath, caption ?? null, now);
+    return { id, chatKey, filePath, caption: caption ?? null, status: 'pending', createdAt: now };
+  }
+
+  claimPendingOutboundArtifacts(chatKey: string): OutboundArtifactQueueItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM outbound_artifacts_queue WHERE chat_key = ? AND status = 'pending' ORDER BY created_at ASC`,
+      )
+      .all(chatKey) as Array<Record<string, unknown>>;
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => String(r.id));
+    const stmt = this.db.prepare(`UPDATE outbound_artifacts_queue SET status = 'sent' WHERE id = ?`);
+    for (const id of ids) {
+      stmt.run(id);
+    }
+    return rows.map((r) => ({
+      id: String(r.id),
+      chatKey: String(r.chat_key),
+      filePath: String(r.file_path),
+      caption: r.caption ? String(r.caption) : null,
+      status: 'sent' as const,
+      createdAt: Number(r.created_at),
+    }));
+  }
+}

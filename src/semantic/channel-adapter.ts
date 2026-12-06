@@ -1,0 +1,82 @@
+import type {
+  ApprovalDecision,
+  ApprovalPrompt,
+  CardActionEvent,
+  ChannelStreamHandle,
+  DeliveryTarget,
+  EvolutionProposalView,
+  InboundMessage,
+  InteractiveCardRef,
+  MenuState,
+  OutboundArtifact,
+  QuestionAnswer,
+  QuestionPrompt,
+  StreamOptions,
+} from './types.js';
+
+export type InboundMessageHandler = (message: InboundMessage) => Promise<void>;
+export type CardActionHandler = (action: CardActionEvent) => Promise<Record<string, unknown> | void>;
+
+export interface ChannelAdapter {
+  readonly channelId: string;
+  readonly botId: string;
+  readonly type: string;
+
+  start(handlers: {
+    onMessage: InboundMessageHandler;
+    onCardAction: CardActionHandler;
+  }): Promise<void>;
+  stop(): Promise<void>;
+  getStatus(): { connected: boolean; state: string; lastError?: string | null };
+
+  openStream(target: DeliveryTarget, options?: StreamOptions): Promise<ChannelStreamHandle>;
+  sendText(target: DeliveryTarget, text: string): Promise<string | null>;
+
+  sendApprovalCard(target: DeliveryTarget, req: ApprovalPrompt): Promise<InteractiveCardRef>;
+  updateApprovalCard(ref: InteractiveCardRef, req: ApprovalPrompt, decision: ApprovalDecision): Promise<void>;
+
+  sendQuestionCard(target: DeliveryTarget, req: QuestionPrompt): Promise<InteractiveCardRef>;
+  updateQuestionCard(ref: InteractiveCardRef, req: QuestionPrompt, answer: QuestionAnswer): Promise<void>;
+
+  sendEvolutionProposalCard(
+    target: DeliveryTarget,
+    proposal: EvolutionProposalView,
+  ): Promise<InteractiveCardRef>;
+  updateEvolutionProposalCard(
+    ref: InteractiveCardRef,
+    proposal: EvolutionProposalView,
+    status: 'applied' | 'rejected',
+    detail?: string,
+  ): Promise<void>;
+
+  sendMenuCard(target: DeliveryTarget, state: MenuState): Promise<void>;
+  sendStatusCard(target: DeliveryTarget, title: string, markdown: string): Promise<void>;
+  sendArtifact(target: DeliveryTarget, artifact: OutboundArtifact): Promise<void>;
+  addReaction?(messageId: string, emojiType: string): Promise<void>;
+  removeReaction?(messageId: string, emojiType: string): Promise<void>;
+}
+
+export class ChannelManager {
+  private readonly adapters = new Map<string, ChannelAdapter>();
+
+  register(adapter: ChannelAdapter): void {
+    this.adapters.set(adapter.channelId, adapter);
+  }
+
+  get(channelId: string): ChannelAdapter | undefined {
+    return this.adapters.get(channelId);
+  }
+
+  list(): ChannelAdapter[] {
+    return Array.from(this.adapters.values());
+  }
+
+  listByBot(botId: string): ChannelAdapter[] {
+    return this.list().filter((a) => a.botId === botId);
+  }
+
+  async stopAll(): Promise<void> {
+    await Promise.all(this.list().map((a) => a.stop().catch(() => undefined)));
+    this.adapters.clear();
+  }
+}

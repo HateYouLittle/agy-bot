@@ -1,0 +1,104 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import type { ZodType, ZodTypeDef } from 'zod';
+import { detectAgyBinary, getHomePaths } from './paths.js';
+import { GlobalConfigSchema, SharedMcpPoolSchema, type GlobalConfig, type SharedMcpPool } from './schema.js';
+
+export function loadHomeEnv(customHome?: string): void {
+  const { home } = getHomePaths(customHome);
+  const envFile = join(home, '.env');
+  if (!existsSync(envFile)) return;
+  const lines = readFileSync(envFile, 'utf8').split('\n');
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (!(key in process.env)) {
+      process.env[key] = val;
+    }
+  }
+}
+
+export function ensureDir(dirPath: string): void {
+  if (!existsSync(dirPath)) {
+    mkdirSync(dirPath, { recursive: true });
+  }
+}
+
+export function writeJsonAtomic(filePath: string, data: unknown): void {
+  ensureDir(dirname(filePath));
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  renameSync(tmpPath, filePath);
+}
+
+export function writeTextAtomic(filePath: string, text: string): void {
+  ensureDir(dirname(filePath));
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpPath, text, 'utf8');
+  renameSync(tmpPath, filePath);
+}
+
+export function readJsonValidated<T>(filePath: string, schema: ZodType<T, ZodTypeDef, unknown>): T {
+  const raw = readFileSync(filePath, 'utf8');
+  const parsed = JSON.parse(raw) as unknown;
+  return schema.parse(parsed);
+}
+
+export function initHomeStorage(customHome?: string): GlobalConfig {
+  loadHomeEnv(customHome);
+  const paths = getHomePaths(customHome);
+  ensureDir(paths.home);
+  ensureDir(paths.sharedDir);
+  ensureDir(paths.sharedSkillsDir);
+  ensureDir(paths.sharedRulesDir);
+  ensureDir(paths.botsDir);
+
+  if (!existsSync(paths.sharedMcpPoolFile)) {
+    const emptyPool: SharedMcpPool = SharedMcpPoolSchema.parse({});
+    writeJsonAtomic(paths.sharedMcpPoolFile, emptyPool);
+  }
+
+  if (existsSync(paths.configFile)) {
+    return readJsonValidated(paths.configFile, GlobalConfigSchema);
+  }
+
+  const config = GlobalConfigSchema.parse({
+    version: 1,
+    agyBinary: detectAgyBinary(),
+    controlPlane: {
+      enabled: true,
+      host: '127.0.0.1',
+      port: 18790,
+      token: randomBytes(24).toString('hex'),
+    },
+    logging: { level: 'info' },
+  });
+  writeJsonAtomic(paths.configFile, config);
+  return config;
+}
+
+export function loadGlobalConfig(customHome?: string): GlobalConfig {
+  loadHomeEnv(customHome);
+  const paths = getHomePaths(customHome);
+  if (!existsSync(paths.configFile)) {
+    return initHomeStorage(customHome);
+  }
+  return readJsonValidated(paths.configFile, GlobalConfigSchema);
+}
+
+export function saveGlobalConfig(config: GlobalConfig, customHome?: string): void {
+  const paths = getHomePaths(customHome);
+  const validated = GlobalConfigSchema.parse(config);
+  writeJsonAtomic(paths.configFile, validated);
+}

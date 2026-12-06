@@ -1,0 +1,176 @@
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { getBotPaths, getHomePaths } from '../config/paths.js';
+import { BotConfigSchema, type BotConfig, type ChannelBinding } from '../config/schema.js';
+import { initHomeStorage, readJsonValidated, writeJsonAtomic, writeTextAtomic } from '../config/store.js';
+import { GitVersioner } from './git-versioner.js';
+import { WorkspaceSync } from './workspace-sync.js';
+
+function defaultSoulMd(name: string, description: string): string {
+  return `# SOUL — ${name}
+
+${description ? `${description}\n\n` : ''}## Identity & Tone
+- You are **${name}**, a persistent, thoughtful, self-evolving AI assistant running on Antigravity CLI.
+- Communicate clearly, concisely, and directly in the user's language (defaulting to Chinese when addressed in Chinese).
+- Be honest about uncertainty, verify claims against real tool output, and respect security boundaries.
+
+## Core Principles
+- Preserve user preferences and key decisions in your dedicated long-term memory.
+- When you discover a repeatable multi-step workflow, propose packaging it as a reusable skill.
+- Never fabricate file paths, command results, or memory entries.
+`;
+}
+
+function defaultUserMd(): string {
+  return `# USER
+
+_No user profile notes recorded yet. Update this via \`memory_upsert(scope="user", ...)\` as you learn user preferences._
+`;
+}
+
+function defaultMemoryMd(): string {
+  return `# MEMORY
+
+_No long-term memory notes recorded yet. Update this via \`memory_upsert(scope="memory", ...)\`._
+`;
+}
+
+export interface CreateBotInput {
+  id: string;
+  name?: string;
+  description?: string;
+  defaultModel?: string;
+  defaultMode?: 'default' | 'accept-edits' | 'auto' | 'plan';
+  skillGovernance?: 'approval' | 'auto' | 'manual';
+  soulText?: string;
+}
+
+export class BotRegistry {
+  private readonly workspaceSync: WorkspaceSync;
+
+  constructor(private readonly customHome?: string) {
+    this.workspaceSync = new WorkspaceSync(customHome);
+  }
+
+  listBots(): BotConfig[] {
+    initHomeStorage(this.customHome);
+    const { botsDir } = getHomePaths(this.customHome);
+    const entries = readdirSync(botsDir, { withFileTypes: true });
+    const bots: BotConfig[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const paths = getBotPaths(entry.name, this.customHome);
+      if (!existsSync(paths.configFile)) continue;
+      bots.push(readJsonValidated(paths.configFile, BotConfigSchema));
+    }
+    return bots.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  getBot(botId: string): BotConfig {
+    const paths = getBotPaths(botId, this.customHome);
+    if (!existsSync(paths.configFile)) {
+      throw new Error(`Bot "${botId}" not found`);
+    }
+    return readJsonValidated(paths.configFile, BotConfigSchema);
+  }
+
+  hasBot(botId: string): boolean {
+    return existsSync(getBotPaths(botId, this.customHome).configFile);
+  }
+
+  createBot(input: CreateBotInput): BotConfig {
+    initHomeStorage(this.customHome);
+    const paths = getBotPaths(input.id, this.customHome);
+    if (existsSync(paths.configFile)) {
+      throw new Error(`Bot "${input.id}" already exists`);
+    }
+
+    const config = BotConfigSchema.parse({
+      id: input.id,
+      name: input.name ?? input.id,
+      description: input.description ?? '',
+      runtime: {
+        defaultModel: input.defaultModel,
+        defaultMode: input.defaultMode ?? 'default',
+      },
+      evolution: {
+        skillGovernance: input.skillGovernance ?? 'approval',
+      },
+    });
+
+    this.workspaceSync.syncBotWorkspace(config);
+    writeJsonAtomic(paths.configFile, config);
+    writeTextAtomic(paths.soulFile, input.soulText ?? defaultSoulMd(config.name, config.description));
+    writeTextAtomic(paths.userFile, defaultUserMd());
+    writeTextAtomic(paths.memoryFile, defaultMemoryMd());
+
+    new GitVersioner(config.id, this.customHome).ensureInitialized();
+    return config;
+  }
+
+  updateBot(botId: string, mutator: (current: BotConfig) => BotConfig): BotConfig {
+    const current = this.getBot(botId);
+    const updated = BotConfigSchema.parse(mutator(current));
+    if (updated.id !== botId) {
+      throw new Error('Cannot change bot id');
+    }
+    const paths = getBotPaths(botId, this.customHome);
+    this.workspaceSync.syncBotWorkspace(updated);
+    writeJsonAtomic(paths.configFile, updated);
+    new GitVersioner(botId, this.customHome).snapshot(`[config] Update bot.json for ${botId}`);
+    return updated;
+  }
+
+  addChannel(botId: string, channel: ChannelBinding): BotConfig {
+    return this.updateBot(botId, (bot) => {
+      if (bot.channels.some((c) => c.id === channel.id)) {
+        throw new Error(`Channel "${channel.id}" already exists on bot "${botId}"`);
+      }
+      return { ...bot, channels: [...bot.channels, channel] };
+    });
+  }
+
+  removeChannel(botId: string, channelId: string): BotConfig {
+    return this.updateBot(botId, (bot) => ({
+      ...bot,
+      channels: bot.channels.filter((c) => c.id !== channelId),
+    }));
+  }
+
+  mountSharedAssets(
+    botId: string,
+    assets: { skills?: string[]; rules?: string[]; mcp?: string[] },
+  ): BotConfig {
+    return this.updateBot(botId, (bot) => ({
+      ...bot,
+      isolation: {
+        ...bot.isolation,
+        mountedSharedSkills: Array.from(
+          new Set([...bot.isolation.mountedSharedSkills, ...(assets.skills ?? [])]),
+        ),
+        mountedSharedRules: Array.from(
+          new Set([...bot.isolation.mountedSharedRules, ...(assets.rules ?? [])]),
+        ),
+        mountedSharedMcp: Array.from(
+          new Set([...bot.isolation.mountedSharedMcp, ...(assets.mcp ?? [])]),
+        ),
+      },
+    }));
+  }
+
+  deleteBot(botId: string): void {
+    const paths = getBotPaths(botId, this.customHome);
+    if (!existsSync(paths.rootDir)) {
+      throw new Error(`Bot "${botId}" not found`);
+    }
+    rmSync(paths.rootDir, { recursive: true, force: true });
+  }
+
+  readIdentityFiles(botId: string): { soul: string; user: string; memory: string } {
+    const paths = getBotPaths(botId, this.customHome);
+    return {
+      soul: existsSync(paths.soulFile) ? readFileSync(paths.soulFile, 'utf8') : '',
+      user: existsSync(paths.userFile) ? readFileSync(paths.userFile, 'utf8') : '',
+      memory: existsSync(paths.memoryFile) ? readFileSync(paths.memoryFile, 'utf8') : '',
+    };
+  }
+}

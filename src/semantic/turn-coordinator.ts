@@ -1,0 +1,595 @@
+import { randomUUID } from 'node:crypto';
+import { extname } from 'node:path';
+import { BotRegistry } from '../bots/bot-registry.js';
+import { getBotPaths } from '../config/paths.js';
+import type { AcpClient } from '../runtime/acp-client.js';
+import type {
+  AcpConfigOption,
+  AcpContentBlock,
+  AcpQuestionParams,
+  AcpRequestPermissionParams,
+  AcpStreamEvent,
+} from '../runtime/acp-protocol.js';
+import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
+import { composeSystemPromptAppend } from '../runtime/prompt-composer.js';
+import { BusyTurnDispatcher } from './busy-dispatcher.js';
+import type { ChannelAdapter, ChannelManager } from './channel-adapter.js';
+import { CommandRouter, isBypassCommand } from './command-router.js';
+import { evaluateChannelAccess } from './router.js';
+import type { SessionStore } from './session-store.js';
+import type {
+  ApprovalDecision,
+  ApprovalPrompt,
+  CardActionEvent,
+  ChannelStreamHandle,
+  DeliveryTarget,
+  InboundMessage,
+  InteractiveCardRef,
+  OutboundArtifact,
+  QuestionAnswer,
+  QuestionPrompt,
+} from './types.js';
+
+interface PendingInteraction {
+  kind: 'approval' | 'question';
+  botId: string;
+  target: DeliveryTarget;
+  cardRef: InteractiveCardRef;
+  prompt: ApprovalPrompt | QuestionPrompt;
+  resolve: (value: unknown) => void;
+}
+
+export interface TurnCompletedHookPayload {
+  botId: string;
+  sessionId: string;
+  chatKey: string;
+  toolCallCount: number;
+  userText: string;
+  assistantText: string;
+}
+
+export interface TurnCoordinatorOptions {
+  customHome?: string;
+  runtimePool: BotRuntimePool;
+  sessionStore: SessionStore;
+  channelManager: ChannelManager;
+  dispatcher?: BusyTurnDispatcher;
+  onTurnCompleted?: (payload: TurnCompletedHookPayload) => void;
+  onEvolveRequested?: (botId: string, target: DeliveryTarget) => Promise<string>;
+  onEvolutionCardAction?: (
+    adapter: ChannelAdapter,
+    action: CardActionEvent,
+  ) => Promise<Record<string, unknown> | void>;
+}
+
+const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+
+export class TurnCoordinator {
+  readonly dispatcher: BusyTurnDispatcher;
+  readonly commandRouter: CommandRouter;
+  private readonly pendingInteractions = new Map<string, PendingInteraction>();
+  private readonly activeSessionTargets = new Map<
+    string,
+    {
+      botId: string;
+      adapter: ChannelAdapter;
+      target: DeliveryTarget;
+      stream: ChannelStreamHandle;
+      toolCallCount: number;
+    }
+  >();
+
+  constructor(private readonly options: TurnCoordinatorOptions) {
+    this.dispatcher = options.dispatcher ?? new BusyTurnDispatcher();
+    this.commandRouter = new CommandRouter({
+      customHome: options.customHome,
+      runtimePool: options.runtimePool,
+      sessionStore: options.sessionStore,
+      dispatcher: this.dispatcher,
+      onCompactRequested: (botId, target) => this.compactSession(botId, target),
+      onEvolveRequested: options.onEvolveRequested,
+    });
+  }
+
+  async handleInboundMessage(adapter: ChannelAdapter, message: InboundMessage): Promise<void> {
+    const bot = new BotRegistry(this.options.customHome).getBot(adapter.botId);
+    const binding = bot.channels.find((c) => c.id === adapter.channelId);
+    if (!binding) return;
+
+    const access = evaluateChannelAccess(binding, message);
+    if (!access.allowed) {
+      return;
+    }
+
+    const ensureSession = (
+      botId: string,
+      target: DeliveryTarget,
+      opts?: { forceNew?: boolean; title?: string },
+    ) => this.ensureAcpSession(botId, target, opts);
+
+    // Immediate control / read-only slash commands bypass the busy queue
+    if (isBypassCommand(message.text)) {
+      await this.commandRouter.handleTextCommand(adapter, message, ensureSession);
+      return;
+    }
+
+    // Also allow /new, /compact, /evolve via command router when idle or emit busy warning inside handler
+    if (message.text.trim().startsWith('/')) {
+      const handled = await this.commandRouter.handleTextCommand(adapter, message, ensureSession);
+      if (handled) return;
+    }
+
+    this.dispatcher.dispatch(
+      message,
+      async (msg, steerNotes) => {
+        await this.executeTurn(adapter, msg, steerNotes);
+      },
+      async (pos) => {
+        await adapter.sendText(
+          message.target,
+          `⏳ 当前有任务正在执行，你的消息已加入队列（第 ${pos} 位）。如需打断请发送 \`/stop\`，补充指令请发送 \`/steer <内容>\`。`,
+        );
+      },
+    );
+  }
+
+  async handleCardAction(
+    adapter: ChannelAdapter,
+    action: CardActionEvent,
+  ): Promise<Record<string, unknown> | void> {
+    const kind = String(action.value.kind ?? '');
+
+    if (kind === 'evolution') {
+      if (this.options.onEvolutionCardAction) {
+        return await this.options.onEvolutionCardAction(adapter, action);
+      }
+      return;
+    }
+
+    if (kind === 'approval' || kind === 'question') {
+      const requestId = String(action.value.requestId ?? '');
+      const pending = this.pendingInteractions.get(requestId);
+      if (!pending) {
+        return { toast: { type: 'info', content: '该交互已过期或已处理' } };
+      }
+      this.pendingInteractions.delete(requestId);
+
+      if (pending.kind === 'approval') {
+        const optionId = String(action.value.optionId ?? '');
+        const label = String(action.value.label ?? optionId);
+        const decision: ApprovalDecision = optionId
+          ? { outcome: 'selected', optionId, label }
+          : { outcome: 'cancelled', label: '已取消' };
+        await adapter.updateApprovalCard(
+          pending.cardRef,
+          pending.prompt as ApprovalPrompt,
+          decision,
+        );
+        pending.resolve({
+          outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' },
+        });
+        return { toast: { type: 'success', content: `已选择: ${label}` } };
+      }
+
+      if (pending.kind === 'question') {
+        const selectedOptionId = action.selectedOption ?? (action.value.optionId ? String(action.value.optionId) : undefined);
+        const answer: QuestionAnswer = selectedOptionId
+          ? { action: 'accept', selectedOptionId, text: selectedOptionId }
+          : { action: 'cancel' };
+        await adapter.updateQuestionCard(
+          pending.cardRef,
+          pending.prompt as QuestionPrompt,
+          answer,
+        );
+        pending.resolve(
+          answer.action === 'accept'
+            ? { action: 'accept', content: { selection: answer.selectedOptionId } }
+            : { action: 'cancel' },
+        );
+        return { toast: { type: 'success', content: '已提交回答' } };
+      }
+    }
+
+    if (kind === 'menu') {
+      const target: DeliveryTarget = {
+        channelId: action.channelId,
+        channelType: adapter.type,
+        chatId: action.chatId,
+        chatType: 'p2p',
+        chatKey: `${action.channelId}:p2p:${action.chatId}`,
+      };
+      // Try finding an existing session for either p2p or group with this chatId
+      const sessions = this.options.sessionStore.listSessions(adapter.botId, 50);
+      const matched = sessions.find(
+        (s) => s.channelId === action.channelId && s.chatKey.includes(`:${action.chatId}`),
+      );
+      if (matched) {
+        target.chatKey = matched.chatKey;
+        target.chatType = matched.chatKey.includes(':group:') ? 'group' : 'p2p';
+      }
+
+      const feedback = await this.commandRouter.handleMenuCardAction(
+        adapter,
+        action,
+        target,
+        (botId, tgt, opts) => this.ensureAcpSession(botId, tgt, opts),
+      );
+      if (feedback) {
+        return { toast: { type: 'info', content: feedback } };
+      }
+    }
+  }
+
+  private async ensureAcpSession(
+    botId: string,
+    target: DeliveryTarget,
+    opts?: { forceNew?: boolean; title?: string; extraPromptSection?: string },
+  ): Promise<{ sessionId: string; configOptions: AcpConfigOption[] }> {
+    const client = await this.options.runtimePool.getClient(botId);
+    this.wireClientInteractionHandlers(botId, client);
+
+    const bot = new BotRegistry(this.options.customHome).getBot(botId);
+    const mcpServers = this.options.runtimePool.buildMcpServers(botId, target.chatKey);
+    const existing = opts?.forceNew
+      ? null
+      : this.options.sessionStore.getSession(botId, target.chatKey);
+
+    if (existing) {
+      try {
+        const cwd = this.getBotWorkspace(botId);
+        const loaded = await client.loadSession(
+          existing.agySessionId,
+          cwd,
+          mcpServers,
+        ).catch(async () => {
+          return await client.resumeSession(existing.agySessionId, cwd, mcpServers);
+        });
+        const configOptions = loaded.configOptions ?? [];
+        this.commandRouter.cacheConfigOptions(target.chatKey, configOptions);
+        return { sessionId: existing.agySessionId, configOptions };
+      } catch {
+        // Fall through to create a fresh session if old session can no longer be loaded
+      }
+    }
+
+    const systemPromptAppend = composeSystemPromptAppend(botId, {
+      customHome: this.options.customHome,
+      extraSection: opts?.extraPromptSection,
+    });
+
+    const created = await client.newSession({
+      cwd: this.getBotWorkspace(botId),
+      mcpServers,
+      _meta: {
+        antigravity: {
+          systemPrompt: {
+            append: systemPromptAppend,
+          },
+        },
+      },
+    });
+
+    let configOptions = created.configOptions ?? [];
+
+    // Apply bot defaults if configured
+    if (bot.runtime.defaultModel) {
+      try {
+        const res = await client.setConfigOption(created.sessionId, 'model', bot.runtime.defaultModel);
+        if (res.configOptions) configOptions = res.configOptions;
+      } catch {
+        // ignore if default model unavailable
+      }
+    }
+    if (bot.runtime.defaultEffort) {
+      try {
+        const res = await client.setConfigOption(
+          created.sessionId,
+          'thought_level',
+          bot.runtime.defaultEffort,
+        );
+        if (res.configOptions) configOptions = res.configOptions;
+      } catch {
+        // ignore
+      }
+    }
+    if (bot.runtime.defaultMode && bot.runtime.defaultMode !== 'default') {
+      try {
+        const res = await client.setConfigOption(created.sessionId, 'mode', bot.runtime.defaultMode);
+        if (res.configOptions) configOptions = res.configOptions;
+      } catch {
+        // ignore
+      }
+    }
+
+    this.options.sessionStore.saveSession(botId, {
+      chatKey: target.chatKey,
+      channelId: target.channelId,
+      agySessionId: created.sessionId,
+      title: opts?.title ?? existing?.title ?? '',
+      model: bot.runtime.defaultModel ?? created.models?.currentModelId ?? null,
+      effort: bot.runtime.defaultEffort ?? null,
+      mode: bot.runtime.defaultMode ?? created.modes?.currentModeId ?? null,
+    });
+    this.commandRouter.cacheConfigOptions(target.chatKey, configOptions);
+    return { sessionId: created.sessionId, configOptions };
+  }
+
+  private getBotWorkspace(botId: string): string {
+    return getBotPaths(botId, this.options.customHome).workspaceDir;
+  }
+
+  private wireClientInteractionHandlers(botId: string, client: AcpClient): void {
+    if (client.listenerCount('__wired') > 0) return;
+    client.on('__wired', () => {});
+
+    client.setPermissionHandler(async (params: AcpRequestPermissionParams) => {
+      const ctx = this.activeSessionTargets.get(params.sessionId);
+      if (!ctx) {
+        const rejectOpt = params.options.find((o) => o.kind.startsWith('reject'));
+        return rejectOpt
+          ? { outcome: { outcome: 'selected', optionId: rejectOpt.optionId } }
+          : { outcome: { outcome: 'cancelled' } };
+      }
+
+      const requestId = `perm_${randomUUID().slice(0, 8)}`;
+      const prompt: ApprovalPrompt = {
+        requestId,
+        botId,
+        toolTitle: params.toolCall?.title ?? '工具执行审批',
+        toolKind: params.toolCall?.kind,
+        inputSummary: params.toolCall?.rawInput
+          ? JSON.stringify(params.toolCall.rawInput, null, 2).slice(0, 800)
+          : '',
+        options: params.options,
+      };
+
+      // Rotate stream card so interaction card appears cleanly below progress, and new answer card appears below it
+      await ctx.stream.rotate();
+      const cardRef = await ctx.adapter.sendApprovalCard(ctx.target, prompt);
+      ctx.stream.interactionPresented();
+
+      return await new Promise((resolve) => {
+        this.pendingInteractions.set(requestId, {
+          kind: 'approval',
+          botId,
+          target: ctx.target,
+          cardRef,
+          prompt,
+          resolve: resolve as (v: unknown) => void,
+        });
+      });
+    });
+
+    client.setQuestionHandler(async (_method: string, params: AcpQuestionParams) => {
+      const ctx = this.activeSessionTargets.get(params.sessionId);
+      if (!ctx) return { action: 'cancel' };
+
+      const requestId = `q_${randomUUID().slice(0, 8)}`;
+      const prompt: QuestionPrompt = {
+        requestId,
+        botId,
+        title: params.title ?? '需要你的确认',
+        prompt: params.message ?? params.prompt ?? '请选择或回复你的确认信息：',
+        options: (params.options ?? []).map((o, idx) => ({
+          id: o.id ?? o.value ?? String(idx),
+          label: o.label ?? o.value ?? `选项 ${idx + 1}`,
+          description: o.description,
+        })),
+      };
+
+      await ctx.stream.rotate();
+      const cardRef = await ctx.adapter.sendQuestionCard(ctx.target, prompt);
+      ctx.stream.interactionPresented();
+
+      return await new Promise((resolve) => {
+        this.pendingInteractions.set(requestId, {
+          kind: 'question',
+          botId,
+          target: ctx.target,
+          cardRef,
+          prompt,
+          resolve: resolve as (v: unknown) => void,
+        });
+      });
+    });
+  }
+
+  private async executeTurn(
+    adapter: ChannelAdapter,
+    message: InboundMessage,
+    steerNotes: string[],
+  ): Promise<void> {
+    const botId = adapter.botId;
+    const target = message.target;
+    const { sessionId } = await this.ensureAcpSession(botId, target);
+    const client = await this.options.runtimePool.getClient(botId);
+
+    const activeHandle = this.dispatcher.getActiveTurn(target.chatKey);
+    if (activeHandle) {
+      activeHandle.botId = botId;
+      activeHandle.sessionId = sessionId;
+    }
+
+    if (adapter.addReaction && message.messageId) {
+      void adapter.addReaction(message.messageId, 'THINKING').catch(() => undefined);
+    }
+
+    const stream = await adapter.openStream(target, {
+      initialText: '已连接 Antigravity，正在思考…',
+      signal: activeHandle?.abortController.signal,
+    });
+
+    const sessionCtx = {
+      botId,
+      adapter,
+      target,
+      stream,
+      toolCallCount: 0,
+    };
+    this.activeSessionTargets.set(sessionId, sessionCtx);
+
+    let fullText = '';
+    const toolSummaries: string[] = [];
+
+    const onUpdate = (evt: AcpStreamEvent) => {
+      if (evt.sessionId !== sessionId) return;
+      if (evt.type === 'text_delta') {
+        fullText += evt.text;
+        void stream.setContent(fullText);
+      } else if (evt.type === 'thought_delta') {
+        void stream.pushProgress?.({ kind: 'thought', title: '思考中', detail: evt.text });
+      } else if (evt.type === 'tool_call') {
+        sessionCtx.toolCallCount += 1;
+        toolSummaries.push(`${evt.title} (${evt.status})`);
+        void stream.pushProgress?.({
+          kind: 'tool_start',
+          title: evt.title,
+          detail: evt.rawInput ? JSON.stringify(evt.rawInput).slice(0, 300) : undefined,
+        });
+        if (!fullText) {
+          void stream.setContent(`🔧 正在调用工具：\`${evt.title}\`…`, { transient: true });
+        }
+      } else if (evt.type === 'tool_call_update') {
+        if (evt.status === 'completed' || evt.status === 'failed') {
+          void stream.pushProgress?.({
+            kind: 'tool_end',
+            title: evt.title ?? 'tool',
+            detail: evt.status,
+          });
+        }
+      }
+    };
+
+    client.on('session_update', onUpdate);
+
+    try {
+      const contentBlocks = this.buildPromptBlocks(message);
+      await client.prompt(sessionId, contentBlocks);
+
+      // If user sent /steer notes during execution, run follow-up prompt in same turn loop
+      while (steerNotes.length > 0) {
+        const extra = steerNotes.splice(0).join('\n');
+        fullText += '\n\n---\n\n';
+        await client.prompt(sessionId, [{ type: 'text', text: `[用户补充引导指令]\n${extra}` }]);
+      }
+
+      const finalResponse = fullText.trim() || '（本轮执行完成，无文本输出）';
+      await stream.finish(finalResponse);
+
+      // Persist conversation transcript in SQLite FTS5
+      const store = this.options.sessionStore.getStore(botId);
+      store.appendMessage({ sessionId, role: 'user', content: message.text });
+      store.appendMessage({
+        sessionId,
+        role: 'assistant',
+        content: finalResponse,
+        toolSummaryJson: toolSummaries.length ? JSON.stringify(toolSummaries) : null,
+      });
+
+      // Deliver any outbound artifacts explicitly registered via artifact_send MCP tool
+      const pendingArtifacts = store.claimPendingOutboundArtifacts(target.chatKey);
+      for (const item of pendingArtifacts) {
+        const artifact: OutboundArtifact = {
+          filePath: item.filePath,
+          fileName: item.filePath.split('/').pop() ?? 'artifact',
+          kind: IMAGE_EXTENSIONS.has(extname(item.filePath).toLowerCase()) ? 'image' : 'file',
+          caption: item.caption ?? undefined,
+        };
+        try {
+          await adapter.sendArtifact(target, artifact);
+        } catch (err) {
+          await adapter.sendText(
+            target,
+            `⚠️ 文件发送失败（\`${artifact.fileName}\`）：${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      // Notify post-turn evolution hook
+      this.options.onTurnCompleted?.({
+        botId,
+        sessionId,
+        chatKey: target.chatKey,
+        toolCallCount: sessionCtx.toolCallCount,
+        userText: message.text,
+        assistantText: finalResponse,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await stream.abort(msg);
+      await adapter.sendText(target, `❌ 执行出错：${msg}`);
+    } finally {
+      client.off('session_update', onUpdate);
+      this.activeSessionTargets.delete(sessionId);
+      if (adapter.removeReaction && message.messageId) {
+        void adapter.removeReaction(message.messageId, 'THINKING').catch(() => undefined);
+      }
+    }
+  }
+
+  private buildPromptBlocks(message: InboundMessage): AcpContentBlock[] {
+    const parts: string[] = [];
+    if (message.quote?.text) {
+      parts.push(`[引用消息]\n> ${message.quote.text}`);
+    }
+    const fileNotes = message.attachments
+      .filter((a) => a.kind === 'file')
+      .map((a) => `- 附件文件 \`${a.fileName}\` 已保存至 \`${a.localPath}\``);
+    if (fileNotes.length > 0) {
+      parts.push(`[入站附件]\n${fileNotes.join('\n')}`);
+    }
+    parts.push(message.text);
+
+    const blocks: AcpContentBlock[] = [{ type: 'text', text: parts.join('\n\n') }];
+    for (const att of message.attachments) {
+      if (att.kind === 'image' && att.base64Data) {
+        blocks.push({
+          type: 'image',
+          data: att.base64Data,
+          mimeType: att.mimeType ?? 'image/png',
+        });
+      }
+    }
+    return blocks;
+  }
+
+  private async compactSession(botId: string, target: DeliveryTarget): Promise<void> {
+    const adapter = this.options.channelManager.get(target.channelId);
+    const existing = this.options.sessionStore.getSession(botId, target.chatKey);
+    if (!existing) {
+      await adapter?.sendText(target, '当前聊天尚未创建会话，无需压缩。');
+      return;
+    }
+
+    const client = await this.options.runtimePool.getClient(botId);
+    let summary = '';
+    const capture = (evt: AcpStreamEvent) => {
+      if (evt.sessionId === existing.agySessionId && evt.type === 'text_delta') {
+        summary += evt.text;
+      }
+    };
+    client.on('session_update', capture);
+    try {
+      await client.prompt(existing.agySessionId, [
+        {
+          type: 'text',
+          text: '请用简洁的结构化要点总结截至目前我们的核心目标、已完成事项、关键约束和待办，作为交接摘要（只输出摘要，不要执行工具）。',
+        },
+      ]);
+    } finally {
+      client.off('session_update', capture);
+    }
+
+    await this.ensureAcpSession(botId, target, {
+      forceNew: true,
+      title: existing.title ? `${existing.title} (压缩续接)` : '压缩续接会话',
+      extraPromptSection: `# Compacted Context Handoff\n${summary.trim()}`,
+    });
+
+    await adapter?.sendStatusCard(
+      target,
+      '🗜️ 已完成会话压缩并开启新上下文',
+      summary.trim() || '已完成交接。',
+    );
+  }
+}
