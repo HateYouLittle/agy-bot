@@ -2,6 +2,8 @@
 
 基于 **Antigravity CLI (`agy`)** 构建的**多 Bot、多 IM 渠道、类 Hermes Agent 自进化**智能体网关平台。
 
+> 详细安装、飞书配置、后台常驻部署（`launchd` / `systemd`）、升级与排查见：[部署与运维指南](docs/DEPLOYMENT.md)
+
 ## 核心特性
 
 1. **多 Bot 强隔离 + 可选公共资产池**
@@ -45,7 +47,9 @@ agy-bot reload         # 等价于 agy-bot gateway reload
 - `/new [标题]`：开启新会话
 - `/stop`：中止当前运行中的任务
 - `/steer <指令>`：在任务执行过程中注入补充引导
-- `/model` / `/effort` / `/permission`：查看或切换模型、推理等级、权限模式
+- `/model` / `/effort` / `/permission`：查看或切换模型、推理等级、权限模式（自动持久化为 Bot 默认）
+- `/approval [smart|turbo|strict]`（快捷 `/turbo`、`/smart`）：切换工具审批策略
+- `/compact`：压缩总结当前会话并切换干净上下文
 - `/history [N]`：查看最近历史消息（仅私聊）
 - `/memory [关键词]`：查看或检索当前 Bot 专属长期记忆
 - `/skills`：查看私有与挂载技能列表
