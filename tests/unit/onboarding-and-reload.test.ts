@@ -60,6 +60,7 @@ describe('Feishu Onboarding, .env Secret Store & Hot-Reload', () => {
         seenUrl = url;
       },
       registerAppFn: async (opts) => {
+        expect(opts.domain).toBe('accounts.feishu.cn');
         expect(opts.createOnly).toBe(true);
         expect(opts.appPreset?.name).toBe('Research Bot');
         expect(opts.addons).toEqual(FEISHU_ONBOARD_ADDONS);

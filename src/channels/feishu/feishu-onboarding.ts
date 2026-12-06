@@ -89,11 +89,11 @@ export async function registerFeishuAppViaQr(
   options: QrRegistrationOptions,
 ): Promise<QrRegistrationResult> {
   const fn = options.registerAppFn ?? lark.registerApp;
-  const domainUrl =
-    options.domain === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
+  const registrationDomain =
+    options.domain === 'lark' ? 'accounts.larksuite.com' : 'accounts.feishu.cn';
 
   const result = await fn({
-    domain: domainUrl,
+    domain: registrationDomain,
     source: 'agy-bot',
     createOnly: options.createOnly ?? true,
     appId: options.existingAppId,
