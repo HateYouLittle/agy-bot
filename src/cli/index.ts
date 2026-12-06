@@ -11,6 +11,7 @@ import { BotSqliteStore } from '../memory/sqlite-store.js';
 import { ChannelManager } from '../semantic/channel-adapter.js';
 import { SessionStore } from '../semantic/session-store.js';
 import { runBotOnboardWizard, triggerGatewayReload } from './onboard.js';
+import { runInteractiveSetupMenu } from './setup-menu.js';
 
 export function buildCli(): Command {
   const program = new Command();
@@ -21,6 +22,55 @@ export function buildCli(): Command {
     .option('--home <dir>', 'Override AGY_BOT_HOME directory');
 
   const homeOf = () => program.opts<{ home?: string }>().home;
+
+  const startGateway = async () => {
+    initHomeStorage(homeOf());
+    const gateway = new AgyBotGateway({ customHome: homeOf() });
+    await gateway.start();
+
+    const shutdown = async () => {
+      console.log('\n[agy-bot] Shutting down...');
+      await gateway.stop();
+      process.exit(0);
+    };
+    process.on('SIGINT', () => void shutdown());
+    process.on('SIGTERM', () => void shutdown());
+  };
+
+  const printStatus = async () => {
+    const cfg = loadGlobalConfig(homeOf());
+    const url = `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/status`;
+    try {
+      const resp = await fetch(url, {
+        headers: { authorization: `Bearer ${cfg.controlPlane.token}` },
+      });
+      const data = await resp.json();
+      console.log(JSON.stringify(data, null, 2));
+    } catch (err) {
+      console.error(
+        `Gateway is not reachable at ${url}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      process.exitCode = 1;
+    }
+  };
+
+  program.action(async () => {
+    await runInteractiveSetupMenu(homeOf());
+  });
+
+  program
+    .command('setup')
+    .description('Interactive setup hub (create bots, bind Feishu QR, edit defaults, hot-reload)')
+    .action(async () => {
+      await runInteractiveSetupMenu(homeOf());
+    });
+
+  program
+    .command('new [botId]')
+    .description('Quick wizard to create a new bot and bind Feishu via QR scan')
+    .action(async (botId?: string) => {
+      await runBotOnboardWizard({ initialBotId: botId, customHome: homeOf() });
+    });
 
   program
     .command('init')
@@ -304,22 +354,38 @@ export function buildCli(): Command {
       console.log(`Rolled back "${botId}" to ${res.targetSha.slice(0, 7)}`);
     });
 
+  const gatewayCmd = program.command('gateway').description('Manage gateway & interactive setup (hermes-style)');
+
+  gatewayCmd
+    .command('setup')
+    .description('Interactive setup hub (create bots, bind Feishu QR, edit defaults, hot-reload)')
+    .action(async () => {
+      await runInteractiveSetupMenu(homeOf());
+    });
+
+  gatewayCmd
+    .command('start')
+    .description('Start the multi-bot IM gateway and local Control Plane API')
+    .action(startGateway);
+
+  gatewayCmd
+    .command('reload [botId]')
+    .description('Hot-reload bot channel bindings into the running gateway without restart')
+    .action(async (botId?: string) => {
+      const res = await triggerGatewayReload(botId, homeOf());
+      console.log(res.message);
+      if (!res.ok) process.exitCode = 1;
+    });
+
+  gatewayCmd
+    .command('status')
+    .description('Query running gateway status via local Control Plane API')
+    .action(printStatus);
+
   program
     .command('start')
     .description('Start the multi-bot IM gateway and local Control Plane API')
-    .action(async () => {
-      initHomeStorage(homeOf());
-      const gateway = new AgyBotGateway({ customHome: homeOf() });
-      await gateway.start();
-
-      const shutdown = async () => {
-        console.log('\n[agy-bot] Shutting down...');
-        await gateway.stop();
-        process.exit(0);
-      };
-      process.on('SIGINT', () => void shutdown());
-      process.on('SIGTERM', () => void shutdown());
-    });
+    .action(startGateway);
 
   program
     .command('reload [botId]')
@@ -333,22 +399,7 @@ export function buildCli(): Command {
   program
     .command('status')
     .description('Query running gateway status via local Control Plane API')
-    .action(async () => {
-      const cfg = loadGlobalConfig(homeOf());
-      const url = `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/status`;
-      try {
-        const resp = await fetch(url, {
-          headers: { authorization: `Bearer ${cfg.controlPlane.token}` },
-        });
-        const data = await resp.json();
-        console.log(JSON.stringify(data, null, 2));
-      } catch (err) {
-        console.error(
-          `Gateway is not reachable at ${url}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-        process.exitCode = 1;
-      }
-    });
+    .action(printStatus);
 
   return program;
 }

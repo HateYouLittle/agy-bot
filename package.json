@@ -7,7 +7,7 @@
     "agy-bot": "./dist/bin/agy-bot.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && chmod +x dist/bin/agy-bot.js",
     "typecheck": "tsc --noEmit",
     "dev": "tsx bin/agy-bot.ts",
     "test": "vitest run tests/unit",

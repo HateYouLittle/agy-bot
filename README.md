@@ -25,26 +25,18 @@
 ```bash
 npm install
 npm run build
+ln -sf "$(pwd)/dist/bin/agy-bot.js" ~/.local/bin/agy-bot
 
-# 1. 初始化 ~/.agy-bot/（自动探测 agy 二进制）
-node dist/bin/agy-bot.js init
+# 1. 打开全流程交互式引导控制台（同 hermes gateway setup 体验）
+agy-bot setup          # 或直接运行 agy-bot / agy-bot gateway setup
 
-# 2. 推荐：交互式引导创建 Bot + 飞书扫码一键建应用并绑定（支持自动热加载）
-node dist/bin/agy-bot.js onboard
+# 2. 直接进入新建 Bot + 飞书扫码绑定向导
+agy-bot new
 
-# 或者手动命令行创建并绑定已有飞书应用
-node dist/bin/agy-bot.js bot create assistant --name "研发助手" --mode auto
-export FEISHU_APP_SECRET="your_app_secret"
-node dist/bin/agy-bot.js bot channel add assistant \
-  --id feishu-main \
-  --app-id cli_xxxxxxxx \
-  --app-secret env:FEISHU_APP_SECRET
-
-# 3. 启动多 Bot 网关与本地控制面 API (127.0.0.1:18790)
-node dist/bin/agy-bot.js start
-
-# 4. 后续新增 Bot/渠道后，无需重启网关即可热加载生效
-node dist/bin/agy-bot.js reload
+# 3. 启动网关（后台运行可查看状态与零停机热加载）
+agy-bot start          # 等价于 agy-bot gateway start
+agy-bot status         # 等价于 agy-bot gateway status
+agy-bot reload         # 等价于 agy-bot gateway reload
 ```
 
 ## 常用飞书斜杠命令
