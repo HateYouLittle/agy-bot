@@ -1,4 +1,14 @@
-import { existsSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readlinkSync,
+  symlinkSync,
+  unlinkSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getBotPaths, getHomePaths } from '../config/paths.js';
@@ -60,6 +70,112 @@ function toAcpMcpEntry(name: string, spec: McpServerSpec): AcpMcpServerEntry {
   };
 }
 
+const SAFE_AUTH_SUBDIRS = ['', 'antigravity-cli', 'antigravity'] as const;
+
+export function isGeminiAuthFilename(filename: string): boolean {
+  if (/(\.log|\.db(?:-wal|-shm)?|\.tmp|\.lock)$/i.test(filename)) {
+    return false;
+  }
+  return /^(?:.*(?:oauth|token|cred).*|auth\.json|google_accounts\.json)$/i.test(filename);
+}
+
+/**
+ * Symlinks host `~/.gemini` OAuth/credential files into an isolated `--gemini-dir` so headless
+ * Linux hosts (which store tokens on disk rather than macOS Keychain) authenticate cleanly
+ * without exposing host `config/`, `skills/`, `rules/`, `plugins/`, or `projects/`.
+ */
+export function syncIsolatedGeminiAuthFiles(
+  hostGeminiDir: string,
+  isolatedGeminiDir: string,
+): string[] {
+  if (!existsSync(hostGeminiDir) || resolve(hostGeminiDir) === resolve(isolatedGeminiDir)) {
+    return [];
+  }
+
+  const linked: string[] = [];
+  for (const subdir of SAFE_AUTH_SUBDIRS) {
+    const srcDir = subdir ? join(hostGeminiDir, subdir) : hostGeminiDir;
+    if (!existsSync(srcDir)) continue;
+
+    let entries;
+    try {
+      entries = readdirSync(srcDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+      if (!isGeminiAuthFilename(entry.name)) continue;
+
+      const srcPath = join(srcDir, entry.name);
+      const destDir = subdir ? join(isolatedGeminiDir, subdir) : isolatedGeminiDir;
+      const destPath = join(destDir, entry.name);
+
+      try {
+        mkdirSync(destDir, { recursive: true, mode: 0o700 });
+        let destStat: ReturnType<typeof lstatSync> | null = null;
+        try {
+          destStat = lstatSync(destPath);
+        } catch {
+          destStat = null;
+        }
+        if (destStat) {
+          if (!destStat.isSymbolicLink()) {
+            // Preserve any existing real credential file inside the isolated directory
+            continue;
+          }
+          if (readlinkSync(destPath) === srcPath) {
+            continue;
+          }
+          unlinkSync(destPath);
+        }
+        symlinkSync(srcPath, destPath);
+        linked.push(destPath);
+      } catch {
+        // Non-fatal: continue linking any remaining auth files
+      }
+    }
+  }
+  return linked;
+}
+
+/**
+ * Repairs directories inside an isolated `agy` state root that were created with `0600` (missing
+ * owner execute bit `u+x`), which otherwise prevent `agy` from reading subdirectories like `brain/`.
+ */
+export function ensureIsolatedDirPermissions(rootDir: string, maxDepth = 6): string[] {
+  if (!existsSync(rootDir)) return [];
+
+  const repaired: string[] = [];
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+
+  while (queue.length > 0) {
+    const { dir, depth } = queue.shift()!;
+    try {
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+
+      if ((st.mode & 0o700) !== 0o700) {
+        chmodSync(dir, (st.mode & 0o777) | 0o700);
+        repaired.push(dir);
+      }
+
+      if (depth >= maxDepth) continue;
+      const entries = readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          queue.push({ dir: join(dir, entry.name), depth: depth + 1 });
+        }
+      }
+    } catch {
+      // Ignore transient/vanished entries during walk
+    }
+  }
+
+  return repaired;
+}
+
 export class WorkspaceSync {
   constructor(private readonly customHome?: string) {}
 
@@ -80,6 +196,10 @@ export class WorkspaceSync {
 
     // Ensure isolated .gemini-isolated/config directory exists and stays empty (shields host ~/.gemini/config)
     ensureDir(join(paths.geminiIsolatedDir, 'config'));
+    if (bot.isolation.shieldHostGeminiConfig) {
+      syncIsolatedGeminiAuthFiles(join(homedir(), '.gemini'), paths.geminiIsolatedDir);
+    }
+    ensureIsolatedDirPermissions(paths.geminiIsolatedDir);
 
     const skillsEntries =
       bot.isolation.mountedSharedSkills.length > 0

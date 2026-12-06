@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { WorkspaceSync } from '../bots/workspace-sync.js';
 import { detectAgyBinary, getBotPaths } from '../config/paths.js';
@@ -31,6 +32,9 @@ export class BotRuntimePool {
       agyBinary: detectAgyBinary(globalConfig.agyBinary),
       cwd: paths.workspaceDir,
       geminiDir: bot.isolation.shieldHostGeminiConfig ? paths.geminiIsolatedDir : undefined,
+      appDataDir: bot.isolation.shieldHostGeminiConfig
+        ? undefined
+        : join(paths.geminiIsolatedDir, 'antigravity-cli'),
       includeDefaultCustomizations: bot.isolation.includeDefaultCustomizations,
       sandbox: bot.runtime.sandbox,
       addDirs: bot.runtime.extraDirs,

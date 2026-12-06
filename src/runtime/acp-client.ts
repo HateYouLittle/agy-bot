@@ -15,6 +15,7 @@ export interface AcpClientOptions {
   agyBinary: string;
   cwd: string;
   geminiDir?: string;
+  appDataDir?: string;
   includeDefaultCustomizations?: boolean;
   sandbox?: boolean;
   addDirs?: string[];
@@ -73,6 +74,9 @@ export class AcpClient extends EventEmitter {
     }
     if (this.options.geminiDir) {
       args.push('--gemini-dir', this.options.geminiDir);
+    }
+    if (this.options.appDataDir) {
+      args.push('--app-data-dir', this.options.appDataDir);
     }
     if (this.options.sandbox) {
       args.push('--sandbox');

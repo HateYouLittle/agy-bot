@@ -317,3 +317,7 @@ npm test
    - 在飞书会话直接发送 `/turbo` 切为全自动零审批，或发送 `/smart` 仅自动放行只读命令/工具；也可通过 `agy-bot bot set <botId> --approval smart|turbo` 持久化修改默认策略。
 4. **日志提示找不到 `agy` 二进制**
    - 在 `~/.agy-bot/config.json` 中显式填写 `"agyBinary": "/Applications/Gemini.app/Contents/Helpers/agy"`（或 `which agy` 实际路径），或在服务配置环境变量中注入 `AGY_BIN`。
+5. **Linux 无头环境认证与 `0600` 目录权限说明**
+   - 开启 `shieldHostGeminiConfig: true`（默认）时，`agy-bot` 会在同步 Bot 工作区时自动将宿主机 `~/.gemini/`（含 `antigravity-cli/`、`antigravity/`）下的 OAuth/token 凭证文件以**软链接**形式挂入 `.gemini-isolated/`（仍屏蔽个人 `config/`、`skills/`、`rules/`），确保 token 自动刷新且不串配置。
+   - 若某台 Linux 服务器专用于运行 `agy-bot`、无需隔离宿主机 `~/.gemini`，也可在 `bot.json` 中将 `isolation.shieldHostGeminiConfig` 设为 `false`，网关会自动改用 `--app-data-dir` 按 Bot 隔离会话与 `brain/` 目录并直接复用 `~/.gemini` 登录态。
+   - 对于部分 Linux 版 `agy` 运行时新建出 `0600`（缺少 `x` 执行位）的 `brain/` 等子目录，`agy-bot` 会在工作区同步及每轮对话前后自动补齐 `0700` 目录权限。

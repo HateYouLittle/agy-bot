@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
 import { BotRegistry } from '../bots/bot-registry.js';
+import { ensureIsolatedDirPermissions } from '../bots/workspace-sync.js';
 import { getBotPaths } from '../config/paths.js';
 import type { AcpClient } from '../runtime/acp-client.js';
 import type {
@@ -726,6 +727,7 @@ export class TurnCoordinator {
     client.on('session_update', onUpdate);
 
     try {
+      ensureIsolatedDirPermissions(getBotPaths(botId, this.options.customHome).geminiIsolatedDir);
       const contentBlocks = this.buildPromptBlocks(message);
       await client.prompt(sessionId, contentBlocks);
 
@@ -782,6 +784,7 @@ export class TurnCoordinator {
       await stream.abort(msg);
       await adapter.sendText(target, `❌ 执行出错：${msg}`);
     } finally {
+      ensureIsolatedDirPermissions(getBotPaths(botId, this.options.customHome).geminiIsolatedDir);
       client.off('session_update', onUpdate);
       this.activeSessionTargets.delete(sessionId);
       if (adapter.removeReaction && message.messageId) {
