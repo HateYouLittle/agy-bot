@@ -1,5 +1,6 @@
 import { getBotPaths } from '../../config/paths.js';
 import type { FeishuChannelBinding } from '../../config/schema.js';
+import type { AgyUsageResult } from '../../runtime/usage-fetcher.js';
 import type {
   CardActionHandler,
   ChannelAdapter,
@@ -26,6 +27,7 @@ import {
   buildMenuCard,
   buildQuestionCard,
   buildStatusCard,
+  buildUsageCard,
 } from './feishu-cards.js';
 import { downloadFeishuMedia, sendFeishuArtifact } from './feishu-media.js';
 import { buildFeishuTarget, parseFeishuInboundContent } from './feishu-message-utils.js';
@@ -183,6 +185,14 @@ export class FeishuChannelAdapter implements ChannelAdapter {
 
   async sendStatusCard(target: DeliveryTarget, title: string, markdown: string): Promise<void> {
     await this.sendInteractiveCard(target, buildStatusCard(title, markdown));
+  }
+
+  async sendUsageCard(target: DeliveryTarget, usage: AgyUsageResult): Promise<InteractiveCardRef> {
+    return await this.sendInteractiveCard(target, buildUsageCard(usage));
+  }
+
+  async updateUsageCard(ref: InteractiveCardRef, usage: AgyUsageResult): Promise<void> {
+    await this.patchInteractiveCard(ref.messageId, buildUsageCard(usage));
   }
 
   async sendArtifact(target: DeliveryTarget, artifact: OutboundArtifact): Promise<void> {

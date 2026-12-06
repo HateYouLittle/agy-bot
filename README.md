@@ -56,3 +56,4 @@ agy-bot reload         # 等价于 agy-bot gateway reload
 - `/evolve`：手动触发后台反思与自进化
 - `/rollback [序号|SHA]`：查看演化历史或回滚快照
 - `/status` / `/help`：状态面板与命令帮助
+- `/usage`：查看当前 Antigravity 订阅额度与刷新时间

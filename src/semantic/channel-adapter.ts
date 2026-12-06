@@ -1,3 +1,4 @@
+import type { AgyUsageResult } from '../runtime/usage-fetcher.js';
 import type {
   ApprovalDecision,
   ApprovalPrompt,
@@ -62,6 +63,8 @@ export interface ChannelAdapter {
 
   sendMenuCard(target: DeliveryTarget, state: MenuState): Promise<void>;
   sendStatusCard(target: DeliveryTarget, title: string, markdown: string): Promise<void>;
+  sendUsageCard?(target: DeliveryTarget, usage: AgyUsageResult): Promise<InteractiveCardRef>;
+  updateUsageCard?(ref: InteractiveCardRef, usage: AgyUsageResult): Promise<void>;
   sendArtifact(target: DeliveryTarget, artifact: OutboundArtifact): Promise<void>;
   addReaction?(messageId: string, emojiType: string): Promise<void>;
   removeReaction?(messageId: string, emojiType: string): Promise<void>;

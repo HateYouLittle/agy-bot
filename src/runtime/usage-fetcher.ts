@@ -1,0 +1,370 @@
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { detectAgyBinary } from '../config/paths.js';
+import { loadGlobalConfig } from '../config/store.js';
+
+export interface AgyUsageBucket {
+  id: string;
+  name: string;
+  description?: string;
+  window?: string;
+  remaining_fraction: number;
+  reset_time?: string;
+}
+
+export interface AgyUsageGroup {
+  name: string;
+  description?: string;
+  buckets: AgyUsageBucket[];
+}
+
+export interface AgyUsageResult {
+  status: string;
+  response?: string;
+  error?: string;
+  description?: string;
+  groups: AgyUsageGroup[];
+  rawText?: string;
+}
+
+export interface FetchAgyUsageOptions {
+  customHome?: string;
+  agyBinary?: string;
+  cwd?: string;
+  timeoutMs?: number;
+}
+
+export interface FormatUsageOptions {
+  now?: Date;
+  timeZone?: string;
+}
+
+function normalizeBucket(raw: unknown): AgyUsageBucket | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' ? obj.id : '';
+  const name = typeof obj.name === 'string' ? obj.name : id;
+  const remaining =
+    typeof obj.remaining_fraction === 'number' ? obj.remaining_fraction : Number(obj.remaining_fraction);
+  return {
+    id,
+    name,
+    description: typeof obj.description === 'string' ? obj.description : undefined,
+    window: typeof obj.window === 'string' ? obj.window : undefined,
+    remaining_fraction: Number.isFinite(remaining) ? remaining : 0,
+    reset_time: typeof obj.reset_time === 'string' ? obj.reset_time : undefined,
+  };
+}
+
+function normalizeGroup(raw: unknown): AgyUsageGroup | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const name = typeof obj.name === 'string' ? obj.name : 'Quota';
+  const rawBuckets = Array.isArray(obj.buckets) ? obj.buckets : [];
+  const buckets = rawBuckets
+    .map(normalizeBucket)
+    .filter((b): b is AgyUsageBucket => b !== null);
+  return {
+    name,
+    description: typeof obj.description === 'string' ? obj.description : undefined,
+    buckets,
+  };
+}
+
+/**
+ * Parses the JSON output produced by `agy usage --json`.
+ */
+export function parseAgyUsageOutput(stdout: string): AgyUsageResult {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    throw new Error('agy usage returned empty output');
+  }
+
+  let parsedUnknown: unknown;
+  try {
+    parsedUnknown = JSON.parse(trimmed);
+  } catch (err) {
+    const lines = trimmed
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length > 1) {
+      const lastLine = lines[lines.length - 1];
+      try {
+        parsedUnknown = JSON.parse(lastLine);
+      } catch {
+        throw new Error(
+          `Failed to parse agy usage JSON output: ${(err as Error).message}; raw=${trimmed.slice(0, 400)}`,
+        );
+      }
+    } else {
+      throw new Error(
+        `Failed to parse agy usage JSON output: ${(err as Error).message}; raw=${trimmed.slice(0, 400)}`,
+      );
+    }
+  }
+
+  if (!parsedUnknown || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
+    throw new Error(`Failed to parse agy usage JSON output: expected JSON object`);
+  }
+
+  const parsed = parsedUnknown as Record<string, unknown>;
+  const status = typeof parsed.status === 'string' ? parsed.status : 'SUCCESS';
+  const response = typeof parsed.response === 'string' ? parsed.response : undefined;
+  const error = typeof parsed.error === 'string' ? parsed.error : undefined;
+
+  if (typeof parsed.status === 'string' && parsed.status !== 'SUCCESS') {
+    throw new Error(error || response || `agy usage failed (status=${parsed.status})`);
+  }
+
+  const command =
+    parsed.command && typeof parsed.command === 'object' && !Array.isArray(parsed.command)
+      ? (parsed.command as Record<string, unknown>)
+      : undefined;
+  const data =
+    command?.data && typeof command.data === 'object' && !Array.isArray(command.data)
+      ? (command.data as Record<string, unknown>)
+      : undefined;
+
+  const groups = Array.isArray(data?.groups)
+    ? data.groups.map(normalizeGroup).filter((g): g is AgyUsageGroup => g !== null)
+    : [];
+
+  return {
+    status,
+    response,
+    error,
+    description: typeof data?.description === 'string' ? data.description : undefined,
+    groups,
+    rawText: response,
+  };
+}
+
+/**
+ * Runs `agy usage --json` in a child process and returns structured quota data.
+ */
+export async function fetchAgyUsage(options?: FetchAgyUsageOptions): Promise<AgyUsageResult> {
+  const agyBin =
+    options?.agyBinary ?? detectAgyBinary(loadGlobalConfig(options?.customHome).agyBinary);
+  const cwd = options?.cwd && existsSync(options.cwd) ? options.cwd : undefined;
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+
+  return await new Promise<AgyUsageResult>((resolve, reject) => {
+    const proc = spawn(agyBin, ['usage', '--json'], {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const finishResolve = (val: AgyUsageResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // ignore kill failure
+      }
+      finishReject(new Error(`agy usage timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+
+    proc.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    proc.on('error', (err) => {
+      finishReject(err instanceof Error ? err : new Error(String(err)));
+    });
+
+    proc.on('close', (code) => {
+      if (settled) return;
+      if (code !== 0) {
+        const trimmedStdout = stdout.trim();
+        if (trimmedStdout.startsWith('{')) {
+          try {
+            const errJson = JSON.parse(trimmedStdout) as Record<string, unknown>;
+            const msg =
+              (typeof errJson.error === 'string' && errJson.error) ||
+              (typeof errJson.response === 'string' && errJson.response);
+            if (msg) {
+              finishReject(new Error(msg));
+              return;
+            }
+          } catch {
+            // fall back to stderr/stdout text
+          }
+        }
+        finishReject(
+          new Error(stderr.trim() || trimmedStdout || `agy usage exited with code ${code}`),
+        );
+        return;
+      }
+
+      try {
+        finishResolve(parseAgyUsageOutput(stdout));
+      } catch (err) {
+        finishReject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  });
+}
+
+export function extractGroupModels(description?: string): string[] {
+  const desc = description?.trim();
+  if (!desc || !/^Models within this group:\s*/i.test(desc)) {
+    return [];
+  }
+  return desc
+    .replace(/^Models within this group:\s*/i, '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+export function formatBucketLabel(bucket: AgyUsageBucket): string {
+  if (bucket.window === 'weekly') return '每周额度';
+  if (bucket.window === '5h') return '5 小时额度';
+  return bucket.name || bucket.id;
+}
+
+export function getQuotaLevel(remainingFraction: number): {
+  clamped: number;
+  pct: number;
+  color: 'green' | 'orange' | 'red';
+  filled: number;
+} {
+  const clamped = Number.isFinite(remainingFraction)
+    ? Math.min(1, Math.max(0, remainingFraction))
+    : 0;
+  const pct = Math.round(clamped * 100);
+  const color = pct >= 50 ? 'green' : pct >= 20 ? 'orange' : 'red';
+  const filled =
+    pct <= 0 ? 0 : pct >= 100 ? 8 : Math.min(7, Math.max(1, Math.round(clamped * 8)));
+  return { clamped, pct, color, filled };
+}
+
+export function formatUsageTimestamp(
+  date: Date,
+  timeZone?: string,
+  includeYear = false,
+): string {
+  const parts = new Intl.DateTimeFormat('zh-CN', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+
+  const get = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((p) => p.type === type)?.value ?? '00';
+  const base = `${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`;
+  return includeYear ? `${get('year')}-${base}` : base;
+}
+
+export function formatCompactResetInfo(
+  bucket: AgyUsageBucket,
+  now: Date,
+  timeZone?: string,
+): { primary: string; secondary: string } {
+  const resetDate = bucket.reset_time ? new Date(bucket.reset_time) : null;
+  const hasValidReset =
+    resetDate !== null &&
+    !Number.isNaN(resetDate.getTime()) &&
+    resetDate.getTime() > 86_400_000;
+
+  if (hasValidReset && resetDate) {
+    const diffMs = resetDate.getTime() - now.getTime();
+    let primary: string;
+    if (diffMs <= 0) {
+      primary = '即将刷新';
+    } else {
+      const totalMinutes = Math.floor(diffMs / 60_000);
+      if (totalMinutes < 1) {
+        primary = '不到1分钟后刷新';
+      } else {
+        const days = Math.floor(totalMinutes / (60 * 24));
+        const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+        const minutes = totalMinutes % 60;
+        if (days > 0) {
+          primary = hours > 0 ? `${days}天${hours}小时后刷新` : `${days}天后刷新`;
+        } else if (hours > 0) {
+          primary = minutes > 0 ? `${hours}小时${minutes}分后刷新` : `${hours}小时后刷新`;
+        } else {
+          primary = `${minutes}分钟后刷新`;
+        }
+      }
+    }
+    return {
+      primary,
+      secondary: formatUsageTimestamp(resetDate, timeZone, false),
+    };
+  }
+
+  if (getQuotaLevel(bucket.remaining_fraction).pct >= 100) {
+    return { primary: '满额未消耗', secondary: '暂未计时' };
+  }
+
+  if (bucket.description?.trim()) {
+    return { primary: bucket.description.trim(), secondary: '' };
+  }
+
+  return { primary: '周期信息暂无', secondary: '' };
+}
+
+/**
+ * Formats parsed `agy usage` quota groups into Markdown as a fallback for non-card channels.
+ */
+export function formatUsageMarkdown(usage: AgyUsageResult, options?: FormatUsageOptions): string {
+  if (usage.groups.length === 0) {
+    if (usage.rawText?.trim()) {
+      return `\`\`\`text\n${usage.rawText.trim()}\n\`\`\``;
+    }
+    return '暂无订阅额度数据。';
+  }
+
+  const now = options?.now ?? new Date();
+  const sections: string[] = [];
+
+  for (const group of usage.groups) {
+    const lines: string[] = [`**${group.name}**`];
+    const models = extractGroupModels(group.description);
+    if (models.length > 0) {
+      lines.push(`模型：${models.join(' · ')}`);
+    } else if (group.description?.trim()) {
+      lines.push(group.description.trim());
+    }
+
+    for (const bucket of group.buckets) {
+      const { pct } = getQuotaLevel(bucket.remaining_fraction);
+      const label = formatBucketLabel(bucket);
+      const reset = formatCompactResetInfo(bucket, now, options?.timeZone);
+      const resetText = reset.secondary ? `${reset.primary}，${reset.secondary}` : reset.primary;
+      lines.push(`**${label}**：**${pct}%**（${resetText}）`);
+    }
+
+    sections.push(lines.join('\n'));
+  }
+
+  return sections.join('\n\n');
+}

@@ -1,3 +1,12 @@
+import {
+  extractGroupModels,
+  formatBucketLabel,
+  formatCompactResetInfo,
+  formatUsageTimestamp,
+  getQuotaLevel,
+  type AgyUsageResult,
+  type FormatUsageOptions,
+} from '../../runtime/usage-fetcher.js';
 import type {
   ApprovalDecision,
   ApprovalPrompt,
@@ -77,7 +86,10 @@ export function buildMenuCard(state: MenuState): string {
     buttonRow([
       { label: '🗜️ 压缩上下文', value: { kind: 'menu', action: 'menu_compact' } },
       { label: '🧬 立即反思进化', value: { kind: 'menu', action: 'menu_evolve' } },
+    ]),
+    buttonRow([
       { label: '📊 状态面板', value: { kind: 'menu', action: 'menu_status' } },
+      { label: '📈 订阅额度', value: { kind: 'menu', action: 'menu_usage' } },
     ]),
   ];
 
@@ -276,4 +288,126 @@ export function buildEvolutionProposalCard(
 
 export function buildStatusCard(title: string, bodyMarkdown: string, template = 'blue'): string {
   return wrapCard(title, template, [markdown(bodyMarkdown)]);
+}
+
+function getUsageBadge(usage: AgyUsageResult): { label: string; color: string } {
+  const allBuckets = usage.groups.flatMap((g) => g.buckets);
+  if (allBuckets.length === 0) {
+    return { label: '已同步', color: 'blue' };
+  }
+  const minPct = Math.min(...allBuckets.map((b) => getQuotaLevel(b.remaining_fraction).pct));
+  if (minPct >= 50) return { label: '额度充足', color: 'green' };
+  if (minPct >= 20) return { label: '注意余量', color: 'orange' };
+  return { label: '额度偏低', color: 'red' };
+}
+
+export function buildUsageCard(usage: AgyUsageResult, options?: FormatUsageOptions): string {
+  const now = options?.now ?? new Date();
+  const badge = getUsageBadge(usage);
+  const elements: unknown[] = [];
+
+  if (usage.groups.length === 0) {
+    elements.push(
+      markdown(
+        usage.rawText?.trim() ? `\`\`\`text\n${usage.rawText.trim()}\n\`\`\`` : '暂无订阅额度数据。',
+      ),
+    );
+  } else {
+    usage.groups.forEach((group, gIdx) => {
+      if (gIdx > 0) {
+        elements.push({ tag: 'hr' });
+      }
+
+      elements.push({
+        tag: 'markdown',
+        text_size: 'heading-4',
+        content: `**${group.name}**`,
+      });
+
+      const models = extractGroupModels(group.description);
+      const caption = models.length ? models.join(' · ') : group.description?.trim();
+      if (caption) {
+        elements.push({
+          tag: 'markdown',
+          text_size: 'notation',
+          content: `<font color='grey'>${caption}</font>`,
+        });
+      }
+
+      for (let i = 0; i < group.buckets.length; i += 2) {
+        const pair = group.buckets.slice(i, i + 2);
+        elements.push({
+          tag: 'column_set',
+          flex_mode: 'none',
+          horizontal_spacing: '8px',
+          columns: pair.map((bucket) => {
+            const { pct, color, filled } = getQuotaLevel(bucket.remaining_fraction);
+            const label = formatBucketLabel(bucket);
+            const reset = formatCompactResetInfo(bucket, now, options?.timeZone);
+            const bar =
+              filled <= 0
+                ? `<font color='grey'>${'━'.repeat(8)}</font>`
+                : filled >= 8
+                  ? `<font color='${color}'>${'━'.repeat(8)}</font>`
+                  : `<font color='${color}'>${'━'.repeat(filled)}</font><font color='grey'>${'━'.repeat(8 - filled)}</font>`;
+            const resetLines = reset.secondary
+              ? `${reset.primary}\n${reset.secondary}`
+              : reset.primary;
+
+            return {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              background_style: 'grey',
+              padding: '10px 10px 10px 10px',
+              vertical_spacing: '4px',
+              vertical_align: 'top',
+              elements: [
+                {
+                  tag: 'markdown',
+                  text_size: 'notation',
+                  content: `<font color='grey'>${label}</font>`,
+                },
+                {
+                  tag: 'markdown',
+                  text_size: 'heading-2',
+                  content: `<font color='${color}'>**${pct}%**</font>`,
+                },
+                {
+                  tag: 'markdown',
+                  text_size: 'notation',
+                  content: bar,
+                },
+                {
+                  tag: 'markdown',
+                  text_size: 'notation',
+                  content: `<font color='grey'>${resetLines}</font>`,
+                },
+              ],
+            };
+          }),
+        });
+      }
+    });
+  }
+
+  elements.push(buttonElement('🔄 刷新额度', { kind: 'usage', action: 'usage_refresh' }, 'default'));
+
+  return JSON.stringify({
+    schema: '2.0',
+    config: { update_multi: true },
+    header: {
+      title: plainText('订阅额度'),
+      subtitle: plainText(`更新于 ${formatUsageTimestamp(now, options?.timeZone, false)} · Antigravity`),
+      text_tag_list: [
+        {
+          tag: 'text_tag',
+          text: plainText(badge.label),
+          color: badge.color,
+        },
+      ],
+      template: 'blue',
+    },
+    body: { elements },
+  });
 }

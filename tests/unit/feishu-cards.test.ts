@@ -3,7 +3,9 @@ import {
   buildApprovalCard,
   buildEvolutionProposalCard,
   buildMenuCard,
+  buildUsageCard,
 } from '../../src/channels/feishu/feishu-cards.js';
+import { parseAgyUsageOutput } from '../../src/runtime/usage-fetcher.js';
 import {
   MAX_STREAM_CHARS,
   splitStreamContent,
@@ -48,6 +50,7 @@ describe('Feishu Cards & Stream Chunking', () => {
     expect(selects[0].initial_index).toBe(2);
     expect(selects[1].initial_index).toBe(1);
     expect(selects.every((s) => s.options.every((o) => !('selected' in o)))).toBe(true);
+    expect(json).toContain('"action":"menu_usage"');
   });
 
   it('builds approval and evolution proposal cards with resolution updates', () => {
@@ -121,5 +124,138 @@ describe('Feishu Cards & Stream Chunking', () => {
     );
     expect(parsedPost.text).toBe('日报\n进度正常');
     expect(parsedPost.imageKeys).toEqual(['img_123']);
+  });
+
+  it('builds Schema 2.0 2-column dashboard card for /usage with badge levels and refresh button', () => {
+    const now = new Date('2026-12-06T14:15:00Z');
+    const usage = parseAgyUsageOutput(
+      JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                description: 'Models within this group: Gemini 4 Neon, Orchestrator (Neon)',
+                buckets: [
+                  {
+                    id: 'gemini-weekly',
+                    window: 'weekly',
+                    remaining_fraction: 0.7,
+                    reset_time: '2026-12-13T02:19:13Z',
+                  },
+                  {
+                    id: 'gemini-5h',
+                    window: '5h',
+                    remaining_fraction: 0.87,
+                    reset_time: '2026-12-06T19:08:42Z',
+                  },
+                ],
+              },
+              {
+                name: 'Claude and GPT models',
+                description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+                buckets: [
+                  {
+                    id: '3p-weekly',
+                    window: 'weekly',
+                    remaining_fraction: 0.99,
+                    reset_time: '2026-12-09T09:10:37Z',
+                  },
+                  {
+                    id: '3p-5h',
+                    window: '5h',
+                    remaining_fraction: 1,
+                    reset_time: '1970-01-01T00:00:00Z',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    );
+
+    const cardJson = buildUsageCard(usage, { now, timeZone: 'Asia/Shanghai' });
+    expect(cardJson).not.toContain('1970-01-01');
+    expect(cardJson).not.toContain('█');
+    expect(cardJson).not.toContain('░');
+
+    const card = JSON.parse(cardJson) as {
+      schema: string;
+      config: { update_multi: boolean };
+      header: {
+        title: { content: string };
+        subtitle: { content: string };
+        text_tag_list: Array<{ text: { content: string }; color: string }>;
+      };
+      body: { elements: Array<Record<string, unknown>> };
+    };
+
+    expect(card.schema).toBe('2.0');
+    expect(card.config).toEqual({ update_multi: true });
+    expect(card.header.title.content).toBe('订阅额度');
+    expect(card.header.subtitle.content).toBe('更新于 12-06 22:15 · Antigravity');
+    expect(card.header.text_tag_list[0]).toMatchObject({
+      text: { content: '额度充足' },
+      color: 'green',
+    });
+
+    const columnSets = card.body.elements.filter((e) => e.tag === 'column_set') as Array<{
+      columns: Array<Record<string, unknown>>;
+    }>;
+    expect(columnSets).toHaveLength(2);
+    expect(columnSets[0].columns).toHaveLength(2);
+    expect(columnSets[0].columns[0]).toMatchObject({
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      background_style: 'grey',
+    });
+    expect(columnSets[0].columns[0]).not.toHaveProperty('corner_radius');
+    expect(card.body.elements.some((e) => e.tag === 'hr')).toBe(true);
+    expect(cardJson).toContain('━━━━━━━━');
+    expect(cardJson).toContain('满额未消耗');
+    expect(cardJson).toContain('暂未计时');
+    expect(cardJson).toContain('"action":"usage_refresh"');
+
+    const warnCard = JSON.parse(
+      buildUsageCard(
+        {
+          status: 'SUCCESS',
+          groups: [
+            {
+              name: 'Warn Group',
+              buckets: [{ id: 'w', name: 'Weekly', window: 'weekly', remaining_fraction: 0.35 }],
+            },
+          ],
+        },
+        { now, timeZone: 'Asia/Shanghai' },
+      ),
+    );
+    expect(warnCard.header.text_tag_list[0]).toMatchObject({
+      text: { content: '注意余量' },
+      color: 'orange',
+    });
+
+    const lowCard = JSON.parse(
+      buildUsageCard(
+        {
+          status: 'SUCCESS',
+          groups: [
+            {
+              name: 'Low Group',
+              buckets: [{ id: 'l', name: 'Weekly', window: 'weekly', remaining_fraction: 0.12 }],
+            },
+          ],
+        },
+        { now, timeZone: 'Asia/Shanghai' },
+      ),
+    );
+    expect(lowCard.header.text_tag_list[0]).toMatchObject({
+      text: { content: '额度偏低' },
+      color: 'red',
+    });
   });
 });

@@ -5,6 +5,11 @@ import { getBotPaths } from '../config/paths.js';
 import type { BotConfig } from '../config/schema.js';
 import type { AcpConfigOption } from '../runtime/acp-protocol.js';
 import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
+import {
+  fetchAgyUsage,
+  formatUsageMarkdown,
+  type AgyUsageResult,
+} from '../runtime/usage-fetcher.js';
 import type { ApprovalPolicyMode } from './approval-policy.js';
 import type { BusyTurnDispatcher } from './busy-dispatcher.js';
 import type { ChannelAdapter } from './channel-adapter.js';
@@ -18,6 +23,7 @@ export interface CommandDependencies {
   dispatcher: BusyTurnDispatcher;
   onCompactRequested?: (botId: string, target: DeliveryTarget) => Promise<void>;
   onEvolveRequested?: (botId: string, target: DeliveryTarget) => Promise<string>;
+  fetchUsage?: (botId: string) => Promise<AgyUsageResult>;
 }
 
 export interface ParsedSlashCommand {
@@ -31,6 +37,7 @@ const BYPASS_COMMANDS = new Set([
   'stop',
   'steer',
   'status',
+  'usage',
   'help',
   'permission',
   'mode',
@@ -340,6 +347,21 @@ export class CommandRouter {
         return true;
       }
 
+      case 'usage': {
+        try {
+          const usage = await this.loadUsage(botId);
+          if (adapter.sendUsageCard) {
+            await adapter.sendUsageCard(target, usage);
+          } else {
+            await adapter.sendStatusCard(target, '订阅额度使用情况', formatUsageMarkdown(usage));
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await adapter.sendText(target, `❌ 查询订阅额度失败：${msg}`);
+        }
+        return true;
+      }
+
       case 'help': {
         const md = [
           '**常用交互命令**',
@@ -360,6 +382,7 @@ export class CommandRouter {
           '- `/evolve`：手动触发一次后台反思与技能/记忆提炼',
           '- `/rollback [序号|SHA]`：查看快照历史或一键回滚',
           '- `/status`：查看当前 Bot 运行与渠道状态',
+          '- `/usage`：查看当前 Antigravity 订阅额度与刷新时间',
         ].join('\n');
         await adapter.sendStatusCard(target, 'agy-bot 命令帮助', md);
         return true;
@@ -442,6 +465,31 @@ export class CommandRouter {
       return '已发送状态面板';
     }
 
+    if (act === 'menu_usage') {
+      void this.handleTextCommand(
+        adapter,
+        {
+          eventId: '',
+          messageId: action.messageId,
+          channelId: action.channelId,
+          channelType: adapter.type,
+          chatId: action.chatId,
+          chatType: target.chatType,
+          senderId: action.operatorId,
+          text: '/usage',
+          mentionsBot: true,
+          attachments: [],
+          receivedAt: Date.now(),
+          target,
+        },
+        ensureSession,
+      ).catch(async (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        await adapter.sendText(target, `❌ 查询订阅额度失败：${msg}`).catch(() => undefined);
+      });
+      return '📈 正在查询订阅额度…';
+    }
+
     if (act === 'menu_set_config' && action.selectedOption) {
       const configId = String(action.value.configId ?? '');
       const { sessionId, configOptions } = await ensureSession(botId, target);
@@ -467,6 +515,46 @@ export class CommandRouter {
     }
 
     return null;
+  }
+
+  handleUsageCardAction(
+    adapter: ChannelAdapter,
+    action: CardActionEvent,
+    target: DeliveryTarget,
+  ): string | null {
+    if (String(action.value.action ?? '') !== 'usage_refresh') {
+      return null;
+    }
+
+    void this.loadUsage(adapter.botId)
+      .then(async (usage) => {
+        if (adapter.updateUsageCard && action.messageId) {
+          await adapter.updateUsageCard(
+            { channelId: action.channelId, messageId: action.messageId, chatId: action.chatId },
+            usage,
+          );
+        } else if (adapter.sendUsageCard) {
+          await adapter.sendUsageCard(target, usage);
+        } else {
+          await adapter.sendStatusCard(target, '订阅额度使用情况', formatUsageMarkdown(usage));
+        }
+      })
+      .catch(async (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        await adapter.sendText(target, `❌ 刷新订阅额度失败：${msg}`).catch(() => undefined);
+      });
+    return '🔄 正在刷新订阅额度…';
+  }
+
+  private async loadUsage(botId: string): Promise<AgyUsageResult> {
+    if (this.deps.fetchUsage) {
+      return await this.deps.fetchUsage(botId);
+    }
+    const workspaceDir = getBotPaths(botId, this.deps.customHome).workspaceDir;
+    return await fetchAgyUsage({
+      customHome: this.deps.customHome,
+      cwd: existsSync(workspaceDir) ? workspaceDir : undefined,
+    });
   }
 
   private async handleConfigSwitch(

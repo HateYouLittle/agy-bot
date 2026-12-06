@@ -327,34 +327,44 @@ export class TurnCoordinator {
       }
     }
 
-    if (kind === 'menu') {
-      const target: DeliveryTarget = {
-        channelId: action.channelId,
-        channelType: adapter.type,
-        chatId: action.chatId,
-        chatType: 'p2p',
-        chatKey: `${action.channelId}:p2p:${action.chatId}`,
-      };
-      // Try finding an existing session for either p2p or group with this chatId
-      const sessions = this.options.sessionStore.listSessions(adapter.botId, 50);
-      const matched = sessions.find(
-        (s) => s.channelId === action.channelId && s.chatKey.includes(`:${action.chatId}`),
-      );
-      if (matched) {
-        target.chatKey = matched.chatKey;
-        target.chatType = matched.chatKey.includes(':group:') ? 'group' : 'p2p';
-      }
-
-      const feedback = await this.commandRouter.handleMenuCardAction(
-        adapter,
-        action,
-        target,
-        (botId, tgt, opts) => this.ensureAcpSession(botId, tgt, opts),
-      );
+    if (kind === 'menu' || kind === 'usage') {
+      const target = this.resolveCardActionTarget(adapter, action);
+      const feedback =
+        kind === 'menu'
+          ? await this.commandRouter.handleMenuCardAction(
+              adapter,
+              action,
+              target,
+              (botId, tgt, opts) => this.ensureAcpSession(botId, tgt, opts),
+            )
+          : this.commandRouter.handleUsageCardAction(adapter, action, target);
       if (feedback) {
         return { toast: { type: 'info', content: feedback } };
       }
     }
+  }
+
+  private resolveCardActionTarget(
+    adapter: ChannelAdapter,
+    action: CardActionEvent,
+  ): DeliveryTarget {
+    const target: DeliveryTarget = {
+      channelId: action.channelId,
+      channelType: adapter.type,
+      chatId: action.chatId,
+      chatType: 'p2p',
+      chatKey: `${action.channelId}:p2p:${action.chatId}`,
+    };
+    // Try finding an existing session for either p2p or group with this chatId
+    const sessions = this.options.sessionStore.listSessions(adapter.botId, 50);
+    const matched = sessions.find(
+      (s) => s.channelId === action.channelId && s.chatKey.includes(`:${action.chatId}`),
+    );
+    if (matched) {
+      target.chatKey = matched.chatKey;
+      target.chatType = matched.chatKey.includes(':group:') ? 'group' : 'p2p';
+    }
+    return target;
   }
 
   private async ensureAcpSession(

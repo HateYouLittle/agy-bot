@@ -20,6 +20,7 @@ const SLASH_MANIFEST = [
   { command: 'evolve', icon: 'ai-functions_outlined', default: '手动触发后台反思与自进化', en_us: 'Trigger self-evolution reflection' },
   { command: 'rollback', icon: 'clear_outlined', default: '查看或回滚演化快照', en_us: 'View or rollback evolution snapshots' },
   { command: 'status', icon: 'ai-functions_outlined', default: '查看运行与渠道状态', en_us: 'Show status' },
+  { command: 'usage', icon: 'ai-functions_outlined', default: '查看订阅额度与刷新时间', en_us: 'View subscription quota usage' },
   { command: 'help', icon: 'chat-ai_outlined', default: '查看命令帮助', en_us: 'Show help' },
 ];
 

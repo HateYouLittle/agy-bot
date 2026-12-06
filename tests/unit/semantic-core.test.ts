@@ -37,6 +37,7 @@ describe('Semantic Core: BusyDispatcher, Commands & Access', () => {
     });
     expect(isBypassCommand('/stop')).toBe(true);
     expect(isBypassCommand('/status')).toBe(true);
+    expect(isBypassCommand('/usage')).toBe(true);
     expect(isBypassCommand('/new my session')).toBe(false);
     expect(isBypassCommand('plain prompt')).toBe(false);
   });
