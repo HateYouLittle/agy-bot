@@ -173,6 +173,21 @@ export class ControlPlaneServer {
         return;
       }
 
+      if (!sub && method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const runtimePatch = (body.runtime ?? {}) as Record<string, unknown>;
+        const evolutionPatch = (body.evolution ?? {}) as Record<string, unknown>;
+        const updated = registry.updateBot(botId, (bot) => ({
+          ...bot,
+          ...(typeof body.name === 'string' ? { name: body.name } : {}),
+          ...(typeof body.description === 'string' ? { description: body.description } : {}),
+          runtime: { ...bot.runtime, ...runtimePatch },
+          evolution: { ...bot.evolution, ...evolutionPatch },
+        }));
+        sendJson(res, 200, { bot: updated });
+        return;
+      }
+
       if (!sub && method === 'DELETE') {
         registry.deleteBot(botId);
         sendJson(res, 200, { deleted: true });

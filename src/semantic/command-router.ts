@@ -2,8 +2,10 @@ import { existsSync, readdirSync } from 'node:fs';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
 import { getBotPaths } from '../config/paths.js';
+import type { BotConfig } from '../config/schema.js';
 import type { AcpConfigOption } from '../runtime/acp-protocol.js';
 import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
+import type { ApprovalPolicyMode } from './approval-policy.js';
 import type { BusyTurnDispatcher } from './busy-dispatcher.js';
 import type { ChannelAdapter } from './channel-adapter.js';
 import type { SessionStore } from './session-store.js';
@@ -32,6 +34,9 @@ const BYPASS_COMMANDS = new Set([
   'help',
   'permission',
   'mode',
+  'approval',
+  'turbo',
+  'smart',
   'model',
   'effort',
   'history',
@@ -151,7 +156,26 @@ export class CommandRouter {
 
       case 'permission':
       case 'mode': {
-        await this.handleConfigSwitch(adapter, target, 'mode', parsed.args, ensureSession);
+        if (['smart', 'turbo', 'strict'].includes(parsed.args.toLowerCase())) {
+          await this.handleApprovalSwitch(adapter, target, parsed.args.toLowerCase());
+        } else {
+          await this.handleConfigSwitch(adapter, target, 'mode', parsed.args, ensureSession);
+        }
+        return true;
+      }
+
+      case 'approval': {
+        await this.handleApprovalSwitch(adapter, target, parsed.args);
+        return true;
+      }
+
+      case 'turbo': {
+        await this.handleApprovalSwitch(adapter, target, 'turbo');
+        return true;
+      }
+
+      case 'smart': {
+        await this.handleApprovalSwitch(adapter, target, 'smart');
         return true;
       }
 
@@ -292,6 +316,7 @@ export class CommandRouter {
           `- **渠道状态**: ${adapter.type} (${statusInfo.state})`,
           `- **当前会话**: ${sess ? `\`${sess.agySessionId}\`` : '_未创建_'}`,
           `- **模型 / 推理 / 模式**: \`${sess?.model ?? bot.runtime.defaultModel ?? 'default'}\` / \`${sess?.effort ?? bot.runtime.defaultEffort ?? 'default'}\` / \`${sess?.mode ?? bot.runtime.defaultMode}\``,
+          `- **审批策略**: \`${bot.runtime.approvalPolicy}\`（\`smart\` 智能放行读操作 / \`turbo\` 零审批 / \`strict\` 逐项审批）`,
           `- **任务状态**: ${busy ? '⏳ 执行中' : '🟢 空闲'}（排队 ${this.deps.dispatcher.queueDepth(target.chatKey)}）`,
           `- **长期记忆**: ${memCount} 条`,
           `- **待审批演化提案**: ${pendingProps} 个`,
@@ -307,9 +332,10 @@ export class CommandRouter {
           '- `/new [标题]`：开启新会话',
           '- `/stop`：立即停止当前正在运行的任务',
           '- `/steer <指令>`：在任务运行中补充纠偏指令',
-          '- `/model [名称或序号]`：查看或切换模型',
-          '- `/effort [等级或序号]`：查看或切换推理深度',
-          '- `/permission [模式或序号]`：查看或切换权限模式 (`default` / `accept-edits` / `auto` / `plan`)',
+          '- `/model [名称或序号]`：查看或切换模型（自动保存为当前 Bot 默认）',
+          '- `/effort [等级或序号]`：查看或切换推理深度（自动保存为当前 Bot 默认）',
+          '- `/permission [模式或序号]`：查看或切换执行模式（`default` / `accept-edits` / `auto` / `plan`，自动保存为默认）',
+          '- `/approval [smart|turbo|strict]`（快捷 `/turbo`、`/smart`）：切换工具审批策略（自动保存为默认）',
           '- `/history [N]`：查看当前私聊最近 N 条记录（最多 5 条）',
           '- `/compact`：压缩总结当前会话并切换干净上下文',
           '',
@@ -409,7 +435,18 @@ export class CommandRouter {
       const nextOpts = updated.configOptions ?? configOptions;
       this.cacheConfigOptions(target.chatKey, nextOpts);
       this.persistConfigSelection(botId, target, configId, action.selectedOption);
-      return `✅ 已切换 ${configId} → ${action.selectedOption}`;
+      return `✅ 已切换 ${configId} → ${action.selectedOption}（已保存为 Bot 默认）`;
+    }
+
+    if (act === 'menu_set_approval' && action.selectedOption) {
+      const mode = action.selectedOption as ApprovalPolicyMode;
+      if (!['smart', 'turbo', 'strict'].includes(mode)) {
+        return `无效的审批策略：${action.selectedOption}`;
+      }
+      new BotRegistry(this.deps.customHome).updateRuntimeDefaults(botId, {
+        approvalPolicy: mode,
+      });
+      return `✅ 已切换审批策略 → ${mode}（已保存为 Bot 默认）`;
     }
 
     return null;
@@ -467,7 +504,55 @@ export class CommandRouter {
       this.cacheConfigOptions(target.chatKey, res.configOptions);
     }
     this.persistConfigSelection(botId, target, configId, chosen.value);
-    await adapter.sendText(target, `✅ 已将 **${opt.name}** 切换为 \`${chosen.value}\` (${chosen.name})`);
+    await adapter.sendText(
+      target,
+      `✅ 已将 **${opt.name}** 切换为 \`${chosen.value}\` (${chosen.name})，并已保存为当前 Bot 的默认配置（后续 \`/new\` 新会话自动生效）。`,
+    );
+  }
+
+  private async handleApprovalSwitch(
+    adapter: ChannelAdapter,
+    target: DeliveryTarget,
+    arg: string,
+  ): Promise<void> {
+    const botId = adapter.botId;
+    const registry = new BotRegistry(this.deps.customHome);
+    const bot = registry.getBot(botId);
+    const options: Array<{ value: ApprovalPolicyMode; label: string }> = [
+      { value: 'smart', label: '智能模式 — 自动放行读操作、记忆工具与只读命令；修改/危险操作仍需审批' },
+      { value: 'turbo', label: 'Turbo 全自动模式 — 全部工具执行自动放行，零审批打断' },
+      { value: 'strict', label: '严格模式 — 所有写操作、命令和工具均需手动点击审批' },
+    ];
+
+    if (!arg) {
+      const lines = options.map((o, i) => {
+        const mark = o.value === bot.runtime.approvalPolicy ? ' ✅' : '';
+        return `${i + 1}. \`${o.value}\` — ${o.label}${mark}`;
+      });
+      await adapter.sendStatusCard(
+        target,
+        `工具审批策略（当前：${bot.runtime.approvalPolicy}）`,
+        `${lines.join('\n')}\n\n发送 \`/approval <smart|turbo|strict>\` 或直接发送 \`/turbo\`、\`/smart\` 切换。`,
+      );
+      return;
+    }
+
+    const lowered = arg.trim().toLowerCase();
+    let chosen = options.find((o) => o.value === lowered);
+    if (!chosen && /^\d+$/.test(lowered)) {
+      const idx = Number(lowered) - 1;
+      if (idx >= 0 && idx < options.length) chosen = options[idx];
+    }
+    if (!chosen) {
+      await adapter.sendText(target, '可选审批策略：`smart`、`turbo`、`strict`。');
+      return;
+    }
+
+    registry.updateRuntimeDefaults(botId, { approvalPolicy: chosen.value });
+    await adapter.sendText(
+      target,
+      `✅ 已将审批策略切换为 \`${chosen.value}\`（${chosen.label}），已持久保存为当前 Bot 默认配置。`,
+    );
   }
 
   private persistConfigSelection(
@@ -476,6 +561,19 @@ export class CommandRouter {
     configId: string,
     value: string,
   ): void {
+    const registry = new BotRegistry(this.deps.customHome);
+    if (configId === 'model') {
+      registry.updateRuntimeDefaults(botId, { defaultModel: value });
+    } else if (configId === 'thought_level') {
+      registry.updateRuntimeDefaults(botId, {
+        defaultEffort: value as BotConfig['runtime']['defaultEffort'],
+      });
+    } else if (configId === 'mode') {
+      registry.updateRuntimeDefaults(botId, {
+        defaultMode: value as BotConfig['runtime']['defaultMode'],
+      });
+    }
+
     const existing = this.deps.sessionStore.getSession(botId, target.chatKey);
     if (!existing) return;
     this.deps.sessionStore.saveSession(botId, {
@@ -510,6 +608,7 @@ export class CommandRouter {
       botName: bot.name,
       sessionId: ensured.sessionId,
       sessionTitle: sess?.title || '当前对话',
+      approvalPolicy: bot.runtime.approvalPolicy,
       configOptions: ensured.configOptions,
       memoryCount: store.listMemoryNotes().length,
       skillCount: localSkillsCount + bot.isolation.mountedSharedSkills.length,

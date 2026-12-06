@@ -86,6 +86,35 @@ export function buildCli(): Command {
     });
 
   botCmd
+    .command('set <id>')
+    .description('Update persistent default runtime or evolution settings for a bot')
+    .option('--model <model>', 'Default model ID')
+    .option('--effort <effort>', 'Default effort (low|medium|high|xhigh|max)')
+    .option('--mode <mode>', 'Default mode (default|accept-edits|auto|plan)')
+    .option('--approval <policy>', 'Tool approval policy (smart|turbo|strict)')
+    .option('--governance <mode>', 'Skill evolution governance (approval|auto|manual)')
+    .action((id: string, opts) => {
+      const updated = new BotRegistry(homeOf()).updateBot(id, (bot) => ({
+        ...bot,
+        runtime: {
+          ...bot.runtime,
+          ...(opts.model !== undefined ? { defaultModel: opts.model } : {}),
+          ...(opts.effort !== undefined ? { defaultEffort: opts.effort } : {}),
+          ...(opts.mode !== undefined ? { defaultMode: opts.mode } : {}),
+          ...(opts.approval !== undefined ? { approvalPolicy: opts.approval } : {}),
+        },
+        evolution: {
+          ...bot.evolution,
+          ...(opts.governance !== undefined ? { skillGovernance: opts.governance } : {}),
+        },
+      }));
+      console.log(`Updated defaults for "${id}":`, JSON.stringify({
+        runtime: updated.runtime,
+        evolution: updated.evolution,
+      }, null, 2));
+    });
+
+  botCmd
     .command('delete <id>')
     .description('Delete a bot directory permanently')
     .action((id: string) => {

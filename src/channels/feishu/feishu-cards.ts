@@ -102,6 +102,25 @@ export function buildMenuCard(state: MenuState): string {
     });
   }
 
+  const approvalOpts = [
+    { value: 'smart', name: 'smart（智能放行读操作与记忆，写/命令仍审批）' },
+    { value: 'turbo', name: 'turbo（全自动零审批）' },
+    { value: 'strict', name: 'strict（严格逐项审批）' },
+  ];
+  elements.push(markdown('**审批策略 (Approval Policy · 持久化)**'));
+  elements.push({
+    tag: 'select_static',
+    placeholder: plainText('选择工具审批策略'),
+    initial_index: initialIndex(approvalOpts, state.approvalPolicy),
+    options: approvalOpts.map((o) => ({ text: plainText(o.name), value: o.value })),
+    behaviors: [
+      {
+        type: 'callback',
+        value: { kind: 'menu', action: 'menu_set_approval' },
+      },
+    ],
+  });
+
   return wrapCard(`控制台 · ${state.botName}`, 'blue', elements);
 }
 

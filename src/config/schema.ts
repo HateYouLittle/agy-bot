@@ -64,6 +64,7 @@ export const BotConfigSchema = z.object({
       defaultModel: z.string().optional(),
       defaultEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
       defaultMode: z.enum(['default', 'accept-edits', 'auto', 'plan']).default('default'),
+      approvalPolicy: z.enum(['strict', 'smart', 'turbo']).default('smart'),
       sandbox: z.boolean().default(false),
       extraDirs: z.array(z.string()).default([]),
       idleTimeoutMs: z.number().int().positive().default(30 * 60_000),

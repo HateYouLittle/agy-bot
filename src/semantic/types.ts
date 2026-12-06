@@ -117,6 +117,7 @@ export interface MenuState {
   botName: string;
   sessionId: string | null;
   sessionTitle: string;
+  approvalPolicy: 'strict' | 'smart' | 'turbo';
   configOptions: AcpConfigOption[];
   memoryCount: number;
   skillCount: number;

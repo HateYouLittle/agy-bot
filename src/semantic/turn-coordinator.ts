@@ -13,6 +13,7 @@ import type {
 import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
 import { composeSystemPromptAppend } from '../runtime/prompt-composer.js';
 import { BusyTurnDispatcher } from './busy-dispatcher.js';
+import { evaluateApprovalPolicy } from './approval-policy.js';
 import type { ChannelAdapter, ChannelManager } from './channel-adapter.js';
 import { CommandRouter, isBypassCommand } from './command-router.js';
 import { evaluateChannelAccess } from './router.js';
@@ -361,6 +362,18 @@ export class TurnCoordinator {
         return rejectOpt
           ? { outcome: { outcome: 'selected', optionId: rejectOpt.optionId } }
           : { outcome: { outcome: 'cancelled' } };
+      }
+
+      const bot = new BotRegistry(this.options.customHome).getBot(botId);
+      const sess = this.options.sessionStore.getSession(botId, ctx.target.chatKey);
+      const effectiveMode = sess?.mode ?? bot.runtime.defaultMode;
+      const evaluation = evaluateApprovalPolicy(
+        bot.runtime.approvalPolicy,
+        params,
+        effectiveMode,
+      );
+      if (evaluation.autoApprove && evaluation.chosenOptionId) {
+        return { outcome: { outcome: 'selected', optionId: evaluation.chosenOptionId } };
       }
 
       const requestId = `perm_${randomUUID().slice(0, 8)}`;

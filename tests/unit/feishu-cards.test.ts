@@ -18,6 +18,7 @@ describe('Feishu Cards & Stream Chunking', () => {
       botName: 'Alpha',
       sessionId: 'sess-1',
       sessionTitle: 'Demo',
+      approvalPolicy: 'smart',
       memoryCount: 4,
       skillCount: 2,
       pendingProposals: 1,
@@ -39,12 +40,14 @@ describe('Feishu Cards & Stream Chunking', () => {
       body: { elements: Array<Record<string, unknown>> };
     };
     expect(parsed.schema).toBe('2.0');
-    const select = parsed.body.elements.find((e) => e.tag === 'select_static') as {
+    const selects = parsed.body.elements.filter((e) => e.tag === 'select_static') as Array<{
       initial_index: number;
       options: Array<Record<string, unknown>>;
-    };
-    expect(select.initial_index).toBe(2);
-    expect(select.options.every((o) => !('selected' in o))).toBe(true);
+    }>;
+    expect(selects).toHaveLength(2);
+    expect(selects[0].initial_index).toBe(2);
+    expect(selects[1].initial_index).toBe(1);
+    expect(selects.every((s) => s.options.every((o) => !('selected' in o)))).toBe(true);
   });
 
   it('builds approval and evolution proposal cards with resolution updates', () => {

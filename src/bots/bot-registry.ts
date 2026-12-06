@@ -120,6 +120,25 @@ export class BotRegistry {
     return updated;
   }
 
+  updateRuntimeDefaults(
+    botId: string,
+    patch: Partial<
+      Pick<BotConfig['runtime'], 'defaultModel' | 'defaultEffort' | 'defaultMode' | 'approvalPolicy'>
+    >,
+  ): BotConfig {
+    const current = this.getBot(botId);
+    const updated = BotConfigSchema.parse({
+      ...current,
+      runtime: {
+        ...current.runtime,
+        ...patch,
+      },
+    });
+    const paths = getBotPaths(botId, this.customHome);
+    writeJsonAtomic(paths.configFile, updated);
+    return updated;
+  }
+
   addChannel(botId: string, channel: ChannelBinding): BotConfig {
     return this.updateBot(botId, (bot) => {
       if (bot.channels.some((c) => c.id === channel.id)) {
