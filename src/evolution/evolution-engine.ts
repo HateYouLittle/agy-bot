@@ -22,6 +22,97 @@ export interface EvolutionEngineOptions {
   onEvent?: (event: { type: string; data: unknown }) => void;
 }
 
+export interface BuildReflectionPromptParams {
+  botName: string;
+  botId: string;
+  configuredLanguage?: string;
+  existingSkills: string[];
+  userMd: string;
+  memoryMd: string;
+  recentMessages: Array<{ role: string; content: string; toolSummaryJson?: string | null }>;
+}
+
+/**
+ * Infers the dominant human language from recent user messages while stripping
+ * code blocks, URLs, and leading slash commands that would skew script ratios.
+ */
+export function detectDominantUserLanguage(
+  messages: Array<{ role: string; content: string }>,
+): string | null {
+  const userText = messages
+    .filter((m) => m.role === 'user')
+    .map((m) =>
+      m.content
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/`[^`]*`/g, ' ')
+        .replace(/https?:\/\/\S+/gi, ' ')
+        .replace(/^[ \t]*\/[a-zA-Z0-9_-]+(?:\s+|$)/gm, ' '),
+    )
+    .join('\n');
+
+  const kanaCount = userText.match(/[\u3040-\u30ff]/g)?.length ?? 0;
+  const hangulCount = userText.match(/[\uac00-\ud7af]/g)?.length ?? 0;
+  const cjkCount = userText.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+  const latinCount = userText.match(/[A-Za-z]/g)?.length ?? 0;
+
+  if (kanaCount >= 3) return 'Japanese (日本語)';
+  if (hangulCount >= 3) return 'Korean (한국어)';
+  if (
+    (cjkCount > 0 && latinCount === 0) ||
+    (cjkCount >= 4 && cjkCount / (cjkCount + latinCount) >= 0.15)
+  ) {
+    return 'Chinese (简体中文)';
+  }
+  if (latinCount >= 6) return 'English';
+  return null;
+}
+
+export function buildLanguageInstruction(
+  configuredLanguage: string | undefined,
+  recentMessages: Array<{ role: string; content: string }>,
+): string {
+  const lang = (configuredLanguage ?? 'auto').trim();
+  if (lang && lang.toLowerCase() !== 'auto') {
+    return `Language rule (explicitly configured): Write all human-readable fields ("summary", "rationale", "description", memory/profile "content", and skill/rule body text) in ${lang}. Keep slug identifiers ("name", "key", "category"), CLI commands, code blocks, and file paths in ASCII/original form.`;
+  }
+
+  const detected = detectDominantUserLanguage(recentMessages);
+  if (detected) {
+    return `Language rule (adaptive): Respect any explicit language preference recorded in USER.md first. Otherwise, write all human-readable fields ("summary", "rationale", "description", memory/profile "content", and skill/rule body text) in ${detected} to match the user's conversation language — do NOT switch to English just because this system prompt is in English. Keep slug identifiers ("name", "key", "category"), CLI commands, code blocks, and file paths in ASCII/original form.`;
+  }
+
+  return `Language rule (adaptive): Respect any explicit language preference recorded in USER.md first. Otherwise, match the primary language used by the user in Recent Transcript for all human-readable fields ("summary", "rationale", "description", memory/profile "content", and skill/rule body text) — do NOT default to English just because this system prompt is in English. Keep slug identifiers ("name", "key", "category"), CLI commands, code blocks, and file paths in ASCII/original form.`;
+}
+
+export function buildReflectionPrompt(params: BuildReflectionPromptParams): string {
+  const transcriptText = params.recentMessages
+    .map(
+      (m) =>
+        `[${m.role}]${m.toolSummaryJson ? ` (tools: ${m.toolSummaryJson})` : ''}: ${m.content.slice(0, 800)}`,
+    )
+    .join('\n\n');
+
+  const languageRule = buildLanguageInstruction(params.configuredLanguage, params.recentMessages);
+
+  return `You are the offline self-evolution & memory consolidation engine for bot "${params.botName}" (${params.botId}).
+Analyze the recent conversation transcript and current MEMORY.md / USER.md, then output strictly valid JSON matching the schema.
+
+Guidelines:
+1. Only extract durable, high-signal facts into memory_ops and user_profile_ops (avoid transient chatter).
+2. Propose a new skill (skill_proposals) or rule (rule_proposals) ONLY if a genuinely reusable multi-step workflow or important lesson/pitfall was discovered. Otherwise leave those arrays empty.
+3. ${languageRule}
+4. Existing private skills: ${params.existingSkills.join(', ') || 'none'}.
+
+Current USER.md:
+${params.userMd.slice(0, 2500)}
+
+Current MEMORY.md:
+${params.memoryMd.slice(0, 3500)}
+
+Recent Transcript:
+${transcriptText}`;
+}
+
 export class EvolutionEngine {
   private readonly proposalManager: ProposalManager;
   private readonly inFlight = new Set<string>();
@@ -85,29 +176,15 @@ export class EvolutionEngine {
             .map((d) => d.name)
         : [];
 
-      const transcriptText = recentMsgs
-        .map(
-          (m) =>
-            `[${m.role}]${m.toolSummaryJson ? ` (tools: ${m.toolSummaryJson})` : ''}: ${m.content.slice(0, 800)}`,
-        )
-        .join('\n\n');
-
-      const prompt = `You are the offline self-evolution & memory consolidation engine for bot "${bot.name}" (${bot.id}).
-Analyze the recent conversation transcript and current MEMORY.md / USER.md, then output strictly valid JSON matching the schema.
-
-Guidelines:
-1. Only extract durable, high-signal facts into memory_ops and user_profile_ops (avoid transient chatter).
-2. Propose a new skill (skill_proposals) or rule (rule_proposals) ONLY if a genuinely reusable multi-step workflow or important lesson/pitfall was discovered. Otherwise leave those arrays empty.
-3. Existing private skills: ${existingSkills.join(', ') || 'none'}.
-
-Current USER.md:
-${user.slice(0, 2500)}
-
-Current MEMORY.md:
-${memory.slice(0, 3500)}
-
-Recent Transcript:
-${transcriptText}`;
+      const prompt = buildReflectionPrompt({
+        botName: bot.name,
+        botId: bot.id,
+        configuredLanguage: bot.evolution.language,
+        existingSkills,
+        userMd: user,
+        memoryMd: memory,
+        recentMessages: recentMsgs,
+      });
 
       const result = await runHeadlessStructured<unknown>({
         botId,

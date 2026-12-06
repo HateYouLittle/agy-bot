@@ -85,6 +85,7 @@ export const BotConfigSchema = z.object({
     .object({
       memoryAutoUpdate: z.boolean().default(true),
       skillGovernance: z.enum(['approval', 'auto', 'manual']).default('approval'),
+      language: z.string().trim().min(1).default('auto'),
       reflectAfterComplexTurn: z.boolean().default(true),
       complexTurnToolThreshold: z.number().int().min(1).default(3),
       consolidationIntervalMinutes: z.number().int().nonnegative().default(0),

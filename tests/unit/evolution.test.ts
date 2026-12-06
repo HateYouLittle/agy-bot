@@ -5,8 +5,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { BotRegistry } from '../../src/bots/bot-registry.js';
 import { GitVersioner } from '../../src/bots/git-versioner.js';
 import { getBotPaths } from '../../src/config/paths.js';
-import { EvolutionEngine } from '../../src/evolution/evolution-engine.js';
+import { BotConfigSchema } from '../../src/config/schema.js';
+import {
+  buildReflectionPrompt,
+  detectDominantUserLanguage,
+  EvolutionEngine,
+} from '../../src/evolution/evolution-engine.js';
 import { ProposalManager } from '../../src/evolution/proposal-manager.js';
+import { composeSystemPromptAppend } from '../../src/runtime/prompt-composer.js';
 import { ChannelManager } from '../../src/semantic/channel-adapter.js';
 import { SessionStore } from '../../src/semantic/session-store.js';
 
@@ -95,6 +101,134 @@ describe('Self-Evolution Engine & Governance', () => {
       engine.stop();
       sessionStore.closeAll();
     }
+  });
+
+  it('defaults evolution.language to auto and preserves explicit overrides', () => {
+    const defaultParsed = BotConfigSchema.parse({ id: 'lang-default', name: 'Lang Default' });
+    expect(defaultParsed.evolution.language).toBe('auto');
+
+    const zhParsed = BotConfigSchema.parse({
+      id: 'lang-zh',
+      name: 'Lang Zh',
+      evolution: { language: 'zh-CN' },
+    });
+    expect(zhParsed.evolution.language).toBe('zh-CN');
+
+    const enParsed = BotConfigSchema.parse({
+      id: 'lang-en',
+      name: 'Lang En',
+      evolution: { language: 'en' },
+    });
+    expect(enParsed.evolution.language).toBe('en');
+  });
+
+  it('detects dominant user language while ignoring assistant turns, commands, and code', () => {
+    expect(
+      detectDominantUserLanguage([
+        { role: 'user', content: '给 agy-bot 项目加一个 /usage 命令，查看 session/prompt 超时' },
+      ]),
+    ).toBe('Chinese (简体中文)');
+
+    expect(detectDominantUserLanguage([{ role: 'user', content: '要' }])).toBe(
+      'Chinese (简体中文)',
+    );
+
+    expect(
+      detectDominantUserLanguage([
+        { role: 'user', content: 'Please add a /usage command to agy-bot' },
+      ]),
+    ).toBe('English');
+
+    expect(
+      detectDominantUserLanguage([
+        { role: 'user', content: "Rename the card label '订阅额度' to Quota" },
+      ]),
+    ).toBe('English');
+
+    expect(
+      detectDominantUserLanguage([
+        { role: 'user', content: '新しいルールを追加してください' },
+      ]),
+    ).toBe('Japanese (日本語)');
+
+    expect(
+      detectDominantUserLanguage([
+        { role: 'user', content: '새로운 규칙을 추가해 주세요' },
+      ]),
+    ).toBe('Korean (한국어)');
+
+    expect(
+      detectDominantUserLanguage([
+        { role: 'assistant', content: '这是一段很长的中文助手回复，但应当被忽略。' },
+        { role: 'user', content: '/usage' },
+        { role: 'user', content: '/status' },
+      ]),
+    ).toBeNull();
+  });
+
+  it('builds reflection and system prompts honoring auto detection, USER.md, and explicit overrides', () => {
+    const zhAutoPrompt = buildReflectionPrompt({
+      botName: 'Demo',
+      botId: 'demo',
+      configuredLanguage: 'auto',
+      existingSkills: [],
+      userMd: '# USER',
+      memoryMd: '# MEMORY',
+      recentMessages: [{ role: 'user', content: '帮我加一个查看订阅额度的命令' }],
+    });
+    expect(zhAutoPrompt).toContain('Chinese (简体中文)');
+    expect(zhAutoPrompt).toContain('USER.md');
+
+    const enAutoPrompt = buildReflectionPrompt({
+      botName: 'Demo',
+      botId: 'demo',
+      configuredLanguage: 'auto',
+      existingSkills: [],
+      userMd: '# USER',
+      memoryMd: '# MEMORY',
+      recentMessages: [{ role: 'user', content: 'Please add a /usage command for subscription quota' }],
+    });
+    expect(enAutoPrompt).toContain('English');
+    expect(enAutoPrompt).toContain('USER.md');
+
+    const explicitEnPrompt = buildReflectionPrompt({
+      botName: 'Demo',
+      botId: 'demo',
+      configuredLanguage: 'en',
+      existingSkills: [],
+      userMd: '# USER',
+      memoryMd: '# MEMORY',
+      recentMessages: [{ role: 'user', content: '帮我加一个查看订阅额度的命令' }],
+    });
+    expect(explicitEnPrompt).toContain('explicitly configured');
+    expect(explicitEnPrompt).toContain('in en.');
+
+    const explicitZhPrompt = buildReflectionPrompt({
+      botName: 'Demo',
+      botId: 'demo',
+      configuredLanguage: 'zh-CN',
+      existingSkills: [],
+      userMd: '# USER',
+      memoryMd: '# MEMORY',
+      recentMessages: [{ role: 'user', content: 'Please add a /usage command' }],
+    });
+    expect(explicitZhPrompt).toContain('explicitly configured');
+    expect(explicitZhPrompt).toContain('in zh-CN.');
+
+    const home = makeTempHome();
+    const registry = new BotRegistry(home);
+    registry.createBot({ id: 'prompt-bot', name: 'Prompt Bot' });
+
+    const autoSystemAppend = composeSystemPromptAppend('prompt-bot', { customHome: home });
+    expect(autoSystemAppend).toContain('follow any explicit language preference in USER.md');
+    expect(autoSystemAppend).toContain('match the language the user uses in the conversation');
+
+    registry.updateBot('prompt-bot', (bot) => ({
+      ...bot,
+      evolution: { ...bot.evolution, language: 'ja' },
+    }));
+    const jaSystemAppend = composeSystemPromptAppend('prompt-bot', { customHome: home });
+    expect(jaSystemAppend).toContain('in ja');
   });
 
   it('auto-applies skills immediately when skillGovernance is auto', async () => {
