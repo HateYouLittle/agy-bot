@@ -5,20 +5,11 @@ export const FEISHU_ONBOARD_ADDONS: lark.AppAddons = {
   preset: true,
   scopes: {
     tenant: [
-      'im:message',
-      'im:message.p2p_msg:readonly',
-      'im:message.group_at_msg:readonly',
-      'im:message:send_as_bot',
       'im:resource',
       'cardkit:card:write',
       'application:app_slash_command:read',
       'application:app_slash_command:write',
     ],
-  },
-  events: {
-    items: {
-      tenant: ['im.message.receive_v1'],
-    },
   },
   callbacks: {
     items: ['card.action.trigger'],
@@ -97,10 +88,7 @@ export async function registerFeishuAppViaQr(
     source: 'agy-bot',
     createOnly: options.createOnly ?? true,
     appId: options.existingAppId,
-    appPreset: {
-      name: options.botName,
-      desc: options.botDescription || `${options.botName} powered by agy-bot`,
-    },
+    appPreset: options.botName ? { name: options.botName } : undefined,
     addons: FEISHU_ONBOARD_ADDONS,
     signal: options.signal,
     onQRCodeReady: (info) => {
@@ -125,9 +113,18 @@ export async function renderQrForTerminalAndFile(
   url: string,
   pngPath?: string,
 ): Promise<{ terminalText: string; pngPath?: string }> {
-  const terminalText = await QRCode.toString(url, { type: 'terminal', small: true });
+  const terminalText = await QRCode.toString(url, {
+    type: 'terminal',
+    small: true,
+    errorCorrectionLevel: 'L',
+    margin: 1,
+  });
   if (pngPath) {
-    await QRCode.toFile(pngPath, url, { width: 360, margin: 2 });
+    await QRCode.toFile(pngPath, url, {
+      width: 280,
+      margin: 3,
+      errorCorrectionLevel: 'L',
+    });
   }
   return { terminalText, pngPath };
 }

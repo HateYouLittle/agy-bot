@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { existsSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -201,8 +202,16 @@ export async function runBotOnboardWizard(options: OnboardOptions = {}): Promise
           const { terminalText } = await renderQrForTerminalAndFile(url, qrPngPath);
           console.log(`\n请使用飞书 App 扫码确认创建机器人（有效期约 ${expireIn} 秒）：\n`);
           console.log(terminalText);
-          console.log(`📌 若终端二维码不易识别，也可打开图片扫码：${qrPngPath}`);
-          console.log(`🔗 或直接在浏览器/飞书打开链接：${url}\n`);
+          if (process.platform === 'darwin' && !process.env.SSH_CONNECTION) {
+            try {
+              const child = spawn('open', [qrPngPath], { detached: true, stdio: 'ignore' });
+              child.unref();
+            } catch {
+              // ignore if GUI open unavailable
+            }
+          }
+          console.log(`📌 图片二维码已生成（本地桌面会自动弹出）：${qrPngPath}`);
+          console.log(`🔗 或直接在浏览器打开确认：${url}\n`);
         },
         onStatusChange: ({ status }) => {
           if (status === 'slow_down') {
