@@ -68,6 +68,7 @@ export class TurnCoordinator {
   readonly dispatcher: BusyTurnDispatcher;
   readonly commandRouter: CommandRouter;
   private readonly pendingInteractions = new Map<string, PendingInteraction>();
+  private readonly loadedSessions = new WeakMap<AcpClient, Set<string>>();
   private readonly activeSessionTargets = new Map<
     string,
     {
@@ -235,6 +236,13 @@ export class TurnCoordinator {
       : this.options.sessionStore.getSession(botId, target.chatKey);
 
     if (existing) {
+      const activeSet = this.loadedSessions.get(client);
+      if (activeSet?.has(existing.agySessionId)) {
+        return {
+          sessionId: existing.agySessionId,
+          configOptions: this.commandRouter.getCachedConfigOptions(target.chatKey),
+        };
+      }
       try {
         const cwd = this.getBotWorkspace(botId);
         const loaded = await client.loadSession(
@@ -244,6 +252,7 @@ export class TurnCoordinator {
         ).catch(async () => {
           return await client.resumeSession(existing.agySessionId, cwd, mcpServers);
         });
+        this.markSessionLoaded(client, existing.agySessionId);
         const configOptions = loaded.configOptions ?? [];
         this.commandRouter.cacheConfigOptions(target.chatKey, configOptions);
         return { sessionId: existing.agySessionId, configOptions };
@@ -301,6 +310,7 @@ export class TurnCoordinator {
       }
     }
 
+    this.markSessionLoaded(client, created.sessionId);
     this.options.sessionStore.saveSession(botId, {
       chatKey: target.chatKey,
       channelId: target.channelId,
@@ -312,6 +322,18 @@ export class TurnCoordinator {
     });
     this.commandRouter.cacheConfigOptions(target.chatKey, configOptions);
     return { sessionId: created.sessionId, configOptions };
+  }
+
+  private markSessionLoaded(client: AcpClient, sessionId: string): void {
+    let set = this.loadedSessions.get(client);
+    if (!set) {
+      set = new Set<string>();
+      this.loadedSessions.set(client, set);
+      client.once('exit', () => {
+        this.loadedSessions.delete(client);
+      });
+    }
+    set.add(sessionId);
   }
 
   private getBotWorkspace(botId: string): string {

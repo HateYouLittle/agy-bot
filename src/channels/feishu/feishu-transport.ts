@@ -123,6 +123,8 @@ export class FeishuTransport {
           };
         }
       },
+      'im.message.reaction.created_v1': async () => undefined,
+      'im.message.reaction.deleted_v1': async () => undefined,
     });
 
     this.state = 'connecting';

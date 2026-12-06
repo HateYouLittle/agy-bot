@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { BotRegistry } from '../../src/bots/bot-registry.js';
 import { GitVersioner } from '../../src/bots/git-versioner.js';
 import { SharedPoolManager } from '../../src/bots/shared-pool.js';
-import { WorkspaceSync } from '../../src/bots/workspace-sync.js';
+import { WorkspaceSync, resolveHermesMcpServerCommand } from '../../src/bots/workspace-sync.js';
 import { getBotPaths } from '../../src/config/paths.js';
 import { ensureDir } from '../../src/config/store.js';
 
@@ -81,6 +81,11 @@ describe('BotRegistry & Isolation', () => {
     const mcps2 = new WorkspaceSync(home).buildAcpMcpServers(registry.getBot('worker-2'));
     expect(mcps1.map((m) => m.name)).toEqual(['hermes-memory', 'github-pool']);
     expect(mcps2.map((m) => m.name)).toEqual(['hermes-memory']);
+
+    const hermesCmd = resolveHermesMcpServerCommand();
+    expect(hermesCmd.command).toBe(process.execPath);
+    expect(hermesCmd.args[0]).toMatch(/hermes-mcp-server\.js$/);
+    expect(existsSync(hermesCmd.args[0])).toBe(true);
   });
 
   it('snapshots and rolls back bot workspace changes via GitVersioner', () => {

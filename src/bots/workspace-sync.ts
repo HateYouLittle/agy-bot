@@ -16,18 +16,22 @@ export interface AcpMcpServerEntry {
   headers?: Array<{ name: string; value: string }>;
 }
 
-function resolveHermesMcpServerCommand(): { command: string; args: string[] } {
+export function resolveHermesMcpServerCommand(): { command: string; args: string[] } {
   const here = dirname(fileURLToPath(import.meta.url));
   const distMcp = resolve(here, '../mcp/hermes-mcp-server.js');
   const srcMcp = resolve(here, '../mcp/hermes-mcp-server.ts');
 
-  if (existsSync(distMcp) && !here.includes('/src/')) {
+  if (existsSync(distMcp)) {
     return { command: process.execPath, args: [distMcp] };
   }
-  // When running via tsx / vitest from src/, try compiled dist first or tsx
+  // When running via tsx / vitest from src/bots/, check compiled dist output first
   const repoDistMcp = resolve(here, '../../dist/src/mcp/hermes-mcp-server.js');
   if (existsSync(repoDistMcp)) {
     return { command: process.execPath, args: [repoDistMcp] };
+  }
+  const repoDistMcpUp = resolve(here, '../../../dist/src/mcp/hermes-mcp-server.js');
+  if (existsSync(repoDistMcpUp)) {
+    return { command: process.execPath, args: [repoDistMcpUp] };
   }
   const tsxBin = resolve(here, '../../node_modules/.bin/tsx');
   return { command: existsSync(tsxBin) ? tsxBin : 'tsx', args: [srcMcp] };
