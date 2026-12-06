@@ -1,20 +1,9 @@
-import { createInterface } from 'node:readline/promises';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
 import type { BotConfig } from '../config/schema.js';
 import { initHomeStorage, loadGlobalConfig } from '../config/store.js';
 import { runBotOnboardWizard, triggerGatewayReload } from './onboard.js';
-
-async function promptLine(label: string, defaultVal?: string): Promise<string> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const suffix = defaultVal !== undefined ? ` [${defaultVal}]` : '';
-    const answer = (await rl.question(`${label}${suffix}: `)).trim();
-    return answer || defaultVal || '';
-  } finally {
-    rl.close();
-  }
-}
+import { isUserCancelledError, promptText } from './prompt-utils.js';
 
 async function fetchGatewayStatus(customHome?: string): Promise<{
   running: boolean;
@@ -55,7 +44,7 @@ async function pickBot(bots: BotConfig[], title = '请选择 Bot'): Promise<BotC
     const ch = b.channels.map((c) => `${c.type}:${c.id}`).join(', ') || '无渠道';
     console.log(`  [${i + 1}] ${b.id} (${b.name}) | mode=${b.runtime.defaultMode} | approval=${b.runtime.approvalPolicy} | channels=[${ch}]`);
   });
-  const choice = await promptLine('输入序号 (0 返回)', '1');
+  const choice = await promptText('输入序号 (0 返回)', '1');
   if (choice === '0') return null;
   const idx = Number(choice) - 1;
   if (!Number.isInteger(idx) || idx < 0 || idx >= bots.length) {
@@ -83,7 +72,7 @@ async function manageBotChannels(customHome?: string): Promise<void> {
   console.log('  [1] 新增飞书渠道（扫码一键建应用 / 手动输入）');
   console.log('  [2] 移除已有渠道');
   console.log('  [0] 返回');
-  const op = await promptLine('请选择', '1');
+  const op = await promptText('请选择', '1');
 
   if (op === '1') {
     await runBotOnboardWizard({ initialBotId: bot.id, customHome });
@@ -91,7 +80,7 @@ async function manageBotChannels(customHome?: string): Promise<void> {
   }
 
   if (op === '2' && bot.channels.length > 0) {
-    const idxRaw = await promptLine('输入要移除的渠道序号 (0 取消)', '0');
+    const idxRaw = await promptText('输入要移除的渠道序号 (0 取消)', '0');
     const idx = Number(idxRaw) - 1;
     if (Number.isInteger(idx) && idx >= 0 && idx < bot.channels.length) {
       const target = bot.channels[idx];
@@ -115,23 +104,23 @@ async function editBotDefaults(customHome?: string): Promise<void> {
   console.log(`  approvalPolicy = ${bot.runtime.approvalPolicy}`);
   console.log(`  skillGovernance= ${bot.evolution.skillGovernance}\n`);
 
-  const model = await promptLine(
+  const model = await promptText(
     '默认模型 ID（留空保持不变，clear 清空）',
     bot.runtime.defaultModel ?? '',
   );
-  const effort = await promptLine(
+  const effort = await promptText(
     '默认思考深度 (low/medium/high/xhigh/max，留空保持)',
     bot.runtime.defaultEffort ?? '',
   );
-  const mode = await promptLine(
+  const mode = await promptText(
     '默认工作模式 (auto/accept-edits/default/plan)',
     bot.runtime.defaultMode,
   );
-  const approval = await promptLine(
+  const approval = await promptText(
     '默认审批策略 (smart/turbo/strict)',
     bot.runtime.approvalPolicy,
   );
-  const governance = await promptLine(
+  const governance = await promptText(
     '自进化治理 (approval/auto/manual)',
     bot.evolution.skillGovernance,
   );
@@ -179,8 +168,8 @@ async function manageSharedPoolMounts(customHome?: string): Promise<void> {
   const bot = await pickBot(registry.listBots(), '选择要挂载公共资产的 Bot');
   if (!bot) return;
 
-  const skillInput = await promptLine('要追加挂载的共享技能名（逗号分隔，留空跳过）', '');
-  const mcpInput = await promptLine('要追加挂载的共享 MCP 名（逗号分隔，留空跳过）', '');
+  const skillInput = await promptText('要追加挂载的共享技能名（逗号分隔，留空跳过）', '');
+  const mcpInput = await promptText('要追加挂载的共享 MCP 名（逗号分隔，留空跳过）', '');
   const addSkills = skillInput.split(',').map((s) => s.trim()).filter(Boolean);
   const addMcps = mcpInput.split(',').map((s) => s.trim()).filter(Boolean);
 
@@ -231,9 +220,9 @@ export async function runInteractiveSetupMenu(customHome?: string): Promise<void
     console.log('  [3] 修改 Bot 默认配置（模型 / 思考深度 / 模式 / 审批策略）');
     console.log('  [4] 查看实时状态 & 热加载网关渠道');
     console.log('  [5] 管理公共资产池挂载（共享技能 / MCP）');
-    console.log('  [0] 退出');
+    console.log('  [0] 退出 (或按 Esc / Ctrl+C)');
 
-    const choice = await promptLine('\n请输入编号', '1');
+    const choice = await promptText('\n请输入编号', '1');
     try {
       if (choice === '0' || choice.toLowerCase() === 'q') {
         console.log('再见！');
@@ -248,7 +237,7 @@ export async function runInteractiveSetupMenu(customHome?: string): Promise<void
         const latest = await fetchGatewayStatus(customHome);
         console.log('\n实时状态：', JSON.stringify(latest, null, 2));
         if (latest.running) {
-          const doReload = await promptLine('是否立即热加载渠道配置？(y/N)', 'N');
+          const doReload = await promptText('是否立即热加载渠道配置？(y/N)', 'N');
           if (doReload.toLowerCase() === 'y') {
             const res = await triggerGatewayReload(undefined, customHome);
             console.log(res.message);
@@ -260,6 +249,13 @@ export async function runInteractiveSetupMenu(customHome?: string): Promise<void
         console.log('⚠️ 请输入 0-5 之间的编号。');
       }
     } catch (err) {
+      if (isUserCancelledError(err)) {
+        if (err.reason === 'SIGINT') {
+          throw err;
+        }
+        console.log('\n↩️ 已返回主菜单。');
+        continue;
+      }
       console.error(`❌ 操作出错: ${err instanceof Error ? err.message : String(err)}`);
     }
   }

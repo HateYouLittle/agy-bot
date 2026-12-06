@@ -11,55 +11,18 @@ import {
 import { getHomePaths } from '../config/paths.js';
 import { BotIdSchema, type FeishuChannelBinding } from '../config/schema.js';
 import { initHomeStorage, loadGlobalConfig, upsertHomeEnvSecret } from '../config/store.js';
+import {
+  type CancelReason,
+  promptSecret,
+  promptText,
+  UserCancelledError,
+  watchCancelKeys,
+} from './prompt-utils.js';
 
 export interface OnboardOptions {
   initialBotId?: string;
   customHome?: string;
   qrOnly?: boolean;
-}
-
-async function promptSecret(question: string): Promise<string> {
-  if (!process.stdin.isTTY) {
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    try {
-      return (await rl.question(question)).trim();
-    } finally {
-      rl.close();
-    }
-  }
-
-  return await new Promise<string>((resolve) => {
-    process.stdout.write(question);
-    const stdin = process.stdin;
-    const wasRaw = stdin.isRaw;
-    stdin.setRawMode(true);
-    stdin.resume();
-
-    let value = '';
-    const onData = (buf: Buffer) => {
-      const ch = buf.toString('utf8');
-      if (ch === '\r' || ch === '\n') {
-        stdin.setRawMode(wasRaw);
-        stdin.pause();
-        stdin.off('data', onData);
-        process.stdout.write('\n');
-        resolve(value.trim());
-      } else if (ch === '\u0003') {
-        stdin.setRawMode(wasRaw);
-        process.stdout.write('\n');
-        process.exit(130);
-      } else if (ch === '\u007f' || ch === '\b') {
-        if (value.length > 0) {
-          value = value.slice(0, -1);
-          process.stdout.write('\b \b');
-        }
-      } else {
-        value += ch;
-        process.stdout.write('*');
-      }
-    };
-    stdin.on('data', onData);
-  });
 }
 
 export async function triggerGatewayReload(
@@ -106,9 +69,7 @@ export async function runBotOnboardWizard(options: OnboardOptions = {}): Promise
   const rl = createInterface({ input: process.stdin, output: process.stdout });
 
   const ask = async (label: string, defaultVal?: string): Promise<string> => {
-    const suffix = defaultVal !== undefined ? ` [${defaultVal}]` : '';
-    const answer = (await rl.question(`${label}${suffix}: `)).trim();
-    return answer || defaultVal || '';
+    return await promptText(label, defaultVal, rl);
   };
 
   let botId = options.initialBotId?.trim() ?? '';
@@ -191,42 +152,61 @@ export async function runBotOnboardWizard(options: OnboardOptions = {}): Promise
       const qrPngPath = join(getHomePaths(options.customHome).home, `qr-${botId}.png`);
 
       rl.pause();
-      console.log('\n⏳ 正在向飞书申请创建二维码...');
+      console.log('\n⏳ 正在向飞书申请创建二维码...（随时按 Esc 或 Ctrl+C 取消）');
 
-      const reg = await registerFeishuAppViaQr({
-        botName: bot.name,
-        botDescription: bot.description,
-        domain,
-        createOnly: true,
-        onQRCodeReady: async ({ url, expireIn }) => {
-          const { terminalText } = await renderQrForTerminalAndFile(url, qrPngPath);
-          console.log(`\n请使用飞书 App 扫码确认创建机器人（有效期约 ${expireIn} 秒）：\n`);
-          console.log(terminalText);
-          if (process.platform === 'darwin' && !process.env.SSH_CONNECTION) {
-            try {
-              const child = spawn('open', [qrPngPath], { detached: true, stdio: 'ignore' });
-              child.unref();
-            } catch {
-              // ignore if GUI open unavailable
-            }
-          }
-          console.log(`📌 图片二维码已生成（本地桌面会自动弹出）：${qrPngPath}`);
-          console.log(`🔗 或直接在浏览器打开确认：${url}\n`);
-        },
-        onStatusChange: ({ status }) => {
-          if (status === 'slow_down') {
-            console.log('⏳ 飞书提示放慢轮询频率，继续等待扫码确认...');
-          } else if (status === 'domain_switched') {
-            console.log('🌐 检测到账号归属国际版 Lark，已自动切换域名...');
-          }
+      const ac = new AbortController();
+      let cancelReason: CancelReason | null = null;
+      const stopWatching = watchCancelKeys({
+        onCancel: (reason) => {
+          cancelReason = reason;
+          ac.abort();
         },
       });
 
-      if (existsSync(qrPngPath)) {
-        try {
-          unlinkSync(qrPngPath);
-        } catch {
-          // ignore cleanup failure
+      let reg: Awaited<ReturnType<typeof registerFeishuAppViaQr>>;
+      try {
+        reg = await registerFeishuAppViaQr({
+          botName: bot.name,
+          botDescription: bot.description,
+          domain,
+          createOnly: true,
+          signal: ac.signal,
+          onQRCodeReady: async ({ url, expireIn }) => {
+            const { terminalText } = await renderQrForTerminalAndFile(url, qrPngPath);
+            console.log(`\n请使用飞书 App 扫码确认创建机器人（有效期约 ${expireIn} 秒，按 Esc 或 Ctrl+C 取消）：\n`);
+            console.log(terminalText);
+            if (process.platform === 'darwin' && !process.env.SSH_CONNECTION) {
+              try {
+                const child = spawn('open', [qrPngPath], { detached: true, stdio: 'ignore' });
+                child.unref();
+              } catch {
+                // ignore if GUI open unavailable
+              }
+            }
+            console.log(`📌 图片二维码已生成（本地桌面会自动弹出）：${qrPngPath}`);
+            console.log(`🔗 或直接在浏览器打开确认：${url}\n`);
+          },
+          onStatusChange: ({ status }) => {
+            if (status === 'slow_down') {
+              console.log('⏳ 飞书提示放慢轮询频率，继续等待扫码确认...');
+            } else if (status === 'domain_switched') {
+              console.log('🌐 检测到账号归属国际版 Lark，已自动切换域名...');
+            }
+          },
+        });
+      } catch (err) {
+        if (cancelReason !== null) {
+          throw new UserCancelledError(cancelReason);
+        }
+        throw err;
+      } finally {
+        stopWatching();
+        if (existsSync(qrPngPath)) {
+          try {
+            unlinkSync(qrPngPath);
+          } catch {
+            // ignore cleanup failure
+          }
         }
       }
 
