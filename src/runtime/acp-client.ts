@@ -32,15 +32,22 @@ export type QuestionHandler = (
   params: AcpQuestionParams,
 ) => Promise<Record<string, unknown>>;
 
+interface PendingRequestEntry {
+  method: string;
+  sessionId?: string;
+  idleTimeoutMs: number;
+  resolve: (val: unknown) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout | null;
+  pauseCount: number;
+}
+
 export class AcpClient extends EventEmitter {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private nextId = 1;
   private buffer = '';
   private stderrTail: string[] = [];
-  private readonly pending = new Map<
-    number,
-    { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
-  >();
+  private readonly pending = new Map<number, PendingRequestEntry>();
   private initialized = false;
   private permissionHandler: PermissionHandler | null = null;
   private questionHandler: QuestionHandler | null = null;
@@ -107,7 +114,7 @@ export class AcpClient extends EventEmitter {
         `agy acp exited (code=${code}, signal=${signal})${this.stderrTail.length ? `: ${this.stderrTail.slice(-5).join(' | ')}` : ''}`,
       );
       for (const [, entry] of this.pending) {
-        clearTimeout(entry.timer);
+        if (entry.timer) clearTimeout(entry.timer);
         entry.reject(reason);
       }
       this.pending.clear();
@@ -160,7 +167,7 @@ export class AcpClient extends EventEmitter {
     timeoutMs = 10 * 60_000,
   ): Promise<{ stopReason?: string; [key: string]: unknown }> {
     await this.start();
-    return (await this.request('session/prompt', { sessionId, prompt }, timeoutMs)) as {
+    return (await this.request('session/prompt', { sessionId, prompt }, timeoutMs, sessionId)) as {
       stopReason?: string;
     };
   }
@@ -212,7 +219,12 @@ export class AcpClient extends EventEmitter {
     this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
   }
 
-  private request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
+  private request(
+    method: string,
+    params: unknown,
+    timeoutMs?: number,
+    sessionId?: string,
+  ): Promise<unknown> {
     const proc = this.proc;
     if (!proc || !proc.stdin.writable) {
       return Promise.reject(new Error(`ACP process is not running (method=${method})`));
@@ -220,14 +232,67 @@ export class AcpClient extends EventEmitter {
     const id = this.nextId++;
     const effectiveTimeout = timeoutMs ?? this.options.requestTimeoutMs ?? 60_000;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`ACP request timeout after ${effectiveTimeout}ms: ${method}`));
-      }, effectiveTimeout);
-
-      this.pending.set(id, { resolve, reject, timer });
+      const entry: PendingRequestEntry = {
+        method,
+        sessionId,
+        idleTimeoutMs: effectiveTimeout,
+        resolve,
+        reject,
+        timer: null,
+        pauseCount: 0,
+      };
+      this.pending.set(id, entry);
+      this.armPendingTimer(id, entry);
       proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
+  }
+
+  private armPendingTimer(id: number, entry: PendingRequestEntry): void {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    if (entry.pauseCount > 0 || entry.idleTimeoutMs <= 0) return;
+
+    entry.timer = setTimeout(() => {
+      if (!this.pending.has(id)) return;
+      this.pending.delete(id);
+      if (entry.method === 'session/prompt' && entry.sessionId) {
+        this.notify('session/cancel', { sessionId: entry.sessionId });
+      }
+      entry.reject(new Error(`ACP request timeout after ${entry.idleTimeoutMs}ms: ${entry.method}`));
+    }, entry.idleTimeoutMs);
+  }
+
+  private touchSessionPending(sessionId: string): void {
+    for (const [id, entry] of this.pending) {
+      if (entry.sessionId === sessionId && entry.pauseCount === 0) {
+        this.armPendingTimer(id, entry);
+      }
+    }
+  }
+
+  private pauseSessionPending(sessionId: string): void {
+    for (const [, entry] of this.pending) {
+      if (entry.sessionId === sessionId) {
+        entry.pauseCount += 1;
+        if (entry.timer) {
+          clearTimeout(entry.timer);
+          entry.timer = null;
+        }
+      }
+    }
+  }
+
+  private resumeSessionPending(sessionId: string): void {
+    for (const [id, entry] of this.pending) {
+      if (entry.sessionId === sessionId) {
+        entry.pauseCount = Math.max(0, entry.pauseCount - 1);
+        if (entry.pauseCount === 0) {
+          this.armPendingTimer(id, entry);
+        }
+      }
+    }
   }
 
   private handleStdout(chunk: Buffer): void {
@@ -256,7 +321,7 @@ export class AcpClient extends EventEmitter {
       const entry = this.pending.get(msg.id);
       if (!entry) return;
       this.pending.delete(msg.id);
-      clearTimeout(entry.timer);
+      if (entry.timer) clearTimeout(entry.timer);
       const resp = msg as unknown as JsonRpcResponse;
       if (resp.error) {
         entry.reject(new Error(`ACP error (${resp.error.code}): ${resp.error.message}`));
@@ -296,12 +361,24 @@ export class AcpClient extends EventEmitter {
       }
     };
 
+    const reqSessionId =
+      params &&
+      typeof params === 'object' &&
+      typeof (params as Record<string, unknown>).sessionId === 'string'
+        ? ((params as Record<string, unknown>).sessionId as string)
+        : undefined;
+
     try {
       if (method === 'session/request_permission') {
         const permParams = params as AcpRequestPermissionParams;
         if (this.permissionHandler) {
-          const outcome = await this.permissionHandler(permParams);
-          sendReply(outcome);
+          if (reqSessionId) this.pauseSessionPending(reqSessionId);
+          try {
+            const outcome = await this.permissionHandler(permParams);
+            sendReply(outcome);
+          } finally {
+            if (reqSessionId) this.resumeSessionPending(reqSessionId);
+          }
           return;
         }
         const firstReject = permParams.options.find((o) => o.kind.startsWith('reject'));
@@ -315,8 +392,13 @@ export class AcpClient extends EventEmitter {
 
       if (method === 'elicitation/create' || method.includes('question') || method.includes('elicit')) {
         if (this.questionHandler) {
-          const answer = await this.questionHandler(method, (params ?? {}) as AcpQuestionParams);
-          sendReply(answer);
+          if (reqSessionId) this.pauseSessionPending(reqSessionId);
+          try {
+            const answer = await this.questionHandler(method, (params ?? {}) as AcpQuestionParams);
+            sendReply(answer);
+          } finally {
+            if (reqSessionId) this.resumeSessionPending(reqSessionId);
+          }
           return;
         }
         sendReply({ action: 'cancel' });
@@ -331,6 +413,9 @@ export class AcpClient extends EventEmitter {
 
   private handleSessionUpdate(params: Record<string, unknown>): void {
     const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+    if (sessionId) {
+      this.touchSessionPending(sessionId);
+    }
     const update = (params.update ?? {}) as Record<string, unknown>;
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : '';
 

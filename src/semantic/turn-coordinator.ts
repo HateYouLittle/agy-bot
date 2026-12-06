@@ -35,6 +35,7 @@ import type {
 interface PendingInteraction {
   kind: 'approval' | 'question';
   botId: string;
+  sessionId: string;
   target: DeliveryTarget;
   cardRef: InteractiveCardRef;
   prompt: ApprovalPrompt | QuestionPrompt;
@@ -535,6 +536,7 @@ export class TurnCoordinator {
         this.pendingInteractions.set(requestId, {
           kind: 'approval',
           botId,
+          sessionId: params.sessionId,
           target: ctx.target,
           cardRef,
           prompt,
@@ -568,6 +570,7 @@ export class TurnCoordinator {
         this.pendingInteractions.set(requestId, {
           kind: 'question',
           botId,
+          sessionId: params.sessionId,
           target: ctx.target,
           cardRef,
           prompt,
@@ -791,9 +794,20 @@ export class TurnCoordinator {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      void client.cancel(sessionId).catch(() => undefined);
       await stream.abort(msg);
       await adapter.sendText(target, `❌ 执行出错：${msg}`);
     } finally {
+      for (const [reqId, pending] of this.pendingInteractions) {
+        if (pending.sessionId === sessionId) {
+          this.pendingInteractions.delete(reqId);
+          pending.resolve(
+            pending.kind === 'approval'
+              ? { outcome: { outcome: 'cancelled' } }
+              : { action: 'cancel' },
+          );
+        }
+      }
       ensureIsolatedDirPermissions(getBotPaths(botId, this.options.customHome).geminiIsolatedDir);
       client.off('session_update', onUpdate);
       this.activeSessionTargets.delete(sessionId);
