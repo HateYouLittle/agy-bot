@@ -130,8 +130,13 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     ref: InteractiveCardRef,
     req: ApprovalPrompt,
     decision: ApprovalDecision,
-  ): Promise<void> {
-    await this.patchInteractiveCard(ref.messageId, buildApprovalCard(req, decision));
+    opts?: { inCallback?: boolean },
+  ): Promise<Record<string, unknown> | void> {
+    const cardJson = buildApprovalCard(req, decision);
+    if (opts?.inCallback) {
+      return { card: { type: 'raw', data: JSON.parse(cardJson) } };
+    }
+    await this.patchInteractiveCard(ref.messageId, cardJson);
   }
 
   async sendQuestionCard(target: DeliveryTarget, req: QuestionPrompt): Promise<InteractiveCardRef> {
@@ -142,8 +147,13 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     ref: InteractiveCardRef,
     req: QuestionPrompt,
     answer: QuestionAnswer,
-  ): Promise<void> {
-    await this.patchInteractiveCard(ref.messageId, buildQuestionCard(req, answer));
+    opts?: { inCallback?: boolean },
+  ): Promise<Record<string, unknown> | void> {
+    const cardJson = buildQuestionCard(req, answer);
+    if (opts?.inCallback) {
+      return { card: { type: 'raw', data: JSON.parse(cardJson) } };
+    }
+    await this.patchInteractiveCard(ref.messageId, cardJson);
   }
 
   async sendEvolutionProposalCard(
@@ -158,11 +168,13 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     proposal: EvolutionProposalView,
     status: 'applied' | 'rejected',
     detail?: string,
-  ): Promise<void> {
-    await this.patchInteractiveCard(
-      ref.messageId,
-      buildEvolutionProposalCard(proposal, { status, detail }),
-    );
+    opts?: { inCallback?: boolean },
+  ): Promise<Record<string, unknown> | void> {
+    const cardJson = buildEvolutionProposalCard(proposal, { status, detail });
+    if (opts?.inCallback) {
+      return { card: { type: 'raw', data: JSON.parse(cardJson) } };
+    }
+    await this.patchInteractiveCard(ref.messageId, cardJson);
   }
 
   async sendMenuCard(target: DeliveryTarget, state: MenuState): Promise<void> {
@@ -216,10 +228,21 @@ export class FeishuChannelAdapter implements ChannelAdapter {
 
   private async patchInteractiveCard(messageId: string, cardJson: string): Promise<void> {
     if (!messageId) return;
-    await this.transport.client.im.v1.message.patch({
-      path: { message_id: messageId },
-      data: { content: cardJson },
-    });
+    try {
+      const resp = (await this.transport.client.im.v1.message.patch({
+        path: { message_id: messageId },
+        data: { content: cardJson },
+      })) as { code?: number; msg?: string } | undefined;
+      if (resp?.code && resp.code !== 0) {
+        this.onLog(
+          `[feishu:${this.channelId}] patchInteractiveCard failed (code=${resp.code}): ${resp.msg ?? 'unknown'}`,
+        );
+      }
+    } catch (err) {
+      this.onLog(
+        `[feishu:${this.channelId}] patchInteractiveCard error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private async normalizeInboundMessage(

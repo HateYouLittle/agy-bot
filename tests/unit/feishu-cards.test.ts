@@ -61,10 +61,13 @@ describe('Feishu Cards & Stream Chunking', () => {
     };
     const pendingCard = JSON.parse(buildApprovalCard(req));
     expect(pendingCard.header.template).toBe('orange');
+    expect(pendingCard.config).toEqual({ update_multi: true });
     const resolvedCard = JSON.parse(
       buildApprovalCard(req, { outcome: 'selected', optionId: 'allow_once', label: '允许本次' }),
     );
     expect(resolvedCard.header.template).toBe('green');
+    expect(resolvedCard.config).toEqual({ update_multi: true });
+    expect(JSON.stringify(resolvedCard.body)).not.toContain('"tag":"button"');
 
     const evoCard = JSON.parse(
       buildEvolutionProposalCard({
@@ -78,6 +81,7 @@ describe('Feishu Cards & Stream Chunking', () => {
       }),
     );
     expect(evoCard.header.template).toBe('purple');
+    expect(evoCard.config).toEqual({ update_multi: true });
   });
 
   it('does not split UTF-16 surrogate pairs inside emojis', () => {

@@ -56,6 +56,7 @@ function initialIndex(options: Array<{ value: string }>, currentValue: string): 
 function wrapCard(title: string, template: string, elements: unknown[]): string {
   return JSON.stringify({
     schema: '2.0',
+    config: { update_multi: true },
     header: {
       title: plainText(title),
       template,

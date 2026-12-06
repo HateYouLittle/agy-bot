@@ -322,19 +322,32 @@ ${transcriptText}`;
 
     if (act === 'approve') {
       const applied = this.proposalManager.applyProposal(botId, proposalId, store);
-      await adapter.updateEvolutionProposalCard(
+      const cardPatch = await adapter.updateEvolutionProposalCard(
         ref,
         view,
         'applied',
         `Git ${applied.gitCommit?.slice(0, 7) ?? ''}`,
+        { inCallback: true },
       );
-      return { toast: { type: 'success', content: `✅ 已生效: ${proposal.targetName}` } };
+      return {
+        toast: { type: 'success', content: `✅ 已生效: ${proposal.targetName}` },
+        ...(cardPatch ?? {}),
+      };
     }
 
     if (act === 'reject') {
       this.proposalManager.rejectProposal(botId, proposalId, store);
-      await adapter.updateEvolutionProposalCard(ref, view, 'rejected');
-      return { toast: { type: 'info', content: `已拒绝: ${proposal.targetName}` } };
+      const cardPatch = await adapter.updateEvolutionProposalCard(
+        ref,
+        view,
+        'rejected',
+        undefined,
+        { inCallback: true },
+      );
+      return {
+        toast: { type: 'info', content: `已拒绝: ${proposal.targetName}` },
+        ...(cardPatch ?? {}),
+      };
     }
 
     return { toast: { type: 'info', content: '未知操作' } };

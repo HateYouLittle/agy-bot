@@ -33,10 +33,20 @@ export interface ChannelAdapter {
   sendText(target: DeliveryTarget, text: string): Promise<string | null>;
 
   sendApprovalCard(target: DeliveryTarget, req: ApprovalPrompt): Promise<InteractiveCardRef>;
-  updateApprovalCard(ref: InteractiveCardRef, req: ApprovalPrompt, decision: ApprovalDecision): Promise<void>;
+  updateApprovalCard(
+    ref: InteractiveCardRef,
+    req: ApprovalPrompt,
+    decision: ApprovalDecision,
+    opts?: { inCallback?: boolean },
+  ): Promise<Record<string, unknown> | void>;
 
   sendQuestionCard(target: DeliveryTarget, req: QuestionPrompt): Promise<InteractiveCardRef>;
-  updateQuestionCard(ref: InteractiveCardRef, req: QuestionPrompt, answer: QuestionAnswer): Promise<void>;
+  updateQuestionCard(
+    ref: InteractiveCardRef,
+    req: QuestionPrompt,
+    answer: QuestionAnswer,
+    opts?: { inCallback?: boolean },
+  ): Promise<Record<string, unknown> | void>;
 
   sendEvolutionProposalCard(
     target: DeliveryTarget,
@@ -47,7 +57,8 @@ export interface ChannelAdapter {
     proposal: EvolutionProposalView,
     status: 'applied' | 'rejected',
     detail?: string,
-  ): Promise<void>;
+    opts?: { inCallback?: boolean },
+  ): Promise<Record<string, unknown> | void>;
 
   sendMenuCard(target: DeliveryTarget, state: MenuState): Promise<void>;
   sendStatusCard(target: DeliveryTarget, title: string, markdown: string): Promise<void>;

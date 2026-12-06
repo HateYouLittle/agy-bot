@@ -161,15 +161,20 @@ export class TurnCoordinator {
         const decision: ApprovalDecision = optionId
           ? { outcome: 'selected', optionId, label }
           : { outcome: 'cancelled', label: '已取消' };
-        await adapter.updateApprovalCard(
-          pending.cardRef,
-          pending.prompt as ApprovalPrompt,
-          decision,
-        );
-        pending.resolve({
-          outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' },
-        });
-        return { toast: { type: 'success', content: `已选择: ${label}` } };
+        let cardPatch: Record<string, unknown> | void;
+        try {
+          cardPatch = await adapter.updateApprovalCard(
+            pending.cardRef,
+            pending.prompt as ApprovalPrompt,
+            decision,
+            { inCallback: true },
+          );
+        } finally {
+          pending.resolve({
+            outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' },
+          });
+        }
+        return { toast: { type: 'success', content: `已选择: ${label}` }, ...(cardPatch ?? {}) };
       }
 
       if (pending.kind === 'question') {
@@ -177,17 +182,22 @@ export class TurnCoordinator {
         const answer: QuestionAnswer = selectedOptionId
           ? { action: 'accept', selectedOptionId, text: selectedOptionId }
           : { action: 'cancel' };
-        await adapter.updateQuestionCard(
-          pending.cardRef,
-          pending.prompt as QuestionPrompt,
-          answer,
-        );
-        pending.resolve(
-          answer.action === 'accept'
-            ? { action: 'accept', content: { selection: answer.selectedOptionId } }
-            : { action: 'cancel' },
-        );
-        return { toast: { type: 'success', content: '已提交回答' } };
+        let cardPatch: Record<string, unknown> | void;
+        try {
+          cardPatch = await adapter.updateQuestionCard(
+            pending.cardRef,
+            pending.prompt as QuestionPrompt,
+            answer,
+            { inCallback: true },
+          );
+        } finally {
+          pending.resolve(
+            answer.action === 'accept'
+              ? { action: 'accept', content: { selection: answer.selectedOptionId } }
+              : { action: 'cancel' },
+          );
+        }
+        return { toast: { type: 'success', content: '已提交回答' }, ...(cardPatch ?? {}) };
       }
     }
 
