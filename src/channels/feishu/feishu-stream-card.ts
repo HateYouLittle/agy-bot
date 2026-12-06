@@ -44,8 +44,17 @@ export function streamPreview(text: string): string {
   return streamTextPrefix(text, MAX_STREAM_CHARS - notice.length) + notice;
 }
 
-function summaryOf(text: string): string {
-  const clean = text.replace(/\s+/g, ' ').trim();
+export function summaryOf(text: string): string {
+  const clean = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/^[ \t]*(?:#{1,6}|>+)[ \t]*/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!clean) return '回答完成';
   return clean.length > 60 ? `${clean.slice(0, 57)}…` : clean;
 }
@@ -55,7 +64,7 @@ function buildStreamingCardJson(initialText: string) {
     schema: '2.0',
     config: {
       streaming_mode: true,
-      summary: { content: '正在生成…' },
+      summary: { content: summaryOf(initialText) || '正在生成…' },
       streaming_config: {
         print_frequency_ms: { default: 70 },
         print_step: { default: 1 },
@@ -139,7 +148,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
   private readonly progress?: FeishuProgressReporter;
   private readonly minUpdateIntervalMs: number;
   private readonly cards: CardInstance[] = [];
-  private activeCard!: CardInstance;
+  private activeCard: CardInstance | null = null;
   private rotating = false;
   private awaitingPresentation = false;
   private writeQueue: Promise<void> = Promise.resolve();
@@ -153,7 +162,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
   private flushTimer: NodeJS.Timeout | null = null;
   private pendingSnapshot: { content: string; transient: boolean } | null = null;
 
-  private constructor(deps: FeishuStreamDeps, firstCard: CardInstance, initialText: string) {
+  private constructor(deps: FeishuStreamDeps, firstCard: CardInstance | null, initialText: string) {
     this.client = deps.client;
     this.target = deps.target;
     this.signal = deps.options?.signal;
@@ -163,22 +172,29 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     this.lastContent = initialText;
     this.activeView = initialText;
     this.activeCard = firstCard;
-    this.cards.push(firstCard);
+    if (firstCard) {
+      this.cards.push(firstCard);
+    }
   }
 
   static async create(deps: FeishuStreamDeps): Promise<FeishuStreamSession> {
     const initialText = deps.options?.initialText?.trim() || '已连接 Antigravity，正在思考…';
-    const firstCard = await FeishuStreamSession.createCard(
-      deps.client,
-      deps.target,
-      streamPreview(initialText),
-      deps.options?.signal,
-    );
+    // When native live CoT is enabled, defer creating the answer card until non-transient
+    // answer text or finish() arrives so `message_cot` sits above the final reply in chat
+    // and Feishu's chat list preview shows the final reply instead of "任务已完成".
+    const firstCard = deps.progress?.isEnabled
+      ? null
+      : await FeishuStreamSession.createCard(
+          deps.client,
+          deps.target,
+          streamPreview(initialText),
+          deps.options?.signal,
+        );
     return new FeishuStreamSession(deps, firstCard, initialText);
   }
 
   get messageId(): string {
-    return this.activeCard.messageId;
+    return this.activeCard?.messageId ?? '';
   }
 
   private enqueue<T>(job: () => Promise<T>): Promise<T> {
@@ -205,16 +221,17 @@ export class FeishuStreamSession implements ChannelStreamHandle {
       : streamTextPrefix(text, MAX_STREAM_CHARS - notice.length);
   }
 
-  private async ensureActiveCard(): Promise<CardInstance> {
-    if (!this.rotating) return this.activeCard;
+  private async ensureActiveCard(initialContent?: string): Promise<CardInstance> {
+    if (this.activeCard && !this.rotating) return this.activeCard;
+    const cardInitial = streamPreview(initialContent ?? this.initialText);
     const card = await FeishuStreamSession.createCard(
       this.client,
       this.target,
-      streamPreview(this.initialText),
+      cardInitial,
       this.signal,
     );
     this.activeCard = card;
-    this.activeView = this.initialText;
+    this.activeView = initialContent ?? this.initialText;
     this.activeTextPrefix = null;
     this.cards.push(card);
     this.rotating = false;
@@ -223,7 +240,18 @@ export class FeishuStreamSession implements ChannelStreamHandle {
 
   async pushProgress(event: ProgressEvent): Promise<void> {
     if (this.progress) {
+      const wasOpened = this.progress.hasOpened;
       await this.progress.push(event);
+      if (
+        !wasOpened &&
+        this.progress.hasOpened &&
+        this.activeCard &&
+        !this.rotating &&
+        !this.finished
+      ) {
+        await this.rotate();
+        this.interactionPresented();
+      }
     }
   }
 
@@ -239,12 +267,16 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     this.lastContent = content;
     this.lastContentIsTransient = transient;
 
+    if (transient && !this.activeCard && this.progress?.isEnabled) {
+      return;
+    }
+
     const visible = transient ? content : this.applyFrozenDedup(content);
     if (visible === '') return;
     if (this.awaitingPresentation) return;
 
-    const card = await this.ensureActiveCard();
     const preview = streamPreview(visible);
+    const card = await this.ensureActiveCard();
     await this.updateCardContent(card, preview);
     this.lastFlushAt = Date.now();
     this.activeView = visible;
@@ -297,6 +329,10 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     this.pendingSnapshot = null;
     return this.enqueue(async () => {
       if (this.rotating || this.finished) return;
+      if (!this.activeCard) {
+        this.awaitingPresentation = true;
+        return;
+      }
       if (pending) {
         await this.flushSnapshot(pending.content, pending.transient).catch(() => undefined);
       }
@@ -336,17 +372,23 @@ export class FeishuStreamSession implements ChannelStreamHandle {
       const chunks = splitStreamContent(finalView);
       for (let i = 0; i < chunks.length; i += 1) {
         const chunk = chunks[i];
-        const card =
-          i === 0
-            ? await this.ensureActiveCard()
-            : await FeishuStreamSession.createCard(
-                this.client,
-                this.target,
-                chunk,
-                this.signal,
-              );
-        if (i > 0) this.cards.push(card);
-        await this.updateCardContent(card, chunk);
+        let card: CardInstance;
+        if (i === 0) {
+          const isNewCard = !this.activeCard || this.rotating;
+          card = await this.ensureActiveCard(chunk);
+          if (!isNewCard) {
+            await this.updateCardContent(card, chunk);
+          }
+        } else {
+          card = await FeishuStreamSession.createCard(
+            this.client,
+            this.target,
+            chunk,
+            this.signal,
+          );
+          this.cards.push(card);
+          await this.updateCardContent(card, chunk);
+        }
         await this.finishCard(card);
       }
       return {
@@ -362,9 +404,16 @@ export class FeishuStreamSession implements ChannelStreamHandle {
       this.finished = true;
       this.awaitingPresentation = false;
       try {
-        const card = await this.ensureActiveCard();
-        const prefix = this.lastContentIsTransient ? '' : `${this.activeView}\n\n`;
-        await this.updateCardContent(card, `${prefix}⚠️ 任务已中止：${reason || '已取消'}`);
+        const prefix =
+          !this.activeCard || this.rotating || this.lastContentIsTransient
+            ? ''
+            : `${this.activeView}\n\n`;
+        const abortText = `${prefix}⚠️ 任务已中止：${reason || '已取消'}`;
+        const isNewCard = !this.activeCard || this.rotating;
+        const card = await this.ensureActiveCard(abortText);
+        if (!isNewCard) {
+          await this.updateCardContent(card, abortText);
+        }
         await this.finishCard(card);
       } catch {
         // ignore cleanup failure

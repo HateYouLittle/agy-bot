@@ -116,6 +116,14 @@ export class FeishuProgressReporter {
     if (!enabled) this.broken = true;
   }
 
+  get isEnabled(): boolean {
+    return !this.broken && !this.finished;
+  }
+
+  get hasOpened(): boolean {
+    return this.handle !== null;
+  }
+
   private closeReasoningEvents(): Array<ReturnType<typeof cotEvent>> {
     if (!this.reasoningOpen) return [];
     this.reasoningOpen = false;

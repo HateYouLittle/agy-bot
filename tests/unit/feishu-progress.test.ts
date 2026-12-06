@@ -1,5 +1,7 @@
+import type * as lark from '@larksuiteoapi/node-sdk';
 import { describe, expect, it } from 'vitest';
 import { FeishuProgressReporter, inferToolIcon } from '../../src/channels/feishu/feishu-progress.js';
+import { FeishuStreamSession, summaryOf } from '../../src/channels/feishu/feishu-stream-card.js';
 import { extractToolResultText, formatToolInput } from '../../src/semantic/turn-coordinator.js';
 
 function createMockLarkClient() {
@@ -177,5 +179,195 @@ describe('TurnCoordinator tool input/output extraction', () => {
       '{\n  "exitCode": 0,\n  "stdout": "ok"\n}',
     );
     expect(extractToolResultText(undefined, 'plain output')).toBe('plain output');
+  });
+});
+
+function createStreamTimelineClient() {
+  let cardSeq = 0;
+  let msgSeq = 0;
+  const timeline: string[] = [];
+  const createdCards: Array<{ cardId: string; initialSummary: string; initialBody: string }> = [];
+  const finishedSettings: Array<{ cardId: string; summary: string; streamingMode: boolean }> = [];
+
+  const client = {
+    request: async (req: { method?: string; url?: string }) => {
+      if (req.method === 'POST') {
+        timeline.push('cot_create');
+        return { code: 0, data: { cot_id: 'cot_1', message_id: 'om_cot_1' } };
+      }
+      if (req.method === 'PUT') {
+        timeline.push('cot_write');
+        return { code: 0 };
+      }
+      return { code: 0 };
+    },
+    cardkit: {
+      v1: {
+        card: {
+          create: async (req: { data: { data: string } }) => {
+            const cardId = `card_${++cardSeq}`;
+            const json = JSON.parse(req.data.data) as {
+              config: { summary: { content: string } };
+              body: { elements: Array<{ content: string }> };
+            };
+            createdCards.push({
+              cardId,
+              initialSummary: json.config.summary.content,
+              initialBody: json.body.elements[0]?.content ?? '',
+            });
+            timeline.push(`card_create:${cardId}`);
+            return { code: 0, data: { card_id: cardId } };
+          },
+          settings: async (req: { path: { card_id: string }; data: { settings: string } }) => {
+            const parsed = JSON.parse(req.data.settings) as {
+              config: { streaming_mode: boolean; summary: { content: string } };
+            };
+            finishedSettings.push({
+              cardId: req.path.card_id,
+              summary: parsed.config.summary.content,
+              streamingMode: parsed.config.streaming_mode,
+            });
+            timeline.push(`card_finish:${req.path.card_id}`);
+            return { code: 0 };
+          },
+        },
+        cardElement: {
+          content: async (req: { path: { card_id: string } }) => {
+            timeline.push(`card_update:${req.path.card_id}`);
+            return { code: 0 };
+          },
+        },
+      },
+    },
+    im: {
+      v1: {
+        message: {
+          reply: async () => {
+            const messageId = `om_card_${++msgSeq}`;
+            timeline.push(`card_send:${messageId}`);
+            return { code: 0, data: { message_id: messageId } };
+          },
+          create: async () => {
+            const messageId = `om_card_${++msgSeq}`;
+            timeline.push(`card_send:${messageId}`);
+            return { code: 0, data: { message_id: messageId } };
+          },
+        },
+      },
+    },
+  };
+
+  return { client: client as unknown as lark.Client, timeline, createdCards, finishedSettings };
+}
+
+describe('FeishuStreamSession ordering and summary', () => {
+  it('strips markdown cleanly in summaryOf', () => {
+    expect(summaryOf('## **你好**，这里有 `[链接](https://example.com)` 的 `结果`')).toBe(
+      '你好，这里有 链接 的 结果',
+    );
+    expect(summaryOf('')).toBe('回答完成');
+  });
+
+  it('defers answer card creation until after message_cot opens so reply appears last', async () => {
+    const { client, timeline, createdCards, finishedSettings } = createStreamTimelineClient();
+    const progress = new FeishuProgressReporter(client, 'oc_chat', 'om_user', true);
+    const session = await FeishuStreamSession.create({
+      client,
+      target: { channelId: 'feishu-1', chatId: 'oc_chat', chatKey: 'feishu:oc_chat', replyToMessageId: 'om_user' },
+      progress,
+      minUpdateIntervalMs: 0,
+    });
+
+    // No answer card created eagerly at start
+    expect(createdCards).toHaveLength(0);
+    expect(timeline).toEqual([]);
+
+    // Transient tool status must not prematurely create the answer card while live CoT is active
+    await session.setContent('🔧 正在调用工具：`read_file`…', { transient: true });
+    expect(createdCards).toHaveLength(0);
+
+    await session.pushProgress({
+      kind: 'tool_start',
+      toolCallId: 'c1',
+      title: 'read_file',
+      detail: '{"path":"SOUL.md"}',
+    });
+    await session.pushProgress({
+      kind: 'tool_end',
+      toolCallId: 'c1',
+      title: 'read_file',
+      detail: 'ok',
+    });
+
+    // Cot was opened before any answer card was sent
+    expect(timeline[0]).toBe('cot_create');
+    expect(createdCards).toHaveLength(0);
+
+    const res = await session.finish('**已经记下**，以后用中文沟通。');
+    expect(res.providerMessageIds).toEqual(['om_card_1']);
+
+    const cotCreateIdx = timeline.indexOf('cot_create');
+    const cotLastWriteIdx = timeline.lastIndexOf('cot_write');
+    const cardSendIdx = timeline.indexOf('card_send:om_card_1');
+    expect(cotCreateIdx).toBeGreaterThanOrEqual(0);
+    expect(cardSendIdx).toBeGreaterThan(cotLastWriteIdx);
+    expect(finishedSettings[0]).toEqual({
+      cardId: 'card_1',
+      summary: '已经记下，以后用中文沟通。',
+      streamingMode: false,
+    });
+  });
+
+  it('rotates an early preamble card below message_cot once live CoT opens', async () => {
+    const { client, timeline, createdCards } = createStreamTimelineClient();
+    const progress = new FeishuProgressReporter(client, 'oc_chat', 'om_user', true);
+    const session = await FeishuStreamSession.create({
+      client,
+      target: { channelId: 'feishu-1', chatId: 'oc_chat', chatKey: 'feishu:oc_chat', replyToMessageId: 'om_user' },
+      progress,
+      minUpdateIntervalMs: 0,
+    });
+
+    await session.setContent('我先检查一下配置。');
+    expect(createdCards).toHaveLength(1);
+
+    await session.pushProgress({
+      kind: 'tool_start',
+      toolCallId: 'c1',
+      title: 'read_file',
+      detail: '{"path":"config.json"}',
+    });
+    await session.pushProgress({
+      kind: 'tool_end',
+      toolCallId: 'c1',
+      title: 'read_file',
+      detail: 'done',
+    });
+
+    const res = await session.finish('我先检查一下配置。\n\n配置一切正常。');
+    expect(res.providerMessageIds).toEqual(['om_card_1', 'om_card_2']);
+
+    const cotCreateIdx = timeline.indexOf('cot_create');
+    const card2SendIdx = timeline.indexOf('card_send:om_card_2');
+    expect(card2SendIdx).toBeGreaterThan(cotCreateIdx);
+  });
+
+  it('handles rotate() before any card is created (approval before text)', async () => {
+    const { client, createdCards, finishedSettings } = createStreamTimelineClient();
+    const progress = new FeishuProgressReporter(client, 'oc_chat', 'om_user', true);
+    const session = await FeishuStreamSession.create({
+      client,
+      target: { channelId: 'feishu-1', chatId: 'oc_chat', chatKey: 'feishu:oc_chat', replyToMessageId: 'om_user' },
+      progress,
+      minUpdateIntervalMs: 0,
+    });
+
+    await session.rotate();
+    expect(createdCards).toHaveLength(0);
+    session.interactionPresented();
+
+    const res = await session.finish('审批已通过，操作完成。');
+    expect(res.providerMessageIds).toEqual(['om_card_1']);
+    expect(finishedSettings[0].summary).toBe('审批已通过，操作完成。');
   });
 });
