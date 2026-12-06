@@ -13,6 +13,7 @@ export interface ControlServerOptions {
   sessionStore: SessionStore;
   channelManager: ChannelManager;
   evolutionEngine: EvolutionEngine;
+  onReloadChannels?: (botId?: string) => Promise<{ started: string[]; stopped: string[] }>;
 }
 
 function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
@@ -198,7 +199,10 @@ export class ControlPlaneServer {
         const body = await readJsonBody(req);
         const channel = ChannelBindingSchema.parse(body);
         const updated = registry.addChannel(botId, channel);
-        sendJson(res, 201, { bot: updated });
+        const reload = this.options.onReloadChannels
+          ? await this.options.onReloadChannels(botId)
+          : undefined;
+        sendJson(res, 201, { bot: updated, reload });
         return;
       }
 
@@ -227,6 +231,18 @@ export class ControlPlaneServer {
         sendJson(res, 200, { proposal: updated });
         return;
       }
+    }
+
+    if (path === '/api/v1/reload' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const botId = typeof body.botId === 'string' && body.botId.trim() ? body.botId.trim() : undefined;
+      if (!this.options.onReloadChannels) {
+        sendJson(res, 200, { started: [], stopped: [] });
+        return;
+      }
+      const result = await this.options.onReloadChannels(botId);
+      sendJson(res, 200, result);
+      return;
     }
 
     if (path === '/api/v1/internal/notify-proposal' && method === 'POST') {

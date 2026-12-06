@@ -1,11 +1,11 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ZodType, ZodTypeDef } from 'zod';
 import { detectAgyBinary, getHomePaths } from './paths.js';
 import { GlobalConfigSchema, SharedMcpPoolSchema, type GlobalConfig, type SharedMcpPool } from './schema.js';
 
-export function loadHomeEnv(customHome?: string): void {
+export function loadHomeEnv(customHome?: string, overwrite = false): void {
   const { home } = getHomePaths(customHome);
   const envFile = join(home, '.env');
   if (!existsSync(envFile)) return;
@@ -23,10 +23,56 @@ export function loadHomeEnv(customHome?: string): void {
     ) {
       val = val.slice(1, -1);
     }
-    if (!(key in process.env)) {
+    if (overwrite || !(key in process.env)) {
       process.env[key] = val;
     }
   }
+}
+
+export function reloadHomeEnv(customHome?: string): void {
+  loadHomeEnv(customHome, true);
+}
+
+export function upsertHomeEnvSecret(key: string, value: string, customHome?: string): string {
+  const cleanKey = key.trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanKey)) {
+    throw new Error(`Invalid environment variable name: "${key}"`);
+  }
+  const { home } = getHomePaths(customHome);
+  ensureDir(home);
+  const envFile = join(home, '.env');
+  const escaped = JSON.stringify(value);
+  const lines = existsSync(envFile)
+    ? readFileSync(envFile, 'utf8').split('\n')
+    : [];
+
+  let replaced = false;
+  const nextLines = lines.map((raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) return raw;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) return raw;
+    if (trimmed.slice(0, eq).trim() === cleanKey) {
+      replaced = true;
+      return `${cleanKey}=${escaped}`;
+    }
+    return raw;
+  });
+
+  if (!replaced) {
+    if (nextLines.length > 0 && nextLines[nextLines.length - 1] !== '') {
+      nextLines.push(`${cleanKey}=${escaped}`);
+    } else if (nextLines.length > 0) {
+      nextLines[nextLines.length - 1] = `${cleanKey}=${escaped}`;
+    } else {
+      nextLines.push(`${cleanKey}=${escaped}`);
+    }
+  }
+
+  writeTextAtomic(envFile, `${nextLines.filter((l, idx) => idx < nextLines.length - 1 || l !== '').join('\n')}\n`);
+  chmodSync(envFile, 0o600);
+  process.env[cleanKey] = value;
+  return `env:${cleanKey}`;
 }
 
 export function ensureDir(dirPath: string): void {

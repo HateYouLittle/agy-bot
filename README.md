@@ -29,8 +29,11 @@ npm run build
 # 1. 初始化 ~/.agy-bot/（自动探测 agy 二进制）
 node dist/bin/agy-bot.js init
 
-# 2. 创建一个 Bot 并绑定飞书应用（推荐密钥通过 env: 引用）
-node dist/bin/agy-bot.js bot create assistant --name "研发助手"
+# 2. 推荐：交互式引导创建 Bot + 飞书扫码一键建应用并绑定（支持自动热加载）
+node dist/bin/agy-bot.js onboard
+
+# 或者手动命令行创建并绑定已有飞书应用
+node dist/bin/agy-bot.js bot create assistant --name "研发助手" --mode auto
 export FEISHU_APP_SECRET="your_app_secret"
 node dist/bin/agy-bot.js bot channel add assistant \
   --id feishu-main \
@@ -39,6 +42,9 @@ node dist/bin/agy-bot.js bot channel add assistant \
 
 # 3. 启动多 Bot 网关与本地控制面 API (127.0.0.1:18790)
 node dist/bin/agy-bot.js start
+
+# 4. 后续新增 Bot/渠道后，无需重启网关即可热加载生效
+node dist/bin/agy-bot.js reload
 ```
 
 ## 常用飞书斜杠命令

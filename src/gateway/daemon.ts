@@ -1,5 +1,5 @@
 import { BotRegistry } from '../bots/bot-registry.js';
-import { loadGlobalConfig } from '../config/store.js';
+import { loadGlobalConfig, reloadHomeEnv } from '../config/store.js';
 import { ControlPlaneServer } from '../api/control-server.js';
 import { FeishuChannelAdapter } from '../channels/feishu/feishu-adapter.js';
 import { EvolutionEngine } from '../evolution/evolution-engine.js';
@@ -57,7 +57,61 @@ export class AgyBotGateway {
       sessionStore: this.sessionStore,
       channelManager: this.channelManager,
       evolutionEngine: this.evolutionEngine,
+      onReloadChannels: (botId) => this.syncChannels(botId),
     });
+  }
+
+  async syncChannels(targetBotId?: string): Promise<{ started: string[]; stopped: string[] }> {
+    reloadHomeEnv(this.options.customHome);
+    const bots = new BotRegistry(this.options.customHome).listBots();
+    const desired = new Map<string, { botId: string; channel: (typeof bots)[number]['channels'][number] }>();
+
+    for (const bot of bots) {
+      if (targetBotId && bot.id !== targetBotId) continue;
+      for (const ch of bot.channels) {
+        if (!ch.enabled) continue;
+        desired.set(ch.id, { botId: bot.id, channel: ch });
+      }
+    }
+
+    const stopped: string[] = [];
+    for (const existing of this.channelManager.list()) {
+      if (targetBotId && existing.botId !== targetBotId) continue;
+      if (!desired.has(existing.channelId)) {
+        await existing.stop().catch(() => undefined);
+        this.channelManager.unregister(existing.channelId);
+        stopped.push(existing.channelId);
+        this.controlServer.emitEvent({
+          type: 'channel_stopped',
+          data: { botId: existing.botId, channelId: existing.channelId },
+        });
+        this.log(`Stopped channel "${existing.channelId}" for bot "${existing.botId}"`);
+      }
+    }
+
+    const started: string[] = [];
+    for (const [channelId, { botId, channel }] of desired) {
+      if (this.channelManager.get(channelId)) continue;
+      if (channel.type === 'feishu') {
+        const adapter = new FeishuChannelAdapter(botId, channel, {
+          customHome: this.options.customHome,
+          onLog: this.log,
+        });
+        this.channelManager.register(adapter);
+        await adapter.start({
+          onMessage: (msg) => this.turnCoordinator.handleInboundMessage(adapter, msg),
+          onCardAction: (action) => this.turnCoordinator.handleCardAction(adapter, action),
+        });
+        started.push(channelId);
+        this.controlServer.emitEvent({
+          type: 'channel_started',
+          data: { botId, channelId, type: channel.type },
+        });
+        this.log(`Started Feishu channel "${channelId}" for bot "${botId}"`);
+      }
+    }
+
+    return { started, stopped };
   }
 
   async start(): Promise<void> {
@@ -66,27 +120,10 @@ export class AgyBotGateway {
 
     const bots = new BotRegistry(this.options.customHome).listBots();
     if (bots.length === 0) {
-      this.log('No bots configured yet. Use `agy-bot bot create <id>` to create one.');
+      this.log('No bots configured yet. Use `agy-bot onboard` to create one.');
     }
 
-    for (const bot of bots) {
-      for (const ch of bot.channels) {
-        if (!ch.enabled) continue;
-        if (ch.type === 'feishu') {
-          const adapter = new FeishuChannelAdapter(bot.id, ch, {
-            customHome: this.options.customHome,
-            onLog: this.log,
-          });
-          this.channelManager.register(adapter);
-          await adapter.start({
-            onMessage: (msg) => this.turnCoordinator.handleInboundMessage(adapter, msg),
-            onCardAction: (action) => this.turnCoordinator.handleCardAction(adapter, action),
-          });
-          this.log(`Started Feishu channel "${ch.id}" for bot "${bot.id}"`);
-        }
-      }
-    }
-
+    await this.syncChannels();
     this.evolutionEngine.startBackgroundConsolidators();
   }
 

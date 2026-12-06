@@ -74,6 +74,10 @@ export class ChannelManager {
     this.adapters.set(adapter.channelId, adapter);
   }
 
+  unregister(channelId: string): void {
+    this.adapters.delete(channelId);
+  }
+
   get(channelId: string): ChannelAdapter | undefined {
     return this.adapters.get(channelId);
   }

@@ -10,6 +10,7 @@ import { AgyBotGateway } from '../gateway/daemon.js';
 import { BotSqliteStore } from '../memory/sqlite-store.js';
 import { ChannelManager } from '../semantic/channel-adapter.js';
 import { SessionStore } from '../semantic/session-store.js';
+import { runBotOnboardWizard, triggerGatewayReload } from './onboard.js';
 
 export function buildCli(): Command {
   const program = new Command();
@@ -33,7 +34,21 @@ export function buildCli(): Command {
       console.log(`Control Plane configured at: http://${cfg.controlPlane.host}:${cfg.controlPlane.port}`);
     });
 
+  program
+    .command('onboard [botId]')
+    .description('Interactive wizard to create a bot and bind Feishu via QR scan or credentials')
+    .action(async (botId?: string) => {
+      await runBotOnboardWizard({ initialBotId: botId, customHome: homeOf() });
+    });
+
   const botCmd = program.command('bot').description('Manage isolated bots');
+
+  botCmd
+    .command('onboard [botId]')
+    .description('Interactive wizard to create a bot and bind Feishu via QR scan or credentials')
+    .action(async (botId?: string) => {
+      await runBotOnboardWizard({ initialBotId: botId, customHome: homeOf() });
+    });
 
   botCmd
     .command('create <id>')
@@ -176,6 +191,13 @@ export function buildCli(): Command {
     });
 
   channelCmd
+    .command('qr <botId>')
+    .description('Create and bind a new Feishu app to an existing bot via QR code scan')
+    .action(async (botId: string) => {
+      await runBotOnboardWizard({ initialBotId: botId, customHome: homeOf(), qrOnly: true });
+    });
+
+  channelCmd
     .command('remove <botId> <channelId>')
     .description('Remove a channel binding from a bot')
     .action((botId: string, channelId: string) => {
@@ -297,6 +319,15 @@ export function buildCli(): Command {
       };
       process.on('SIGINT', () => void shutdown());
       process.on('SIGTERM', () => void shutdown());
+    });
+
+  program
+    .command('reload [botId]')
+    .description('Hot-reload bot channel bindings into the running gateway without restart')
+    .action(async (botId?: string) => {
+      const res = await triggerGatewayReload(botId, homeOf());
+      console.log(res.message);
+      if (!res.ok) process.exitCode = 1;
     });
 
   program
