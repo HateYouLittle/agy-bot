@@ -801,11 +801,30 @@ export class TurnCoordinator {
       for (const [reqId, pending] of this.pendingInteractions) {
         if (pending.sessionId === sessionId) {
           this.pendingInteractions.delete(reqId);
-          pending.resolve(
-            pending.kind === 'approval'
-              ? { outcome: { outcome: 'cancelled' } }
-              : { action: 'cancel' },
-          );
+          if (pending.kind === 'approval') {
+            const cancelledDecision: ApprovalDecision = {
+              outcome: 'cancelled',
+              label: '任务已结束或超时',
+            };
+            pending.resolve({ outcome: { outcome: 'cancelled' } });
+            void adapter
+              .updateApprovalCard(
+                pending.cardRef,
+                pending.prompt as ApprovalPrompt,
+                cancelledDecision,
+              )
+              .catch(() => undefined);
+          } else {
+            const cancelledAnswer: QuestionAnswer = { action: 'cancel' };
+            pending.resolve(cancelledAnswer);
+            void adapter
+              .updateQuestionCard(
+                pending.cardRef,
+                pending.prompt as QuestionPrompt,
+                cancelledAnswer,
+              )
+              .catch(() => undefined);
+          }
         }
       }
       ensureIsolatedDirPermissions(getBotPaths(botId, this.options.customHome).geminiIsolatedDir);

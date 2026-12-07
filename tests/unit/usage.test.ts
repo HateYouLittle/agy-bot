@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -421,5 +421,131 @@ describe('Usage Fetcher, Formatter & /usage Command', () => {
     } finally {
       sessionStore.closeAll();
     }
+  });
+
+  it('parses multi-line pretty JSON preceded by warning lines', () => {
+    const pretty = JSON.stringify(JSON.parse(SAMPLE_USAGE_JSON), null, 2);
+    const parsed = parseAgyUsageOutput(
+      `[warn] using fallback endpoint\nNotice: cache stale\n${pretty}\n`,
+    );
+    expect(parsed.status).toBe('SUCCESS');
+    expect(parsed.groups).toHaveLength(2);
+    expect(parsed.groups[0].name).toBe('Gemini Models');
+  });
+
+  it('deduplicates concurrent usage_refresh clicks and concurrent /usage loads', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'agy-bot-usage-dedup-'));
+    tempDirs.push(home);
+    initHomeStorage(home);
+    const registry = new BotRegistry(home);
+    registry.createBot({ id: 'bot-a', name: 'Bot A', defaultMode: 'auto' });
+
+    const sessionStore = new SessionStore(home);
+    let fetchCalls = 0;
+    let resolveFetch!: (val: AgyUsageResult) => void;
+    const sample: AgyUsageResult = { status: 'SUCCESS', groups: [] };
+
+    const router = new CommandRouter({
+      customHome: home,
+      runtimePool: {} as unknown as BotRuntimePool,
+      sessionStore,
+      dispatcher: new BusyTurnDispatcher(),
+      fetchUsage: async () => {
+        fetchCalls += 1;
+        return await new Promise<AgyUsageResult>((resolve) => {
+          resolveFetch = resolve;
+        });
+      },
+    });
+
+    const updated: string[] = [];
+    const adapter = {
+      botId: 'bot-a',
+      channelId: 'fs-1',
+      type: 'feishu',
+      updateUsageCard: async (ref: { messageId: string }) => {
+        updated.push(ref.messageId);
+      },
+    } as unknown as ChannelAdapter;
+
+    const target = {
+      channelId: 'fs-1',
+      channelType: 'feishu' as const,
+      chatId: 'oc_1',
+      chatType: 'p2p' as const,
+      chatKey: 'fs-1:p2p:oc_1',
+    };
+
+    try {
+      const action = {
+        actionId: 'button',
+        channelId: 'fs-1',
+        chatId: 'oc_1',
+        messageId: 'msg_1',
+        operatorId: 'ou_1',
+        value: { kind: 'usage', action: 'usage_refresh' },
+      };
+
+      expect(router.handleUsageCardAction(adapter, action, target)).toBe('🔄 正在刷新订阅额度…');
+      expect(router.handleUsageCardAction(adapter, action, target)).toBe(
+        '🔄 刷新正在进行中，请稍候…',
+      );
+      expect(fetchCalls).toBe(1);
+
+      resolveFetch(sample);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(updated).toEqual(['msg_1']);
+
+      // Once settled, subsequent clicks work normally again
+      expect(router.handleUsageCardAction(adapter, action, target)).toBe('🔄 正在刷新订阅额度…');
+      expect(fetchCalls).toBe(2);
+      resolveFetch(sample);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(updated).toEqual(['msg_1', 'msg_1']);
+    } finally {
+      sessionStore.closeAll();
+    }
+  });
+
+  it('falls back to SIGKILL if timed-out usage child process ignores SIGTERM', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-bot-usage-sigkill-'));
+    tempDirs.push(dir);
+    const pidFile = join(dir, 'child.pid');
+    const fakeBin = join(dir, 'agy-stub');
+    writeFileSync(
+      fakeBin,
+      `#!/bin/sh
+trap '' TERM
+echo $$ > ${JSON.stringify(pidFile)}
+exec sleep 10
+`,
+    );
+    chmodSync(fakeBin, 0o755);
+
+    await expect(fetchAgyUsage({ agyBinary: fakeBin, timeoutMs: 1000 })).rejects.toThrow(
+      /timed out/i,
+    );
+
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    // Wait up to 3s for the 2s SIGKILL escalation timer to reap the stub child
+    const deadline = Date.now() + 3000;
+    let alive = true;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((r) => setTimeout(r, 100));
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    if (alive) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    expect(alive).toBe(false);
   });
 });

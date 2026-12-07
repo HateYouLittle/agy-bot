@@ -152,7 +152,7 @@ export function buildApprovalCard(
     const badge =
       resolved.outcome === 'selected'
         ? `✅ **已处理**：${resolved.label ?? resolved.optionId}`
-        : '❌ **已拒绝 / 取消**';
+        : `❌ **已拒绝 / 取消**${resolved.label ? `：${resolved.label}` : ''}`;
     elements.push(markdown(badge));
     return wrapCard(
       '工具执行审批（已处理）',
@@ -192,7 +192,11 @@ export function buildQuestionCard(
           : '❌ **已取消**',
       ),
     );
-    return wrapCard(`${req.title}（已回复）`, 'green', elements);
+    return wrapCard(
+      answered.action === 'accept' ? `${req.title}（已回复）` : `${req.title}（已取消）`,
+      answered.action === 'accept' ? 'green' : 'grey',
+      elements,
+    );
   }
 
   if (req.options.length > 0) {

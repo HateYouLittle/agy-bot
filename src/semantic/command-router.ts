@@ -70,6 +70,8 @@ export function isBypassCommand(text: string): boolean {
 
 export class CommandRouter {
   private readonly lastConfigOptions = new Map<string, AcpConfigOption[]>();
+  private readonly usageInFlight = new Map<string, Promise<AgyUsageResult>>();
+  private readonly usageCardRefreshing = new Set<string>();
 
   constructor(private readonly deps: CommandDependencies) {}
 
@@ -526,6 +528,12 @@ export class CommandRouter {
       return null;
     }
 
+    const refreshKey = action.messageId || target.chatKey;
+    if (this.usageCardRefreshing.has(refreshKey)) {
+      return '🔄 刷新正在进行中，请稍候…';
+    }
+    this.usageCardRefreshing.add(refreshKey);
+
     void this.loadUsage(adapter.botId)
       .then(async (usage) => {
         if (adapter.updateUsageCard && action.messageId) {
@@ -542,19 +550,36 @@ export class CommandRouter {
       .catch(async (err) => {
         const msg = err instanceof Error ? err.message : String(err);
         await adapter.sendText(target, `❌ 刷新订阅额度失败：${msg}`).catch(() => undefined);
+      })
+      .finally(() => {
+        this.usageCardRefreshing.delete(refreshKey);
       });
     return '🔄 正在刷新订阅额度…';
   }
 
   private async loadUsage(botId: string): Promise<AgyUsageResult> {
-    if (this.deps.fetchUsage) {
-      return await this.deps.fetchUsage(botId);
+    const existing = this.usageInFlight.get(botId);
+    if (existing) {
+      return await existing;
     }
-    const workspaceDir = getBotPaths(botId, this.deps.customHome).workspaceDir;
-    return await fetchAgyUsage({
-      customHome: this.deps.customHome,
-      cwd: existsSync(workspaceDir) ? workspaceDir : undefined,
+
+    const task = (async () => {
+      if (this.deps.fetchUsage) {
+        return await this.deps.fetchUsage(botId);
+      }
+      const workspaceDir = getBotPaths(botId, this.deps.customHome).workspaceDir;
+      return await fetchAgyUsage({
+        customHome: this.deps.customHome,
+        cwd: existsSync(workspaceDir) ? workspaceDir : undefined,
+      });
+    })().finally(() => {
+      if (this.usageInFlight.get(botId) === task) {
+        this.usageInFlight.delete(botId);
+      }
     });
+
+    this.usageInFlight.set(botId, task);
+    return await task;
   }
 
   private async handleConfigSwitch(

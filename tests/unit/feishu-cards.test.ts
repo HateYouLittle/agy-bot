@@ -3,6 +3,7 @@ import {
   buildApprovalCard,
   buildEvolutionProposalCard,
   buildMenuCard,
+  buildQuestionCard,
   buildUsageCard,
 } from '../../src/channels/feishu/feishu-cards.js';
 import { parseAgyUsageOutput } from '../../src/runtime/usage-fetcher.js';
@@ -257,5 +258,39 @@ describe('Feishu Cards & Stream Chunking', () => {
       text: { content: '额度偏低' },
       color: 'red',
     });
+  });
+
+  it('renders cancelled approval and question cards with grey header and no interactive buttons', () => {
+    const cancelledApproval = JSON.parse(
+      buildApprovalCard(
+        {
+          requestId: 'perm_timeout',
+          botId: 'alpha',
+          toolTitle: 'Run bash',
+          inputSummary: '{"command":"sleep 999"}',
+          options: [{ optionId: 'allow_once', name: '允许本次', kind: 'allow_once' }],
+        },
+        { outcome: 'cancelled', label: '任务已结束或超时' },
+      ),
+    );
+    expect(cancelledApproval.header.template).toBe('grey');
+    expect(JSON.stringify(cancelledApproval.body)).toContain('任务已结束或超时');
+    expect(JSON.stringify(cancelledApproval.body)).not.toContain('"tag":"button"');
+
+    const cancelledQuestion = JSON.parse(
+      buildQuestionCard(
+        {
+          requestId: 'q_timeout',
+          botId: 'alpha',
+          title: '确认部署环境',
+          prompt: '请选择目标环境',
+          options: [{ id: 'prod', label: '生产环境' }],
+        },
+        { action: 'cancel' },
+      ),
+    );
+    expect(cancelledQuestion.header.template).toBe('grey');
+    expect(cancelledQuestion.header.title.content).toBe('确认部署环境（已取消）');
+    expect(JSON.stringify(cancelledQuestion.body)).not.toContain('"tag":"button"');
   });
 });

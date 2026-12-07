@@ -71,6 +71,61 @@ function normalizeGroup(raw: unknown): AgyUsageGroup | null {
   };
 }
 
+const MAX_USAGE_BUFFER_BYTES = 1024 * 1024;
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+/**
+ * Parses a JSON object from CLI output, tolerating leading warning/log lines before either a
+ * single-line JSON payload or a multi-line pretty-printed JSON block.
+ */
+export function tryParseJsonObjectFromText(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  try {
+    const direct = JSON.parse(trimmed);
+    if (isPlainObject(direct)) return direct;
+  } catch {
+    // try trailing lines or multi-line JSON block below
+  }
+
+  const lines = trimmed
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length > 1) {
+    try {
+      const last = JSON.parse(lines[lines.length - 1]);
+      if (isPlainObject(last)) return last;
+    } catch {
+      // fall through to multi-line block scan
+    }
+  }
+
+  const starts: number[] = [];
+  let lineStart = 0;
+  for (const line of trimmed.split('\n')) {
+    if (line.trimStart().startsWith('{')) {
+      starts.push(lineStart + (line.length - line.trimStart().length));
+    }
+    lineStart += line.length + 1;
+  }
+
+  for (let i = starts.length - 1; i >= 0; i -= 1) {
+    try {
+      const candidate = JSON.parse(trimmed.slice(starts[i]));
+      if (isPlainObject(candidate)) return candidate;
+    } catch {
+      // keep trying earlier candidate '{' lines
+    }
+  }
+
+  return null;
+}
+
 /**
  * Parses the JSON output produced by `agy usage --json`.
  */
@@ -80,35 +135,10 @@ export function parseAgyUsageOutput(stdout: string): AgyUsageResult {
     throw new Error('agy usage returned empty output');
   }
 
-  let parsedUnknown: unknown;
-  try {
-    parsedUnknown = JSON.parse(trimmed);
-  } catch (err) {
-    const lines = trimmed
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean);
-    if (lines.length > 1) {
-      const lastLine = lines[lines.length - 1];
-      try {
-        parsedUnknown = JSON.parse(lastLine);
-      } catch {
-        throw new Error(
-          `Failed to parse agy usage JSON output: ${(err as Error).message}; raw=${trimmed.slice(0, 400)}`,
-        );
-      }
-    } else {
-      throw new Error(
-        `Failed to parse agy usage JSON output: ${(err as Error).message}; raw=${trimmed.slice(0, 400)}`,
-      );
-    }
+  const parsed = tryParseJsonObjectFromText(trimmed);
+  if (!parsed) {
+    throw new Error(`Failed to parse agy usage JSON output; raw=${trimmed.slice(0, 400)}`);
   }
-
-  if (!parsedUnknown || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
-    throw new Error(`Failed to parse agy usage JSON output: expected JSON object`);
-  }
-
-  const parsed = parsedUnknown as Record<string, unknown>;
   const status = typeof parsed.status === 'string' ? parsed.status : 'SUCCESS';
   const response = typeof parsed.response === 'string' ? parsed.response : undefined;
   const error = typeof parsed.error === 'string' ? parsed.error : undefined;
@@ -158,6 +188,7 @@ export async function fetchAgyUsage(options?: FetchAgyUsageOptions): Promise<Agy
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let killTimer: NodeJS.Timeout | null = null;
 
     const finishResolve = (val: AgyUsageResult) => {
       if (settled) return;
@@ -179,15 +210,27 @@ export async function fetchAgyUsage(options?: FetchAgyUsageOptions): Promise<Agy
       } catch {
         // ignore kill failure
       }
+      killTimer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore kill failure
+        }
+      }, 2000);
+      killTimer.unref();
       finishReject(new Error(`agy usage timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
     proc.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
+      if (stdout.length < MAX_USAGE_BUFFER_BYTES) {
+        stdout += chunk.toString('utf8').slice(0, MAX_USAGE_BUFFER_BYTES - stdout.length);
+      }
     });
 
     proc.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
+      if (stderr.length < MAX_USAGE_BUFFER_BYTES) {
+        stderr += chunk.toString('utf8').slice(0, MAX_USAGE_BUFFER_BYTES - stderr.length);
+      }
     });
 
     proc.on('error', (err) => {
@@ -195,21 +238,21 @@ export async function fetchAgyUsage(options?: FetchAgyUsageOptions): Promise<Agy
     });
 
     proc.on('close', (code) => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
       if (settled) return;
       if (code !== 0) {
         const trimmedStdout = stdout.trim();
-        if (trimmedStdout.startsWith('{')) {
-          try {
-            const errJson = JSON.parse(trimmedStdout) as Record<string, unknown>;
-            const msg =
-              (typeof errJson.error === 'string' && errJson.error) ||
-              (typeof errJson.response === 'string' && errJson.response);
-            if (msg) {
-              finishReject(new Error(msg));
-              return;
-            }
-          } catch {
-            // fall back to stderr/stdout text
+        const errJson = tryParseJsonObjectFromText(trimmedStdout);
+        if (errJson) {
+          const msg =
+            (typeof errJson.error === 'string' && errJson.error) ||
+            (typeof errJson.response === 'string' && errJson.response);
+          if (msg) {
+            finishReject(new Error(msg));
+            return;
           }
         }
         finishReject(
