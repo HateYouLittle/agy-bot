@@ -330,6 +330,11 @@ export class CommandRouter {
           liveOpts.find((o) => o.id === 'mode')?.currentValue ??
           sess?.mode ??
           bot.runtime.defaultMode;
+        const reflectionModelRaw = bot.evolution.reflectionModel.trim();
+        const reflectionModelVal =
+          reflectionModelRaw.toLowerCase() === 'auto'
+            ? `auto（跟随 ${bot.runtime.defaultModel ?? 'default'}）`
+            : reflectionModelRaw;
         const store = this.deps.sessionStore.getStore(botId);
         const memCount = store.listMemoryNotes().length;
         const pendingProps = store.listProposals('pending').length;
@@ -340,6 +345,7 @@ export class CommandRouter {
           `- **渠道状态**: ${adapter.type} (${statusInfo.state})`,
           `- **当前会话**: ${sess ? `\`${sess.agySessionId}\`` : '_未创建_'}`,
           `- **模型 / 推理 / 模式**: \`${modelVal}\` / \`${effortVal}\` / \`${modeVal}\``,
+          `- **后台反思模型**: \`${reflectionModelVal}\``,
           `- **审批策略**: \`${bot.runtime.approvalPolicy}\`（\`smart\` 智能放行读操作 / \`turbo\` 零审批 / \`strict\` 逐项审批）`,
           `- **任务状态**: ${busy ? '⏳ 执行中' : '🟢 空闲'}（排队 ${this.deps.dispatcher.queueDepth(target.chatKey)}）`,
           `- **长期记忆**: ${memCount} 条`,

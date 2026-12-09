@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { getBotPaths } from '../config/paths.js';
+import type { BotConfig } from '../config/schema.js';
 import { syncBotMemoryMarkdown } from '../memory/markdown-sync.js';
 import type { EvolutionProposalRecord } from '../memory/sqlite-store.js';
 import { runHeadlessStructured } from '../runtime/headless-runner.js';
@@ -20,6 +21,7 @@ export interface EvolutionEngineOptions {
   sessionStore: SessionStore;
   channelManager: ChannelManager;
   onEvent?: (event: { type: string; data: unknown }) => void;
+  runHeadless?: typeof runHeadlessStructured;
 }
 
 export interface BuildReflectionPromptParams {
@@ -113,6 +115,17 @@ Recent Transcript:
 ${transcriptText}`;
 }
 
+export function resolveReflectionModel(
+  bot: Pick<BotConfig, 'runtime' | 'evolution'>,
+): string | undefined {
+  const configured = bot.evolution.reflectionModel?.trim();
+  if (configured && configured.toLowerCase() !== 'auto') {
+    return configured;
+  }
+  const fallback = bot.runtime.defaultModel?.trim();
+  return fallback || undefined;
+}
+
 export class EvolutionEngine {
   private readonly proposalManager: ProposalManager;
   private readonly inFlight = new Set<string>();
@@ -186,11 +199,12 @@ export class EvolutionEngine {
         recentMessages: recentMsgs,
       });
 
-      const result = await runHeadlessStructured<unknown>({
+      const runHeadless = this.options.runHeadless ?? runHeadlessStructured;
+      const result = await runHeadless<unknown>({
         botId,
         prompt,
         jsonSchema: REFLECTION_JSON_SCHEMA,
-        model: bot.runtime.defaultModel,
+        model: resolveReflectionModel(bot),
         customHome: this.options.customHome,
       });
 

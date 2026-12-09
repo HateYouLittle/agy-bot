@@ -159,6 +159,7 @@ export function buildCli(): Command {
     .option('--approval <policy>', 'Tool approval policy (smart|turbo|strict)')
     .option('--governance <mode>', 'Skill evolution governance (approval|auto|manual)')
     .option('--evo-lang <lang>', 'Preferred language for evolution proposals & memory (auto|zh-CN|en|...)')
+    .option('--evo-model <model>', 'Model ID for background evolution reflection (auto|<modelId>)')
     .action((id: string, opts) => {
       const updated = new BotRegistry(homeOf()).updateBot(id, (bot) => ({
         ...bot,
@@ -173,6 +174,7 @@ export function buildCli(): Command {
           ...bot.evolution,
           ...(opts.governance !== undefined ? { skillGovernance: opts.governance } : {}),
           ...(opts.evoLang !== undefined ? { language: opts.evoLang } : {}),
+          ...(opts.evoModel !== undefined ? { reflectionModel: opts.evoModel } : {}),
         },
       }));
       console.log(`Updated defaults for "${id}":`, JSON.stringify({

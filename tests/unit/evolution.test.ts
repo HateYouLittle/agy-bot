@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BotRegistry } from '../../src/bots/bot-registry.js';
 import { GitVersioner } from '../../src/bots/git-versioner.js';
 import { getBotPaths } from '../../src/config/paths.js';
@@ -10,6 +10,7 @@ import {
   buildReflectionPrompt,
   detectDominantUserLanguage,
   EvolutionEngine,
+  resolveReflectionModel,
 } from '../../src/evolution/evolution-engine.js';
 import { ProposalManager } from '../../src/evolution/proposal-manager.js';
 import { composeSystemPromptAppend } from '../../src/runtime/prompt-composer.js';
@@ -257,6 +258,123 @@ describe('Self-Evolution Engine & Governance', () => {
 
       const paths = getBotPaths('auto-bot', home);
       expect(existsSync(join(paths.skillsDir, 'auto-skill', 'SKILL.md'))).toBe(true);
+    } finally {
+      engine.stop();
+      sessionStore.closeAll();
+    }
+  });
+
+  it('defaults evolution.reflectionModel to auto, trims overrides, and resolves model fallback', () => {
+    const defaultParsed = BotConfigSchema.parse({ id: 'refl-default', name: 'Refl Default' });
+    expect(defaultParsed.evolution.reflectionModel).toBe('auto');
+
+    const trimmedParsed = BotConfigSchema.parse({
+      id: 'refl-trimmed',
+      name: 'Refl Trimmed',
+      runtime: { defaultModel: 'gemini-pro-orchestrator-neon' },
+      evolution: { reflectionModel: '  gemini-4-hydrogen-medium  ' },
+    });
+    expect(trimmedParsed.evolution.reflectionModel).toBe('gemini-4-hydrogen-medium');
+
+    expect(() =>
+      BotConfigSchema.parse({
+        id: 'refl-blank',
+        name: 'Refl Blank',
+        evolution: { reflectionModel: '   ' },
+      }),
+    ).toThrow();
+
+    expect(
+      resolveReflectionModel({
+        runtime: { ...defaultParsed.runtime, defaultModel: 'gemini-pro-orchestrator-neon' },
+        evolution: { ...defaultParsed.evolution, reflectionModel: 'auto' },
+      }),
+    ).toBe('gemini-pro-orchestrator-neon');
+
+    expect(
+      resolveReflectionModel({
+        runtime: { ...defaultParsed.runtime, defaultModel: 'gemini-pro-orchestrator-neon' },
+        evolution: { ...defaultParsed.evolution, reflectionModel: 'AUTO' },
+      }),
+    ).toBe('gemini-pro-orchestrator-neon');
+
+    expect(
+      resolveReflectionModel({
+        runtime: { ...defaultParsed.runtime, defaultModel: undefined },
+        evolution: { ...defaultParsed.evolution, reflectionModel: 'auto' },
+      }),
+    ).toBeUndefined();
+
+    expect(
+      resolveReflectionModel({
+        runtime: { ...defaultParsed.runtime, defaultModel: '   ' },
+        evolution: { ...defaultParsed.evolution, reflectionModel: 'auto' },
+      }),
+    ).toBeUndefined();
+
+    expect(resolveReflectionModel(trimmedParsed)).toBe('gemini-4-hydrogen-medium');
+  });
+
+  it('passes configured reflectionModel (or defaultModel fallback for auto) to runHeadless', async () => {
+    const home = makeTempHome();
+    const registry = new BotRegistry(home);
+    registry.createBot({
+      id: 'refl-bot',
+      name: 'Refl Bot',
+      defaultModel: 'gemini-pro-orchestrator-neon',
+    });
+    registry.updateBot('refl-bot', (bot) => ({
+      ...bot,
+      evolution: { ...bot.evolution, reflectionModel: 'gemini-4-hydrogen-medium' },
+    }));
+
+    const sessionStore = new SessionStore(home);
+    sessionStore.getStore('refl-bot').appendMessage({
+      sessionId: 's1',
+      role: 'user',
+      content: '测试后台反思模型',
+    });
+
+    const channelManager = new ChannelManager();
+    const runHeadlessSpy = vi.fn(async () => ({
+      conversation_id: 'c1',
+      status: 'SUCCESS',
+      response: '{}',
+      structured_output: {
+        summary: 'ok',
+        memory_ops: [],
+        user_profile_ops: [],
+        skill_proposals: [],
+        rule_proposals: [],
+      },
+    }));
+
+    const engine = new EvolutionEngine({
+      customHome: home,
+      sessionStore,
+      channelManager,
+      runHeadless: runHeadlessSpy,
+    });
+
+    try {
+      await engine.runReflection('refl-bot');
+      expect(runHeadlessSpy).toHaveBeenCalledTimes(1);
+      expect(runHeadlessSpy.mock.calls[0]?.[0]).toMatchObject({
+        botId: 'refl-bot',
+        model: 'gemini-4-hydrogen-medium',
+      });
+
+      registry.updateBot('refl-bot', (bot) => ({
+        ...bot,
+        evolution: { ...bot.evolution, reflectionModel: 'auto' },
+      }));
+
+      await engine.runReflection('refl-bot');
+      expect(runHeadlessSpy).toHaveBeenCalledTimes(2);
+      expect(runHeadlessSpy.mock.calls[1]?.[0]).toMatchObject({
+        botId: 'refl-bot',
+        model: 'gemini-pro-orchestrator-neon',
+      });
     } finally {
       engine.stop();
       sessionStore.closeAll();
