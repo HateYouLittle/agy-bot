@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { join } from 'node:path';
 import type * as lark from '@larksuiteoapi/node-sdk';
 import { ensureDir } from '../../config/store.js';
+import { resolveImageFormat } from '../../semantic/image-mime.js';
 import type { DeliveryTarget, InboundAttachment, OutboundArtifact } from '../../semantic/types.js';
 import { withTimeout } from './feishu-stream-card.js';
 
@@ -37,19 +38,14 @@ function sanitizeSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 80);
 }
 
-function guessMimeType(fileName: string): string {
-  const ext = extname(fileName).toLowerCase();
-  switch (ext) {
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.webp':
-      return 'image/webp';
-    case '.gif':
-      return 'image/gif';
-    default:
-      return 'image/png';
-  }
+function extractContentTypeHeader(resp: unknown): string | undefined {
+  if (!resp || typeof resp !== 'object') return undefined;
+  const headers = (resp as { headers?: Record<string, unknown> }).headers;
+  if (!headers || typeof headers !== 'object') return undefined;
+  const raw = headers['content-type'] ?? headers['Content-Type'];
+  if (typeof raw === 'string') return raw;
+  if (Array.isArray(raw) && typeof raw[0] === 'string') return raw[0];
+  return undefined;
 }
 
 export async function downloadFeishuMedia(
@@ -77,13 +73,14 @@ export async function downloadFeishuMedia(
         params: { type: 'image' },
       });
       const buf = await readResourceStreamToBuffer(resp);
-      const fileName = `${sanitizeSegment(imageKey)}.png`;
+      const detected = resolveImageFormat(buf, extractContentTypeHeader(resp));
+      const fileName = `${sanitizeSegment(imageKey)}${detected.ext}`;
       const localPath = join(chatInbox, fileName);
       writeFileSync(localPath, buf);
       attachments.push({
         kind: 'image',
         fileName,
-        mimeType: guessMimeType(fileName),
+        mimeType: detected.mimeType,
         localPath,
         base64Data: buf.toString('base64'),
       });

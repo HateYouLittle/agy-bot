@@ -17,6 +17,7 @@ import { BusyTurnDispatcher } from './busy-dispatcher.js';
 import { evaluateApprovalPolicy } from './approval-policy.js';
 import type { ChannelAdapter, ChannelManager } from './channel-adapter.js';
 import { CommandRouter, isBypassCommand } from './command-router.js';
+import { resolveBase64ImageMimeType } from './image-mime.js';
 import { evaluateChannelAccess } from './router.js';
 import type { SessionStore } from './session-store.js';
 import type {
@@ -40,6 +41,33 @@ interface PendingInteraction {
   cardRef: InteractiveCardRef;
   prompt: ApprovalPrompt | QuestionPrompt;
   resolve: (value: unknown) => void;
+}
+
+/** Build ACP prompt content blocks from an inbound message, normalizing image MIME types by magic bytes. */
+export function buildInboundPromptBlocks(message: InboundMessage): AcpContentBlock[] {
+  const parts: string[] = [];
+  if (message.quote?.text) {
+    parts.push(`[引用消息]\n> ${message.quote.text}`);
+  }
+  const fileNotes = message.attachments
+    .filter((a) => a.kind === 'file')
+    .map((a) => `- 附件文件 \`${a.fileName}\` 已保存至 \`${a.localPath}\``);
+  if (fileNotes.length > 0) {
+    parts.push(`[入站附件]\n${fileNotes.join('\n')}`);
+  }
+  parts.push(message.text);
+
+  const blocks: AcpContentBlock[] = [{ type: 'text', text: parts.join('\n\n') }];
+  for (const att of message.attachments) {
+    if (att.kind === 'image' && att.base64Data) {
+      blocks.push({
+        type: 'image',
+        data: att.base64Data,
+        mimeType: resolveBase64ImageMimeType(att.base64Data, att.mimeType),
+      });
+    }
+  }
+  return blocks;
 }
 
 export interface TurnCompletedHookPayload {
@@ -837,29 +865,7 @@ export class TurnCoordinator {
   }
 
   private buildPromptBlocks(message: InboundMessage): AcpContentBlock[] {
-    const parts: string[] = [];
-    if (message.quote?.text) {
-      parts.push(`[引用消息]\n> ${message.quote.text}`);
-    }
-    const fileNotes = message.attachments
-      .filter((a) => a.kind === 'file')
-      .map((a) => `- 附件文件 \`${a.fileName}\` 已保存至 \`${a.localPath}\``);
-    if (fileNotes.length > 0) {
-      parts.push(`[入站附件]\n${fileNotes.join('\n')}`);
-    }
-    parts.push(message.text);
-
-    const blocks: AcpContentBlock[] = [{ type: 'text', text: parts.join('\n\n') }];
-    for (const att of message.attachments) {
-      if (att.kind === 'image' && att.base64Data) {
-        blocks.push({
-          type: 'image',
-          data: att.base64Data,
-          mimeType: att.mimeType ?? 'image/png',
-        });
-      }
-    }
-    return blocks;
+    return buildInboundPromptBlocks(message);
   }
 
   private async compactSession(botId: string, target: DeliveryTarget): Promise<void> {
