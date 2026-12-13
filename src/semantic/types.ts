@@ -6,6 +6,9 @@ export interface InboundAttachment {
   mimeType?: string;
   localPath: string;
   base64Data?: string;
+  source?: 'message' | 'quote';
+  mediaKind?: 'file' | 'audio' | 'video';
+  note?: string;
 }
 
 export interface InboundQuote {
@@ -40,6 +43,7 @@ export interface InboundMessage {
   isReplyToBot?: boolean;
   quote?: InboundQuote;
   attachments: InboundAttachment[];
+  warnings?: string[];
   receivedAt: number;
   target: DeliveryTarget;
 }

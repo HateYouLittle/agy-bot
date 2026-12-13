@@ -3,17 +3,26 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type * as lark from '@larksuiteoapi/node-sdk';
 import { ensureDir } from '../../config/store.js';
-import { resolveImageFormat } from '../../semantic/image-mime.js';
+import {
+  detectImageFormatFromBuffer,
+  isAcpSupportedImageMime,
+  looksLikeErrorPayload,
+  resolveImageFormat,
+} from '../../semantic/image-mime.js';
 import type { DeliveryTarget, InboundAttachment, OutboundArtifact } from '../../semantic/types.js';
+import type { FeishuMediaFileRef } from './feishu-message-utils.js';
 import { withTimeout } from './feishu-stream-card.js';
 
 const FILE_UPLOAD_TIMEOUT_MS = 120_000;
 const FILE_SEND_TIMEOUT_MS = 60_000;
+const FILE_DOWNLOAD_TIMEOUT_MS = 60_000;
+export const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 
 const FEISHU_FILE_ERROR_MAP = new Map<number, string>([
   [99991672, '缺少 im:resource 文件读写权限，请在飞书开放平台开通 im:resource 权限。'],
   [234006, '文件体积超过飞书限制。'],
   [234010, '飞书不支持发送空文件。'],
+  [234043, '暂不支持获取合并转发子消息或卡片消息中的资源文件。'],
   [230017, '飞书拒绝了该文件归属权。'],
   [230020, '飞书文件发送触发限流，请稍后再试。'],
   [230049, '飞书异步发送状态未确认。'],
@@ -40,12 +49,38 @@ function sanitizeSegment(value: string): string {
 
 function extractContentTypeHeader(resp: unknown): string | undefined {
   if (!resp || typeof resp !== 'object') return undefined;
-  const headers = (resp as { headers?: Record<string, unknown> }).headers;
+  const headers = (resp as { headers?: unknown }).headers;
   if (!headers || typeof headers !== 'object') return undefined;
-  const raw = headers['content-type'] ?? headers['Content-Type'];
-  if (typeof raw === 'string') return raw;
-  if (Array.isArray(raw) && typeof raw[0] === 'string') return raw[0];
+  if (typeof (headers as { get?: unknown }).get === 'function') {
+    const val = (headers as { get: (name: string) => string | null }).get('content-type');
+    if (typeof val === 'string' && val.trim()) return val;
+  }
+  for (const [key, raw] of Object.entries(headers as Record<string, unknown>)) {
+    if (key.toLowerCase() !== 'content-type') continue;
+    if (typeof raw === 'string') return raw;
+    if (Array.isArray(raw) && typeof raw[0] === 'string') return raw[0];
+  }
   return undefined;
+}
+
+function describeErrorPayload(buf: Buffer, headerMime?: string): string {
+  if (buf.length === 0) return '返回内容为空';
+  if (buf.length <= 8192) {
+    const trimmed = buf.toString('utf8').trimStart();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed) as { code?: unknown; msg?: unknown };
+        if (typeof parsed.code === 'number' && Number.isFinite(parsed.code) && parsed.code !== 0) {
+          const mapped = FEISHU_FILE_ERROR_MAP.get(parsed.code);
+          if (mapped) return mapped;
+          return `飞书错误 (code=${parsed.code})${typeof parsed.msg === 'string' ? `: ${parsed.msg}` : ''}`;
+        }
+      } catch {
+        // ignore JSON parse failure
+      }
+    }
+  }
+  return headerMime ? `返回了非图片响应 (${headerMime})` : '返回了非预期响应体';
 }
 
 export async function downloadFeishuMedia(
@@ -55,7 +90,11 @@ export async function downloadFeishuMedia(
     chatKey: string;
     messageId: string;
     imageKeys: string[];
-    files: Array<{ fileKey: string; fileName: string }>;
+    files: FeishuMediaFileRef[];
+    source?: 'message' | 'quote';
+    maxInlineImageBytes?: number;
+    onLog?: (msg: string) => void;
+    onWarning?: (msg: string) => void;
   },
 ): Promise<InboundAttachment[]> {
   const attachments: InboundAttachment[] = [];
@@ -65,47 +104,163 @@ export async function downloadFeishuMedia(
 
   const chatInbox = join(options.inboxRootDir, sanitizeSegment(options.chatKey));
   ensureDir(chatInbox);
+  const maxInlineImageBytes = options.maxInlineImageBytes ?? MAX_INLINE_IMAGE_BYTES;
+  const sourceField = options.source ? { source: options.source } : {};
 
-  for (const imageKey of options.imageKeys) {
+  const uniqueImageKeys = Array.from(new Set(options.imageKeys.filter(Boolean)));
+  for (const imageKey of uniqueImageKeys) {
     try {
-      const resp = await client.im.v1.messageResource.get({
-        path: { message_id: options.messageId, file_key: imageKey },
-        params: { type: 'image' },
-      });
-      const buf = await readResourceStreamToBuffer(resp);
-      const detected = resolveImageFormat(buf, extractContentTypeHeader(resp));
-      const fileName = `${sanitizeSegment(imageKey)}${detected.ext}`;
-      const localPath = join(chatInbox, fileName);
-      writeFileSync(localPath, buf);
-      attachments.push({
-        kind: 'image',
-        fileName,
-        mimeType: detected.mimeType,
-        localPath,
-        base64Data: buf.toString('base64'),
-      });
-    } catch {
-      // Non-fatal: continue with remaining attachments
+      const { buf, contentType } = await withTimeout(
+        (async () => {
+          const resp = await client.im.v1.messageResource.get({
+            path: { message_id: options.messageId, file_key: imageKey },
+            params: { type: 'image' },
+          });
+          return {
+            buf: await readResourceStreamToBuffer(resp),
+            contentType: extractContentTypeHeader(resp),
+          };
+        })(),
+        FILE_DOWNLOAD_TIMEOUT_MS,
+        'image download',
+      );
+
+      if (looksLikeErrorPayload(buf, contentType)) {
+        const reason = describeErrorPayload(buf, contentType);
+        options.onLog?.(`[feishu:media] image ${imageKey} rejected: ${reason}`);
+        options.onWarning?.(`图片 ${imageKey} 下载失败：${reason}`);
+        continue;
+      }
+
+      const detected = resolveImageFormat(buf, contentType);
+      const magicDetected = detectImageFormatFromBuffer(buf);
+
+      if (detected) {
+        const fileName = `${sanitizeSegment(imageKey)}${detected.ext}`;
+        const localPath = join(chatInbox, fileName);
+        writeFileSync(localPath, buf);
+
+        if (magicDetected && isAcpSupportedImageMime(magicDetected.mimeType)) {
+          if (buf.length <= maxInlineImageBytes) {
+            attachments.push({
+              kind: 'image',
+              fileName,
+              mimeType: magicDetected.mimeType,
+              localPath,
+              base64Data: buf.toString('base64'),
+              ...sourceField,
+            });
+          } else {
+            const sizeMb = (buf.length / (1024 * 1024)).toFixed(1);
+            attachments.push({
+              kind: 'image',
+              fileName,
+              mimeType: magicDetected.mimeType,
+              localPath,
+              note: `图片体积 ${sizeMb} MB 超过内联上限，已保存为本地文件`,
+              ...sourceField,
+            });
+          }
+        } else {
+          attachments.push({
+            kind: 'image',
+            fileName,
+            mimeType: detected.mimeType,
+            localPath,
+            note: `格式 ${detected.mimeType} 不直接支持多模态视觉块，已保存为本地文件`,
+            ...sourceField,
+          });
+        }
+      } else {
+        const fileName = `${sanitizeSegment(imageKey)}.bin`;
+        const localPath = join(chatInbox, fileName);
+        writeFileSync(localPath, buf);
+        attachments.push({
+          kind: 'file',
+          fileName,
+          localPath,
+          note: '未能识别图片格式，已按普通文件保存',
+          ...sourceField,
+        });
+      }
+    } catch (err) {
+      const msg = mapMediaError('图片下载', err).message;
+      options.onLog?.(`[feishu:media] image ${imageKey} failed: ${msg}`);
+      options.onWarning?.(`图片 ${imageKey} 下载失败：${msg}`);
     }
   }
 
+  const seenFiles = new Set<string>();
   for (const file of options.files) {
+    if (!file.fileKey || seenFiles.has(file.fileKey)) continue;
+    seenFiles.add(file.fileKey);
+
     try {
-      const resp = await client.im.v1.messageResource.get({
-        path: { message_id: options.messageId, file_key: file.fileKey },
-        params: { type: 'file' },
-      });
-      const buf = await readResourceStreamToBuffer(resp);
+      const buf = await withTimeout(
+        (async () => {
+          const resp = await client.im.v1.messageResource.get({
+            path: { message_id: options.messageId, file_key: file.fileKey },
+            params: { type: file.resourceType ?? 'file' },
+          });
+          return await readResourceStreamToBuffer(resp);
+        })(),
+        FILE_DOWNLOAD_TIMEOUT_MS,
+        'file download',
+      );
+
+      if (buf.length === 0) {
+        options.onLog?.(`[feishu:media] file ${file.fileKey} returned empty body`);
+        options.onWarning?.(`附件 ${file.fileName} 下载失败：返回内容为空`);
+        continue;
+      }
+
       const safeName = `${sanitizeSegment(file.fileKey)}_${sanitizeSegment(file.fileName)}`;
       const localPath = join(chatInbox, safeName);
       writeFileSync(localPath, buf);
+
+      if (!file.mediaKind || file.mediaKind === 'file') {
+        const magicImage = detectImageFormatFromBuffer(buf);
+        if (magicImage) {
+          if (isAcpSupportedImageMime(magicImage.mimeType) && buf.length <= maxInlineImageBytes) {
+            attachments.push({
+              kind: 'image',
+              fileName: file.fileName,
+              mimeType: magicImage.mimeType,
+              localPath,
+              base64Data: buf.toString('base64'),
+              ...sourceField,
+            });
+          } else {
+            const sizeMb = (buf.length / (1024 * 1024)).toFixed(1);
+            const note =
+              buf.length > maxInlineImageBytes
+                ? `图片文件体积 ${sizeMb} MB 超过内联上限，已保存为本地文件`
+                : `图片格式 ${magicImage.mimeType} 不直接支持多模态视觉块，已保存为本地文件`;
+            attachments.push({
+              kind: 'file',
+              fileName: file.fileName,
+              mimeType: magicImage.mimeType,
+              localPath,
+              mediaKind: 'file',
+              note,
+              ...sourceField,
+            });
+          }
+          continue;
+        }
+      }
+
       attachments.push({
         kind: 'file',
         fileName: file.fileName,
         localPath,
+        mediaKind: file.mediaKind ?? 'file',
+        ...sourceField,
       });
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      const msg = mapMediaError('附件下载', err).message;
+      options.onLog?.(`[feishu:media] file ${file.fileKey} failed: ${msg}`);
+      options.onWarning?.(`附件 ${file.fileName} 下载失败：${msg}`);
     }
   }
 

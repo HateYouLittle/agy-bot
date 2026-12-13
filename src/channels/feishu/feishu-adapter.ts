@@ -30,7 +30,11 @@ import {
   buildUsageCard,
 } from './feishu-cards.js';
 import { downloadFeishuMedia, sendFeishuArtifact } from './feishu-media.js';
-import { buildFeishuTarget, parseFeishuInboundContent } from './feishu-message-utils.js';
+import {
+  buildFeishuTarget,
+  formatMergeForwardItems,
+  parseFeishuInboundContent,
+} from './feishu-message-utils.js';
 import { FeishuProgressReporter } from './feishu-progress.js';
 import { syncFeishuSlashCommands } from './feishu-slash-panel.js';
 import { FeishuStreamSession } from './feishu-stream-card.js';
@@ -255,7 +259,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     }
   }
 
-  private async normalizeInboundMessage(
+  async normalizeInboundMessage(
     evt: Record<string, unknown>,
   ): Promise<InboundMessage | null> {
     const sender = (evt.sender ?? {}) as Record<string, unknown>;
@@ -289,6 +293,27 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       this.transport.getBotOpenId(),
     );
 
+    const warnings: string[] = [];
+    if (parsed.notice) {
+      warnings.push(parsed.notice);
+    }
+
+    if (parsed.isMergeForward && messageId) {
+      try {
+        const mfResp = await this.transport.client.im.v1.message.get({
+          path: { message_id: messageId },
+        });
+        const items = mfResp?.data?.items;
+        if (items?.length) {
+          parsed.text = formatMergeForwardItems(items, messageId);
+        }
+      } catch (err) {
+        this.onLog(
+          `[feishu:${this.channelId}] merge_forward lookup error (${messageId}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
     const target = buildFeishuTarget({
       channelId: this.channelId,
       chatId,
@@ -304,9 +329,12 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       messageId,
       imageKeys: parsed.imageKeys,
       files: parsed.files,
+      source: 'message',
+      onLog: this.onLog,
+      onWarning: (w) => warnings.push(w),
     });
 
-    // Fetch quoted parent message text if present and check if parent was sent by this bot
+    // Fetch quoted parent message text/media if present and check if parent was sent by this bot
     let quote: InboundMessage['quote'];
     let isReplyToBot = false;
     const parentId = typeof msg.parent_id === 'string' ? msg.parent_id : undefined;
@@ -315,23 +343,52 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         const quoted = await this.transport.client.im.v1.message.get({
           path: { message_id: parentId },
         });
-        const item = quoted?.data?.items?.[0];
+        const items = quoted?.data?.items ?? [];
+        const item = items.find((entry) => entry.message_id === parentId) ?? items[0];
         const botOpenId = this.transport.getBotOpenId();
         isReplyToBot = Boolean(
           item?.sender?.sender_type === 'app' ||
             (botOpenId && item?.sender?.id === botOpenId),
         );
-        if (item?.body?.content) {
+        if (item) {
+          const quoteMsgType = item.msg_type ?? 'text';
           const qParsed = parseFeishuInboundContent(
-            item.msg_type ?? 'text',
-            item.body.content,
+            quoteMsgType,
+            item.body?.content ?? '{}',
+            undefined,
+            undefined,
+            { isQuote: true },
           );
-          if (qParsed.text) {
+          if (qParsed.notice) {
+            warnings.push(`引用消息：${qParsed.notice}`);
+          }
+          let quoteText = qParsed.text;
+          if (qParsed.isMergeForward && items.length > 0) {
+            quoteText = formatMergeForwardItems(items, parentId);
+          }
+          if (quoteText) {
             quote = {
               messageId: parentId,
-              text: qParsed.text,
+              text: quoteText,
               senderId: item.sender?.id,
             };
+          }
+          if (
+            (qParsed.imageKeys.length > 0 || qParsed.files.length > 0) &&
+            quoteMsgType !== 'interactive' &&
+            !qParsed.isMergeForward
+          ) {
+            const quoteAttachments = await downloadFeishuMedia(this.transport.client, {
+              inboxRootDir: this.inboxDir,
+              chatKey: target.chatKey,
+              messageId: parentId,
+              imageKeys: qParsed.imageKeys,
+              files: qParsed.files,
+              source: 'quote',
+              onLog: this.onLog,
+              onWarning: (w) => warnings.push(`引用消息${w}`),
+            });
+            attachments.push(...quoteAttachments);
           }
         }
       } catch {
@@ -354,6 +411,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       isReplyToBot,
       quote,
       attachments,
+      ...(warnings.length > 0 ? { warnings } : {}),
       receivedAt: Date.now(),
       target,
     };

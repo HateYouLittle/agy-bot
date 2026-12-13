@@ -1,0 +1,325 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { describe, expect, it } from 'vitest';
+import type * as lark from '@larksuiteoapi/node-sdk';
+import { FeishuChannelAdapter } from '../../src/channels/feishu/feishu-adapter.js';
+import {
+  extractInteractiveCardContent,
+  formatMergeForwardItems,
+  parseFeishuInboundContent,
+} from '../../src/channels/feishu/feishu-message-utils.js';
+
+const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+
+describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
+  it('parses media, audio, sticker, merge_forward, share_chat, share_user, and location', () => {
+    const media = parseFeishuInboundContent(
+      'media',
+      JSON.stringify({
+        file_key: 'file_vid_1',
+        image_key: 'img_cover_1',
+        file_name: 'demo.mp4',
+        duration: 12500,
+      }),
+    );
+    expect(media.imageKeys).toEqual(['img_cover_1']);
+    expect(media.files).toEqual([
+      { fileKey: 'file_vid_1', fileName: 'demo.mp4', resourceType: 'file', mediaKind: 'video' },
+    ]);
+    expect(media.text).toContain('demo.mp4');
+    expect(media.text).toContain('12.5s');
+
+    const audio = parseFeishuInboundContent(
+      'audio',
+      JSON.stringify({ file_key: 'file_aud_1', duration: 3000 }),
+    );
+    expect(audio.files).toEqual([
+      { fileKey: 'file_aud_1', fileName: 'file_aud_1.opus', resourceType: 'file', mediaKind: 'audio' },
+    ]);
+    expect(audio.text).toContain('3s');
+
+    const sticker = parseFeishuInboundContent('sticker', JSON.stringify({ file_key: 'stk_1' }));
+    expect(sticker.text).toBe('[表情包]');
+    expect(sticker.notice).toContain('表情包');
+
+    const mf = parseFeishuInboundContent('merge_forward', '{}');
+    expect(mf.isMergeForward).toBe(true);
+
+    const shareChat = parseFeishuInboundContent('share_chat', JSON.stringify({ chat_id: 'oc_99' }));
+    expect(shareChat.text).toBe('[分享群名片: oc_99]');
+
+    const shareUser = parseFeishuInboundContent('share_user', JSON.stringify({ user_id: 'ou_99' }));
+    expect(shareUser.text).toBe('[分享用户名片: ou_99]');
+
+    const loc = parseFeishuInboundContent(
+      'location',
+      JSON.stringify({ name: '总部大楼', address: '海淀区', latitude: '39.9', longitude: '116.3' }),
+    );
+    expect(loc.text).toBe('[位置: 总部大楼 · 海淀区 · 39.9,116.3]');
+  });
+
+  it('extracts post content across non-zh/en locales and embedded media/code_block/md/emotion tags', () => {
+    const parsed = parseFeishuInboundContent(
+      'post',
+      JSON.stringify({
+        ja_jp: {
+          title: 'テスト報告',
+          content: [
+            [
+              { tag: 'text', text: '確認: ' },
+              { tag: 'md', text: '**OK** ' },
+              { tag: 'emotion', emoji_type: 'THUMBSUP' },
+              { tag: 'img', image_key: 'img_ja_1' },
+              { tag: 'media', file_key: 'vid_ja_1', image_key: 'img_ja_cover' },
+            ],
+            [{ tag: 'code_block', language: 'ts', text: 'console.log(1);' }],
+          ],
+        },
+      }),
+    );
+
+    expect(parsed.text).toContain('テスト報告');
+    expect(parsed.text).toContain('確認: **OK** [THUMBSUP]');
+    expect(parsed.text).toContain('```ts\nconsole.log(1);\n```');
+    expect(parsed.imageKeys).toEqual(['img_ja_1', 'img_ja_cover']);
+    expect(parsed.files).toEqual([
+      { fileKey: 'vid_ja_1', fileName: 'vid_ja_1.mp4', mediaKind: 'video' },
+    ]);
+  });
+
+  it('extracts readable text from interactive cards in message.get, Schema 2.0, and Schema 1.0 shapes', () => {
+    const simplified = extractInteractiveCardContent({
+      title: '任务结果',
+      elements: [
+        [{ tag: 'text', text: '执行完成：' }, { tag: 'a', text: '查看日志', href: 'https://example.com' }],
+        [{ tag: 'img', image_key: 'img_ignored' }],
+      ],
+    });
+    expect(simplified).toContain('任务结果');
+    expect(simplified).toContain('执行完成：[查看日志](https://example.com)');
+    expect(simplified).toContain('[图片]');
+
+    const schema2 = extractInteractiveCardContent({
+      schema: '2.0',
+      header: { title: { content: '审批结果' }, subtitle: { content: '已通过' } },
+      body: {
+        elements: [
+          { tag: 'markdown', content: '命令 `npm test` 已放行' },
+          {
+            tag: 'column_set',
+            columns: [{ elements: [{ tag: 'markdown', content: '列内容' }] }],
+          },
+        ],
+      },
+    });
+    expect(schema2).toContain('审批结果');
+    expect(schema2).toContain('已通过');
+    expect(schema2).toContain('命令 `npm test` 已放行');
+    expect(schema2).toContain('列内容');
+
+    const schema1 = extractInteractiveCardContent({
+      header: { title: { content: '旧版卡片' } },
+      elements: [
+        { tag: 'div', text: { content: '主段落' }, fields: [{ text: { content: '字段A' } }] },
+        { tag: 'note', elements: [{ tag: 'plain_text', content: '底部备注' }] },
+      ],
+    });
+    expect(schema1).toContain('旧版卡片');
+    expect(schema1).toContain('主段落');
+    expect(schema1).toContain('字段A');
+    expect(schema1).toContain('底部备注');
+  });
+
+  it('formats merge_forward sub-messages excluding container message', () => {
+    const formatted = formatMergeForwardItems(
+      [
+        { message_id: 'om_mf', msg_type: 'merge_forward', body: { content: '{}' } },
+        {
+          message_id: 'om_sub_1',
+          msg_type: 'text',
+          sender: { id: 'ou_alice' },
+          body: { content: JSON.stringify({ text: '第一条记录' }) },
+        },
+        {
+          message_id: 'om_sub_2',
+          msg_type: 'image',
+          sender: { id: 'ou_bob' },
+          body: { content: JSON.stringify({ image_key: 'img_sub' }) },
+        },
+      ],
+      'om_mf',
+    );
+    expect(formatted).toContain('[合并转发消息]');
+    expect(formatted).toContain('- [ou_alice] 第一条记录');
+    expect(formatted).toContain('- [ou_bob] [图片]');
+  });
+
+  it('downloads quoted images via parentId, parses quoted interactive cards, and expands merge_forward in FeishuChannelAdapter', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-bot-adapter-media-'));
+    try {
+      const resourceCalls: Array<{ messageId: string; fileKey: string; type: string }> = [];
+      const fakeClient = {
+        im: {
+          v1: {
+            message: {
+              get: async ({ path }: { path: { message_id: string } }) => {
+                if (path.message_id === 'om_parent_img') {
+                  return {
+                    data: {
+                      items: [
+                        {
+                          message_id: 'om_parent_img',
+                          msg_type: 'image',
+                          sender: { id: 'ou_user1', sender_type: 'user' },
+                          body: { content: JSON.stringify({ image_key: 'img_quoted_1' }) },
+                        },
+                      ],
+                    },
+                  };
+                }
+                if (path.message_id === 'om_parent_card') {
+                  return {
+                    data: {
+                      items: [
+                        {
+                          message_id: 'om_parent_card',
+                          msg_type: 'interactive',
+                          sender: { id: 'cli_bot', sender_type: 'app' },
+                          body: {
+                            content: JSON.stringify({
+                              title: '诊断报告',
+                              elements: [[{ tag: 'text', text: '服务运行正常' }]],
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                  };
+                }
+                if (path.message_id === 'om_mf_msg') {
+                  return {
+                    data: {
+                      items: [
+                        { message_id: 'om_mf_msg', msg_type: 'merge_forward', body: { content: '{}' } },
+                        {
+                          message_id: 'om_mf_1',
+                          msg_type: 'text',
+                          sender: { id: 'ou_1' },
+                          body: { content: JSON.stringify({ text: '历史报错日志' }) },
+                        },
+                      ],
+                    },
+                  };
+                }
+                return { data: { items: [] } };
+              },
+            },
+            messageResource: {
+              get: async ({
+                path,
+                params,
+              }: {
+                path: { message_id: string; file_key: string };
+                params: { type: string };
+              }) => {
+                resourceCalls.push({
+                  messageId: path.message_id,
+                  fileKey: path.file_key,
+                  type: params.type,
+                });
+                const buf = path.file_key === 'img_quoted_1' ? JPEG_BYTES : PNG_BYTES;
+                return { getReadableStream: () => Readable.from([buf]) };
+              },
+            },
+          },
+        },
+      } as unknown as lark.Client;
+
+      const adapter = new FeishuChannelAdapter(
+        'bot-alpha',
+        {
+          id: 'fs-1',
+          type: 'feishu',
+          enabled: true,
+          appId: 'cli_1',
+          appSecret: 'sec',
+          domain: 'feishu',
+          access: { dmPolicy: 'open', allowedUsers: [], groupPolicy: 'open', allowedGroups: [] },
+          ux: { enableLiveCot: true, enableSlashPanelSync: true, showToolDetails: true },
+        },
+        { customHome: tmpRoot },
+      );
+      Object.assign(
+        (adapter as unknown as { transport: Record<string, unknown> }).transport,
+        { client: fakeClient },
+      );
+
+      // 1. Replying to a quoted image message should download the image with parentId
+      const quotedImgInbound = await adapter.normalizeInboundMessage({
+        header: { event_id: 'evt_1' },
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_user1' } },
+        message: {
+          message_id: 'om_child_1',
+          parent_id: 'om_parent_img',
+          chat_id: 'oc_1',
+          chat_type: 'p2p',
+          message_type: 'text',
+          content: JSON.stringify({ text: '这张图里写着什么？' }),
+        },
+      });
+
+      expect(quotedImgInbound).not.toBeNull();
+      expect(quotedImgInbound?.quote?.text).toBe('[图片]');
+      expect(quotedImgInbound?.attachments).toHaveLength(1);
+      expect(quotedImgInbound?.attachments[0]).toMatchObject({
+        kind: 'image',
+        fileName: 'img_quoted_1.jpg',
+        mimeType: 'image/jpeg',
+        source: 'quote',
+      });
+      expect(existsSync(quotedImgInbound!.attachments[0].localPath)).toBe(true);
+      expect(resourceCalls).toEqual([
+        { messageId: 'om_parent_img', fileKey: 'img_quoted_1', type: 'image' },
+      ]);
+
+      // 2. Replying to a bot interactive card extracts text and never calls messageResource.get
+      const prevCalls = resourceCalls.length;
+      const quotedCardInbound = await adapter.normalizeInboundMessage({
+        header: { event_id: 'evt_2' },
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_user1' } },
+        message: {
+          message_id: 'om_child_2',
+          parent_id: 'om_parent_card',
+          chat_id: 'oc_1',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '再解释一下' }),
+        },
+      });
+      expect(quotedCardInbound?.isReplyToBot).toBe(true);
+      expect(quotedCardInbound?.quote?.text).toContain('诊断报告');
+      expect(quotedCardInbound?.quote?.text).toContain('服务运行正常');
+      expect(resourceCalls.length).toBe(prevCalls);
+
+      // 3. Merge-forward inbound message expands sub-messages
+      const mfInbound = await adapter.normalizeInboundMessage({
+        header: { event_id: 'evt_3' },
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_user1' } },
+        message: {
+          message_id: 'om_mf_msg',
+          chat_id: 'oc_1',
+          chat_type: 'p2p',
+          message_type: 'merge_forward',
+          content: '{}',
+        },
+      });
+      expect(mfInbound?.text).toContain('[合并转发消息]');
+      expect(mfInbound?.text).toContain('- [ou_1] 历史报错日志');
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

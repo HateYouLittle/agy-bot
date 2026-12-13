@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { extname } from 'node:path';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { ensureIsolatedDirPermissions } from '../bots/workspace-sync.js';
 import { getBotPaths } from '../config/paths.js';
@@ -17,7 +16,12 @@ import { BusyTurnDispatcher } from './busy-dispatcher.js';
 import { evaluateApprovalPolicy } from './approval-policy.js';
 import type { ChannelAdapter, ChannelManager } from './channel-adapter.js';
 import { CommandRouter, isBypassCommand } from './command-router.js';
-import { resolveBase64ImageMimeType } from './image-mime.js';
+import {
+  detectImageFormatFromFile,
+  isFeishuUploadableImageMime,
+  resolveBase64ImageMimeType,
+  stripBase64DataUrlPrefix,
+} from './image-mime.js';
 import { evaluateChannelAccess } from './router.js';
 import type { SessionStore } from './session-store.js';
 import type {
@@ -47,27 +51,58 @@ interface PendingInteraction {
 export function buildInboundPromptBlocks(message: InboundMessage): AcpContentBlock[] {
   const parts: string[] = [];
   if (message.quote?.text) {
-    parts.push(`[引用消息]\n> ${message.quote.text}`);
+    parts.push(`[引用消息]\n> ${message.quote.text.replace(/\n/g, '\n> ')}`);
   }
-  const fileNotes = message.attachments
-    .filter((a) => a.kind === 'file')
-    .map((a) => `- 附件文件 \`${a.fileName}\` 已保存至 \`${a.localPath}\``);
-  if (fileNotes.length > 0) {
-    parts.push(`[入站附件]\n${fileNotes.join('\n')}`);
+
+  const attachmentNotes: string[] = [];
+  const imageBlocks: AcpContentBlock[] = [];
+
+  for (const att of message.attachments) {
+    const scopePrefix = att.source === 'quote' ? '引用消息' : '';
+    if (att.kind === 'image') {
+      const resolvedMime = att.base64Data
+        ? resolveBase64ImageMimeType(att.base64Data, att.mimeType)
+        : undefined;
+      if (att.base64Data && resolvedMime) {
+        imageBlocks.push({
+          type: 'image',
+          data: stripBase64DataUrlPrefix(att.base64Data),
+          mimeType: resolvedMime,
+        });
+        attachmentNotes.push(
+          `- ${scopePrefix}附件图片 \`${att.fileName}\` (${resolvedMime}) 已保存至 \`${att.localPath}\``,
+        );
+      } else {
+        const reason = att.note ?? '未能识别或暂不支持内联视觉块';
+        const mimeNote = att.mimeType ? ` (${att.mimeType})` : '';
+        attachmentNotes.push(
+          `- ${scopePrefix}附件图片 \`${att.fileName}\`${mimeNote} 已保存至 \`${att.localPath}\`（${reason}）`,
+        );
+      }
+      continue;
+    }
+
+    const mediaLabel =
+      att.mediaKind === 'audio'
+        ? '语音附件'
+        : att.mediaKind === 'video'
+          ? '视频附件'
+          : '附件文件';
+    const noteSuffix = att.note ? `（${att.note}）` : '';
+    attachmentNotes.push(
+      `- ${scopePrefix}${mediaLabel} \`${att.fileName}\` 已保存至 \`${att.localPath}\`${noteSuffix}`,
+    );
+  }
+
+  if (attachmentNotes.length > 0) {
+    parts.push(`[入站附件]\n${attachmentNotes.join('\n')}`);
+  }
+  if (message.warnings && message.warnings.length > 0) {
+    parts.push(`[媒体处理提示]\n${message.warnings.map((w) => `- ${w}`).join('\n')}`);
   }
   parts.push(message.text);
 
-  const blocks: AcpContentBlock[] = [{ type: 'text', text: parts.join('\n\n') }];
-  for (const att of message.attachments) {
-    if (att.kind === 'image' && att.base64Data) {
-      blocks.push({
-        type: 'image',
-        data: att.base64Data,
-        mimeType: resolveBase64ImageMimeType(att.base64Data, att.mimeType),
-      });
-    }
-  }
-  return blocks;
+  return [{ type: 'text', text: parts.join('\n\n') }, ...imageBlocks];
 }
 
 export interface TurnCompletedHookPayload {
@@ -216,8 +251,6 @@ export interface TurnCoordinatorOptions {
     action: CardActionEvent,
   ) => Promise<Record<string, unknown> | void>;
 }
-
-const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 
 export class TurnCoordinator {
   readonly dispatcher: BusyTurnDispatcher;
@@ -795,10 +828,15 @@ export class TurnCoordinator {
       // Deliver any outbound artifacts explicitly registered via artifact_send MCP tool
       const pendingArtifacts = store.claimPendingOutboundArtifacts(target.chatKey);
       for (const item of pendingArtifacts) {
+        const detectedFormat = detectImageFormatFromFile(item.filePath);
+        const artifactKind: 'image' | 'file' =
+          detectedFormat && isFeishuUploadableImageMime(detectedFormat.mimeType)
+            ? 'image'
+            : 'file';
         const artifact: OutboundArtifact = {
           filePath: item.filePath,
           fileName: item.filePath.split('/').pop() ?? 'artifact',
-          kind: IMAGE_EXTENSIONS.has(extname(item.filePath).toLowerCase()) ? 'image' : 'file',
+          kind: artifactKind,
           caption: item.caption ?? undefined,
         };
         try {
