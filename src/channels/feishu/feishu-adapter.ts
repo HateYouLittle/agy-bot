@@ -32,7 +32,8 @@ import {
 import { downloadFeishuMedia, sendFeishuArtifact } from './feishu-media.js';
 import {
   buildFeishuTarget,
-  formatMergeForwardItems,
+  expandMergeForwardItems,
+  MERGE_FORWARD_MAX_MEDIA,
   parseFeishuInboundContent,
 } from './feishu-message-utils.js';
 import { FeishuProgressReporter } from './feishu-progress.js';
@@ -259,6 +260,14 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     }
   }
 
+  private async fetchMessageItems(messageId: string) {
+    const resp = await this.transport.client.im.v1.message.get({
+      path: { message_id: messageId },
+      params: { card_msg_content_type: 'user_card_content' },
+    });
+    return resp?.data?.items ?? [];
+  }
+
   async normalizeInboundMessage(
     evt: Record<string, unknown>,
   ): Promise<InboundMessage | null> {
@@ -298,14 +307,51 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       warnings.push(parsed.notice);
     }
 
+    if (parsed.isCardDowngradeStub && messageId) {
+      try {
+        const items = await this.fetchMessageItems(messageId);
+        const item = items.find((entry) => entry.message_id === messageId) ?? items[0];
+        if (item?.body?.content) {
+          const refetched = parseFeishuInboundContent(
+            item.msg_type ?? messageType,
+            item.body.content,
+            mentions,
+            this.transport.getBotOpenId(),
+          );
+          if (refetched.text && !refetched.isCardDowngradeStub) {
+            parsed.text = refetched.text;
+          }
+        }
+      } catch (err) {
+        this.onLog(
+          `[feishu:${this.channelId}] card backfill error (${messageId}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
     if (parsed.isMergeForward && messageId) {
       try {
-        const mfResp = await this.transport.client.im.v1.message.get({
-          path: { message_id: messageId },
-        });
-        const items = mfResp?.data?.items;
-        if (items?.length) {
-          parsed.text = formatMergeForwardItems(items, messageId);
+        const items = await this.fetchMessageItems(messageId);
+        if (items.length > 0) {
+          const expanded = expandMergeForwardItems(items, messageId);
+          parsed.text = expanded.text;
+          for (const key of expanded.imageKeys) {
+            if (!parsed.imageKeys.includes(key)) {
+              parsed.imageKeys.push(key);
+            }
+          }
+          const seenFiles = new Set(parsed.files.map((f) => f.fileKey));
+          for (const file of expanded.files) {
+            if (!seenFiles.has(file.fileKey)) {
+              seenFiles.add(file.fileKey);
+              parsed.files.push(file);
+            }
+          }
+          if (expanded.omittedMedia > 0) {
+            warnings.push(
+              `合并转发消息包含过多附件，已省略 ${expanded.omittedMedia} 个（上限 ${MERGE_FORWARD_MAX_MEDIA} 个）`,
+            );
+          }
         }
       } catch (err) {
         this.onLog(
@@ -340,10 +386,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     const parentId = typeof msg.parent_id === 'string' ? msg.parent_id : undefined;
     if (parentId) {
       try {
-        const quoted = await this.transport.client.im.v1.message.get({
-          path: { message_id: parentId },
-        });
-        const items = quoted?.data?.items ?? [];
+        const items = await this.fetchMessageItems(parentId);
         const item = items.find((entry) => entry.message_id === parentId) ?? items[0];
         const botOpenId = this.transport.getBotOpenId();
         isReplyToBot = Boolean(
@@ -363,8 +406,18 @@ export class FeishuChannelAdapter implements ChannelAdapter {
             warnings.push(`引用消息：${qParsed.notice}`);
           }
           let quoteText = qParsed.text;
+          let quoteImageKeys = qParsed.imageKeys;
+          let quoteFiles = qParsed.files;
           if (qParsed.isMergeForward && items.length > 0) {
-            quoteText = formatMergeForwardItems(items, parentId);
+            const mfExpanded = expandMergeForwardItems(items, parentId);
+            quoteText = mfExpanded.text;
+            quoteImageKeys = mfExpanded.imageKeys;
+            quoteFiles = mfExpanded.files;
+            if (mfExpanded.omittedMedia > 0) {
+              warnings.push(
+                `引用合并转发消息包含过多附件，已省略 ${mfExpanded.omittedMedia} 个（上限 ${MERGE_FORWARD_MAX_MEDIA} 个）`,
+              );
+            }
           }
           if (quoteText) {
             quote = {
@@ -374,16 +427,16 @@ export class FeishuChannelAdapter implements ChannelAdapter {
             };
           }
           if (
-            (qParsed.imageKeys.length > 0 || qParsed.files.length > 0) &&
+            (quoteImageKeys.length > 0 || quoteFiles.length > 0) &&
             quoteMsgType !== 'interactive' &&
-            !qParsed.isMergeForward
+            quoteMsgType !== 'card'
           ) {
             const quoteAttachments = await downloadFeishuMedia(this.transport.client, {
               inboxRootDir: this.inboxDir,
               chatKey: target.chatKey,
               messageId: parentId,
-              imageKeys: qParsed.imageKeys,
-              files: qParsed.files,
+              imageKeys: quoteImageKeys,
+              files: quoteFiles,
               source: 'quote',
               onLog: this.onLog,
               onWarning: (w) => warnings.push(`引用消息${w}`),

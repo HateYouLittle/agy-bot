@@ -13,12 +13,15 @@ export interface ParsedFeishuMessage {
   imageKeys: string[];
   files: FeishuMediaFileRef[];
   isMergeForward?: boolean;
+  isCardDowngradeStub?: boolean;
   notice?: string;
 }
 
 export interface FeishuMessageGetItem {
   message_id?: string;
   msg_type?: string;
+  deleted?: boolean;
+  upper_message_id?: string;
   body?: { content?: string };
   sender?: { id?: string; sender_type?: string };
 }
@@ -57,7 +60,7 @@ export function stripFeishuMentions(text: string): string {
 }
 
 function resolvePostLocaleBlock(rawContent: Record<string, unknown>): Record<string, unknown> {
-  if (Array.isArray(rawContent.content)) {
+  if (Array.isArray(rawContent.content) || Array.isArray(rawContent.content_v2)) {
     return rawContent;
   }
   for (const key of ['zh_cn', 'en_us', 'ja_jp']) {
@@ -69,7 +72,12 @@ function resolvePostLocaleBlock(rawContent: Record<string, unknown>): Record<str
   for (const value of Object.values(rawContent)) {
     if (value && typeof value === 'object' && !Array.isArray(value)) {
       const rec = value as Record<string, unknown>;
-      if (Array.isArray(rec.content) || typeof rec.title === 'string') {
+      if (
+        Array.isArray(rec.content) ||
+        Array.isArray(rec.content_v2) ||
+        Array.isArray(rec.files) ||
+        typeof rec.title === 'string'
+      ) {
         return rec;
       }
     }
@@ -111,7 +119,10 @@ function renderInlinePostElement(
     if (typeof elem.file_key === 'string' && elem.file_key) {
       pushFile({
         fileKey: elem.file_key,
-        fileName: `${elem.file_key}.mp4`,
+        fileName:
+          typeof elem.file_name === 'string' && elem.file_name.trim()
+            ? elem.file_name.trim()
+            : `${elem.file_key}.mp4`,
         mediaKind: 'video',
       });
     }
@@ -120,15 +131,60 @@ function renderInlinePostElement(
     }
     return {};
   }
+  if (tag === 'file' && typeof elem.file_key === 'string' && elem.file_key) {
+    pushFile({
+      fileKey: elem.file_key,
+      fileName:
+        typeof elem.file_name === 'string' && elem.file_name.trim()
+          ? elem.file_name.trim()
+          : elem.file_key,
+      mediaKind: 'file',
+    });
+    return {};
+  }
   if (tag === 'code_block') {
     const lang = typeof elem.language === 'string' ? elem.language : '';
-    const codeText = typeof elem.text === 'string' ? elem.text : '';
+    const codeText = typeof elem.text === 'string'
+      ? elem.text
+      : typeof elem.content === 'string'
+        ? elem.content
+        : '';
     return codeText ? { block: `\`\`\`${lang}\n${codeText}\n\`\`\`` } : {};
   }
   if (tag === 'hr') {
     return { block: '---' };
   }
   return {};
+}
+
+function collectPostFilesArray(
+  rawFiles: unknown,
+  pushFile: (file: FeishuMediaFileRef) => void,
+  lines: string[],
+  seenFolders: Set<string>,
+): void {
+  if (!Array.isArray(rawFiles)) return;
+  for (const entry of rawFiles) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const fileKey = typeof rec.file_key === 'string' ? rec.file_key.trim() : '';
+    const fileName = typeof rec.file_name === 'string' ? rec.file_name.trim() : '';
+    if (rec.is_folder) {
+      const folderSig = `${fileKey}:${fileName}`;
+      if (!seenFolders.has(folderSig)) {
+        seenFolders.add(folderSig);
+        lines.push(fileName ? `[文件夹: ${fileName}]` : '[文件夹]');
+      }
+      continue;
+    }
+    if (fileKey) {
+      pushFile({
+        fileKey,
+        fileName: fileName || fileKey,
+        mediaKind: 'file',
+      });
+    }
+  }
 }
 
 export function extractPostContent(rawContent: Record<string, unknown>): {
@@ -140,6 +196,7 @@ export function extractPostContent(rawContent: Record<string, unknown>): {
   const seenImages = new Set<string>();
   const files: FeishuMediaFileRef[] = [];
   const seenFiles = new Set<string>();
+  const seenFolders = new Set<string>();
   const lines: string[] = [];
 
   const pushImageKey = (key: string) => {
@@ -159,7 +216,13 @@ export function extractPostContent(rawContent: Record<string, unknown>): {
     lines.push(localeBlock.title.trim());
   }
 
-  const paragraphs = Array.isArray(localeBlock.content) ? localeBlock.content : [];
+  const paragraphs = Array.isArray(localeBlock.content)
+    ? localeBlock.content
+    : Array.isArray(localeBlock.content_v2)
+      ? localeBlock.content_v2
+      : localeBlock !== rawContent && Array.isArray(rawContent.content_v2)
+        ? rawContent.content_v2
+        : [];
   for (const para of paragraphs) {
     if (!Array.isArray(para)) continue;
     let line = '';
@@ -178,6 +241,11 @@ export function extractPostContent(rawContent: Record<string, unknown>): {
       }
     }
     if (line.trim()) lines.push(line.trim());
+  }
+
+  collectPostFilesArray(localeBlock.files, pushFile, lines, seenFolders);
+  if (localeBlock !== rawContent) {
+    collectPostFilesArray(rawContent.files, pushFile, lines, seenFolders);
   }
 
   return { text: stripFeishuMentions(lines.join('\n')), imageKeys, files };
@@ -230,8 +298,248 @@ function renderCardInlineArray(nodes: unknown[], lines: string[]): void {
   if (line.trim()) lines.push(line.trim());
 }
 
-function walkCardElements(elements: unknown, lines: string[]): void {
-  if (!Array.isArray(elements)) return;
+const CARD_AST_BLOCK_TAGS = new Set([
+  'p',
+  'paragraph',
+  'ul',
+  'ol',
+  'li',
+  'blockquote',
+  'heading',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'code_block',
+  'hr',
+  'table',
+  'div',
+]);
+
+function extractCardTextObj(val: unknown): string {
+  if (typeof val === 'string') return val.trim();
+  if (val && typeof val === 'object') {
+    const rec = val as Record<string, unknown>;
+    if (typeof rec.content === 'string') return rec.content.trim();
+    if (typeof rec.text === 'string') return rec.text.trim();
+  }
+  return '';
+}
+
+function formatCardTable(columns: unknown, rows: unknown): string {
+  const colKeys: string[] = [];
+  const headers: string[] = [];
+  if (Array.isArray(columns)) {
+    for (const col of columns) {
+      if (!col || typeof col !== 'object') continue;
+      const rec = col as Record<string, unknown>;
+      const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+      const display = typeof rec.display_name === 'string' ? rec.display_name.trim() : name;
+      if (name) {
+        colKeys.push(name);
+        headers.push(display || name);
+      }
+    }
+  }
+  const out: string[] = [];
+  if (headers.length > 0) {
+    out.push(`| ${headers.join(' | ')} |`);
+  }
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const rec = row as Record<string, unknown>;
+      const keys = colKeys.length > 0 ? colKeys : Object.keys(rec);
+      const cells = keys.map((k) => {
+        const val = rec[k];
+        if (val && typeof val === 'object' && !Array.isArray(val)) {
+          return extractCardTextObj(val) || String((val as Record<string, unknown>).text ?? '');
+        }
+        if (Array.isArray(val)) {
+          return val.map((v) => extractCardTextObj(v) || String(v ?? '')).filter(Boolean).join(', ');
+        }
+        return val === undefined || val === null ? '' : String(val).trim();
+      });
+      if (cells.some(Boolean)) {
+        out.push(`| ${cells.join(' | ')} |`);
+      }
+    }
+  }
+  return out.join('\n');
+}
+
+export function isLegacyCardDowngradeStubText(text: string): boolean {
+  const cleaned = text.replace(/\[图片\]/g, '').trim();
+  return (
+    cleaned === '请升级至最新版本客户端，以查看内容' ||
+    cleaned === '请升级至最新版本客户端以查看内容' ||
+    cleaned.toLowerCase().includes('please upgrade to the latest version')
+  );
+}
+
+function extractRawCardAstNode(node: unknown, depth = 0): string {
+  if (depth > 16 || !node || typeof node !== 'object') return '';
+  const rec = node as Record<string, unknown>;
+  const tag = typeof rec.tag === 'string' ? rec.tag.toLowerCase() : '';
+  const prop =
+    rec.property && typeof rec.property === 'object'
+      ? (rec.property as Record<string, unknown>)
+      : rec;
+
+  if (tag === 'text' || tag === 'plain_text' || tag === 'lark_md') {
+    return typeof prop.content === 'string'
+      ? prop.content
+      : typeof prop.text === 'string'
+        ? prop.text
+        : '';
+  }
+  if (tag === 'a') {
+    const label = extractCardTextObj(prop.text ?? prop.content);
+    const href = typeof prop.href === 'string' ? prop.href.trim() : '';
+    return href && label ? `[${label}](${href})` : href || label;
+  }
+  if (tag === 'at') {
+    const label = typeof prop.user_name === 'string'
+      ? prop.user_name
+      : typeof prop.user_id === 'string'
+        ? prop.user_id
+        : 'user';
+    return `@${label}`;
+  }
+  if (tag === 'img') {
+    const alt = extractCardTextObj(prop.alt);
+    return alt ? `[图片: ${alt}]` : '[图片]';
+  }
+  if (tag === 'hr') {
+    return '---';
+  }
+  if (tag === 'table') {
+    return formatCardTable(prop.columns ?? rec.columns, prop.rows ?? rec.rows);
+  }
+
+  const subElements = Array.isArray(prop.elements)
+    ? prop.elements
+    : Array.isArray(rec.elements)
+      ? rec.elements
+      : Array.isArray(prop.columns)
+        ? prop.columns
+        : Array.isArray(rec.columns)
+          ? rec.columns
+          : undefined;
+
+  if (tag === 'code_block') {
+    const lang = typeof prop.language === 'string' ? prop.language : '';
+    let code = typeof prop.content === 'string'
+      ? prop.content
+      : typeof prop.text === 'string'
+        ? prop.text
+        : '';
+    if (!code && subElements) {
+      code = subElements.map((sub) => extractRawCardAstNode(sub, depth + 1)).join('');
+    }
+    return code ? `\n\`\`\`${lang}\n${code}\n\`\`\`\n` : '';
+  }
+
+  if (tag === 'markdown' && subElements) {
+    const hasBlock = subElements.some(
+      (sub) =>
+        sub &&
+        typeof sub === 'object' &&
+        typeof (sub as Record<string, unknown>).tag === 'string' &&
+        CARD_AST_BLOCK_TAGS.has(((sub as Record<string, unknown>).tag as string).toLowerCase()),
+    );
+    if (!hasBlock) {
+      return subElements.map((sub) => extractRawCardAstNode(sub, depth + 1)).join('').trim();
+    }
+    const chunks: string[] = [];
+    let inlineBuf = '';
+    for (const sub of subElements) {
+      const subTag =
+        sub && typeof sub === 'object' && typeof (sub as Record<string, unknown>).tag === 'string'
+          ? ((sub as Record<string, unknown>).tag as string).toLowerCase()
+          : '';
+      const rendered = extractRawCardAstNode(sub, depth + 1);
+      if (CARD_AST_BLOCK_TAGS.has(subTag)) {
+        if (inlineBuf.trim()) {
+          chunks.push(inlineBuf.trim());
+        }
+        inlineBuf = '';
+        if (rendered.trim()) chunks.push(rendered.trim());
+      } else {
+        inlineBuf += rendered;
+      }
+    }
+    if (inlineBuf.trim()) chunks.push(inlineBuf.trim());
+    return chunks.join('\n').trim();
+  }
+
+  const parts: string[] = [];
+  if (tag === 'collapsible_panel') {
+    const hdr =
+      prop.header && typeof prop.header === 'object'
+        ? (prop.header as Record<string, unknown>)
+        : rec.header && typeof rec.header === 'object'
+          ? (rec.header as Record<string, unknown>)
+          : undefined;
+    if (hdr) {
+      const ht = extractCardTextObj(hdr.title);
+      if (ht) parts.push(ht);
+    }
+  }
+  const propText = extractCardTextObj(prop.text) || extractCardTextObj(prop.content);
+  if (propText) parts.push(propText);
+  if (subElements) {
+    for (const sub of subElements) {
+      const subText = extractRawCardAstNode(sub, depth + 1).trim();
+      if (subText) parts.push(subText);
+    }
+  }
+  return parts.join('\n').trim();
+}
+
+function extractRawCardContent(rawContent: Record<string, unknown>): string {
+  const rawJc = rawContent.json_card;
+  let jc: Record<string, unknown> = {};
+  if (typeof rawJc === 'string') {
+    try {
+      const parsed = JSON.parse(rawJc);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        jc = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return '';
+    }
+  } else if (rawJc && typeof rawJc === 'object' && !Array.isArray(rawJc)) {
+    jc = rawJc as Record<string, unknown>;
+  }
+
+  const lines: string[] = [];
+  const header = jc.header as Record<string, unknown> | undefined;
+  if (header && typeof header === 'object') {
+    const hdrProp =
+      header.property && typeof header.property === 'object'
+        ? (header.property as Record<string, unknown>)
+        : header;
+    const title = extractCardTextObj(hdrProp.title);
+    const subtitle = extractCardTextObj(hdrProp.subtitle);
+    if (title) lines.push(title);
+    if (subtitle) lines.push(subtitle);
+  }
+  if (jc.body && typeof jc.body === 'object') {
+    const bodyText = extractRawCardAstNode(jc.body, 0);
+    if (bodyText) lines.push(bodyText);
+  }
+  if (lines.length === 0 && jc.config && typeof jc.config === 'object') {
+    const summary = extractCardTextObj((jc.config as Record<string, unknown>).summary);
+    if (summary) lines.push(summary);
+  }
+  return stripFeishuMentions(lines.join('\n'));
+}
+
+function walkCardElements(elements: unknown, lines: string[], depth = 0): void {
+  if (depth > 8 || !Array.isArray(elements)) return;
   for (const elem of elements) {
     if (Array.isArray(elem)) {
       renderCardInlineArray(elem, lines);
@@ -252,37 +560,27 @@ function walkCardElements(elements: unknown, lines: string[]): void {
     }
 
     if (tag === 'div') {
-      const textObj = rec.text as Record<string, unknown> | undefined;
-      const mainText = typeof textObj?.content === 'string'
-        ? textObj.content
-        : typeof textObj?.text === 'string'
-          ? textObj.text
-          : '';
-      if (mainText.trim()) lines.push(mainText.trim());
+      const mainText = extractCardTextObj(rec.text);
+      if (mainText) lines.push(mainText);
       if (Array.isArray(rec.fields)) {
         for (const field of rec.fields) {
           if (!field || typeof field !== 'object') continue;
-          const fieldText = (field as Record<string, unknown>).text as Record<string, unknown> | undefined;
-          const content = typeof fieldText?.content === 'string'
-            ? fieldText.content
-            : typeof fieldText?.text === 'string'
-              ? fieldText.text
-              : '';
-          if (content.trim()) lines.push(content.trim());
+          const content = extractCardTextObj((field as Record<string, unknown>).text);
+          if (content) lines.push(content);
         }
       }
       continue;
     }
 
     if (tag === 'note') {
-      walkCardElements(rec.elements, lines);
+      walkCardElements(rec.elements, lines, depth + 1);
       continue;
     }
 
     if (tag === 'column_set' && Array.isArray(rec.columns)) {
       for (const col of rec.columns) {
         if (col && typeof col === 'object') {
-          walkCardElements((col as Record<string, unknown>).elements, lines);
+          walkCardElements((col as Record<string, unknown>).elements, lines, depth + 1);
         }
       }
       continue;
@@ -290,16 +588,41 @@ function walkCardElements(elements: unknown, lines: string[]): void {
 
     if (tag === 'collapsible_panel') {
       const header = rec.header as Record<string, unknown> | undefined;
-      const titleObj = header?.title as Record<string, unknown> | undefined;
-      if (typeof titleObj?.content === 'string' && titleObj.content.trim()) {
-        lines.push(titleObj.content.trim());
-      }
-      walkCardElements(rec.elements, lines);
+      const title = extractCardTextObj(header?.title);
+      if (title) lines.push(title);
+      walkCardElements(rec.elements, lines, depth + 1);
       continue;
     }
 
     if (tag === 'img') {
-      lines.push('[图片]');
+      const alt = extractCardTextObj(rec.alt);
+      lines.push(alt ? `[图片: ${alt}]` : '[图片]');
+      continue;
+    }
+
+    if (tag === 'table') {
+      const tbl = formatCardTable(rec.columns, rec.rows);
+      if (tbl) lines.push(tbl);
+      continue;
+    }
+
+    if (tag === 'hr') {
+      lines.push('---');
+      continue;
+    }
+
+    if (tag === 'button') {
+      const btnText = extractCardTextObj(rec.text);
+      if (btnText) lines.push(btnText);
+      continue;
+    }
+
+    if (tag === 'action' && Array.isArray(rec.actions)) {
+      const labels = rec.actions
+        .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+        .map((a) => extractCardTextObj(a.text))
+        .filter(Boolean);
+      if (labels.length > 0) lines.push(labels.join(' | '));
       continue;
     }
 
@@ -309,13 +632,17 @@ function walkCardElements(elements: unknown, lines: string[]): void {
       lines.push(rec.text.trim());
     }
     if (Array.isArray(rec.elements)) {
-      walkCardElements(rec.elements, lines);
+      walkCardElements(rec.elements, lines, depth + 1);
     }
   }
 }
 
-/** Extract readable text from Feishu interactive cards (Schema 2.0, 1.0, or simplified message.get payload). */
+/** Extract readable text from Feishu interactive cards (Schema 2.0, 1.0, raw_card_content, or message.get payload). */
 export function extractInteractiveCardContent(rawContent: Record<string, unknown>): string {
+  if ('json_card' in rawContent) {
+    return extractRawCardContent(rawContent);
+  }
+
   const lines: string[] = [];
 
   if (typeof rawContent.title === 'string' && rawContent.title.trim()) {
@@ -324,14 +651,10 @@ export function extractInteractiveCardContent(rawContent: Record<string, unknown
 
   const header = rawContent.header as Record<string, unknown> | undefined;
   if (header && typeof header === 'object') {
-    const titleObj = header.title as Record<string, unknown> | undefined;
-    const subtitleObj = header.subtitle as Record<string, unknown> | undefined;
-    if (typeof titleObj?.content === 'string' && titleObj.content.trim()) {
-      lines.push(titleObj.content.trim());
-    }
-    if (typeof subtitleObj?.content === 'string' && subtitleObj.content.trim()) {
-      lines.push(subtitleObj.content.trim());
-    }
+    const title = extractCardTextObj(header.title);
+    const subtitle = extractCardTextObj(header.subtitle);
+    if (title) lines.push(title);
+    if (subtitle) lines.push(subtitle);
   }
 
   const body = rawContent.body as Record<string, unknown> | undefined;
@@ -345,15 +668,39 @@ export function extractInteractiveCardContent(rawContent: Record<string, unknown
   return stripFeishuMentions(lines.join('\n'));
 }
 
-/** Format sub-messages returned by Feishu message.get for a merge_forward message. */
-export function formatMergeForwardItems(
+export const MERGE_FORWARD_MAX_MEDIA = 10;
+
+export interface MergeForwardExpansion {
+  text: string;
+  imageKeys: string[];
+  files: FeishuMediaFileRef[];
+  omittedMedia: number;
+}
+
+/** Expand sub-messages returned by Feishu message.get for a merge_forward message (text + capped media refs). */
+export function expandMergeForwardItems(
   items: FeishuMessageGetItem[],
   containerMessageId?: string,
-): string {
+  options?: { maxMedia?: number },
+): MergeForwardExpansion {
   const lines: string[] = [];
+  const imageKeys: string[] = [];
+  const seenImages = new Set<string>();
+  const files: FeishuMediaFileRef[] = [];
+  const seenFiles = new Set<string>();
+  const maxMedia = options?.maxMedia ?? MERGE_FORWARD_MAX_MEDIA;
+  let omittedMedia = 0;
+
   for (const item of items) {
-    if (item.msg_type === 'merge_forward') continue;
     if (containerMessageId && item.message_id === containerMessageId) continue;
+    if (!containerMessageId && item.msg_type === 'merge_forward') continue;
+
+    const senderPrefix = item.sender?.id ? `[${item.sender.id}] ` : '';
+    if (item.deleted) {
+      lines.push(`- ${senderPrefix}[已删除消息]`);
+      continue;
+    }
+
     const sub = parseFeishuInboundContent(
       item.msg_type ?? 'text',
       item.body?.content ?? '{}',
@@ -361,12 +708,44 @@ export function formatMergeForwardItems(
       undefined,
       { isQuote: true },
     );
-    const senderPrefix = item.sender?.id ? `[${item.sender.id}] ` : '';
     if (sub.text) {
       lines.push(`- ${senderPrefix}${sub.text}`);
     }
+
+    for (const imgKey of sub.imageKeys) {
+      if (!imgKey || seenImages.has(imgKey)) continue;
+      if (imageKeys.length + files.length < maxMedia) {
+        seenImages.add(imgKey);
+        imageKeys.push(imgKey);
+      } else {
+        omittedMedia += 1;
+      }
+    }
+    for (const file of sub.files) {
+      if (!file.fileKey || seenFiles.has(file.fileKey)) continue;
+      if (imageKeys.length + files.length < maxMedia) {
+        seenFiles.add(file.fileKey);
+        files.push(file);
+      } else {
+        omittedMedia += 1;
+      }
+    }
   }
-  return lines.length > 0 ? `[合并转发消息]\n${lines.join('\n')}` : '[合并转发消息]';
+
+  return {
+    text: lines.length > 0 ? `[合并转发消息]\n${lines.join('\n')}` : '[合并转发消息]',
+    imageKeys,
+    files,
+    omittedMedia,
+  };
+}
+
+/** Format sub-messages returned by Feishu message.get for a merge_forward message. */
+export function formatMergeForwardItems(
+  items: FeishuMessageGetItem[],
+  containerMessageId?: string,
+): string {
+  return expandMergeForwardItems(items, containerMessageId).text;
 }
 
 function formatDurationLabel(durationMs: unknown): string {
@@ -481,13 +860,15 @@ export function parseFeishuInboundContent(
     };
   }
 
-  if (messageType === 'interactive') {
+  if (messageType === 'interactive' || messageType === 'card') {
     const cardText = extractInteractiveCardContent(parsed);
+    const isStub = isLegacyCardDowngradeStubText(cardText);
     return {
       text: cardText || '[interactive]',
       mentionsBot,
       imageKeys: [],
       files: [],
+      ...(isStub ? { isCardDowngradeStub: true } : {}),
     };
   }
 

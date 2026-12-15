@@ -6,8 +6,10 @@ import { describe, expect, it } from 'vitest';
 import type * as lark from '@larksuiteoapi/node-sdk';
 import { FeishuChannelAdapter } from '../../src/channels/feishu/feishu-adapter.js';
 import {
+  expandMergeForwardItems,
   extractInteractiveCardContent,
   formatMergeForwardItems,
+  isLegacyCardDowngradeStubText,
   parseFeishuInboundContent,
 } from '../../src/channels/feishu/feishu-message-utils.js';
 
@@ -157,15 +159,118 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
     expect(formatted).toContain('- [ou_bob] [图片]');
   });
 
+  it('extracts post files arrays (skipping folders), content_v2, and inline file tags', () => {
+    const parsed = parseFeishuInboundContent(
+      'post',
+      JSON.stringify({
+        zh_cn: {
+          title: '发布附件',
+          content_v2: [
+            [
+              { tag: 'text', text: '请查收：' },
+              { tag: 'file', file_key: 'file_inline_1', file_name: 'changelog.md' },
+            ],
+          ],
+          files: [
+            { file_key: 'file_arr_1', file_name: 'report.pdf', is_folder: false },
+            { file_key: 'folder_1', file_name: '归档目录', is_folder: true },
+          ],
+        },
+        files: [{ file_key: 'file_top_1', file_name: 'extra.txt' }],
+      }),
+    );
+
+    expect(parsed.text).toContain('发布附件');
+    expect(parsed.text).toContain('请查收：');
+    expect(parsed.text).toContain('[文件夹: 归档目录]');
+    expect(parsed.files).toEqual([
+      { fileKey: 'file_inline_1', fileName: 'changelog.md', mediaKind: 'file' },
+      { fileKey: 'file_arr_1', fileName: 'report.pdf', mediaKind: 'file' },
+      { fileKey: 'file_top_1', fileName: 'extra.txt', mediaKind: 'file' },
+    ]);
+  });
+
+  it('extracts raw_card_content (json_card) AST and detects legacy downgrade stubs', () => {
+    const rawCard = extractInteractiveCardContent({
+      json_card: JSON.stringify({
+        header: { property: { title: { content: '发布检查' }, subtitle: { content: 'v0.1.6' } } },
+        body: {
+          tag: 'column_set',
+          elements: [
+            {
+              tag: 'markdown',
+              property: {
+                elements: [
+                  { tag: 'text', property: { content: '状态: ' } },
+                  { tag: 'a', property: { text: '详情', href: 'https://example.com/1' } },
+                ],
+              },
+            },
+            {
+              tag: 'table',
+              columns: [{ name: 'step', display_name: '步骤' }],
+              rows: [{ step: 'typecheck' }],
+            },
+          ],
+        },
+      }),
+    });
+
+    expect(rawCard).toContain('发布检查');
+    expect(rawCard).toContain('v0.1.6');
+    expect(rawCard).toContain('状态: [详情](https://example.com/1)');
+    expect(rawCard).toContain('| 步骤 |');
+    expect(rawCard).toContain('| typecheck |');
+
+    const stub = parseFeishuInboundContent(
+      'interactive',
+      JSON.stringify({
+        title: null,
+        elements: [
+          [{ tag: 'img', image_key: 'img_stub' }],
+          [{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }],
+        ],
+      }),
+    );
+    expect(stub.isCardDowngradeStub).toBe(true);
+    expect(isLegacyCardDowngradeStubText(stub.text)).toBe(true);
+  });
+
+  it('expands merge_forward sub-messages with capped media extraction', () => {
+    const subItems = Array.from({ length: 12 }, (_, idx) => ({
+      message_id: `om_sub_img_${idx}`,
+      msg_type: 'image',
+      sender: { id: 'ou_x' },
+      body: { content: JSON.stringify({ image_key: `img_cap_${idx}` }) },
+    }));
+    const expanded = expandMergeForwardItems(
+      [{ message_id: 'om_root_cap', msg_type: 'merge_forward', body: { content: '{}' } }, ...subItems],
+      'om_root_cap',
+    );
+    expect(expanded.imageKeys).toHaveLength(10);
+    expect(expanded.omittedMedia).toBe(2);
+  });
+
   it('downloads quoted images via parentId, parses quoted interactive cards, and expands merge_forward in FeishuChannelAdapter', async () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-bot-adapter-media-'));
     try {
       const resourceCalls: Array<{ messageId: string; fileKey: string; type: string }> = [];
+      const messageGetCalls: Array<{ messageId: string; cardMsgContentType?: string }> = [];
       const fakeClient = {
         im: {
           v1: {
             message: {
-              get: async ({ path }: { path: { message_id: string } }) => {
+              get: async ({
+                path,
+                params,
+              }: {
+                path: { message_id: string };
+                params?: { card_msg_content_type?: string };
+              }) => {
+                messageGetCalls.push({
+                  messageId: path.message_id,
+                  cardMsgContentType: params?.card_msg_content_type,
+                });
                 if (path.message_id === 'om_parent_img') {
                   return {
                     data: {
@@ -199,6 +304,30 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
                     },
                   };
                 }
+                if (path.message_id === 'om_card_stub') {
+                  return {
+                    data: {
+                      items: [
+                        {
+                          message_id: 'om_card_stub',
+                          msg_type: 'card',
+                          sender: { id: 'ou_user1', sender_type: 'user' },
+                          body: {
+                            content: JSON.stringify({
+                              json_card: JSON.stringify({
+                                header: { property: { title: { content: '真实 Card 2.0 标题' } } },
+                                body: {
+                                  tag: 'markdown',
+                                  property: { elements: [{ tag: 'text', property: { content: '补拉成功' } }] },
+                                },
+                              }),
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                  };
+                }
                 if (path.message_id === 'om_mf_msg') {
                   return {
                     data: {
@@ -209,6 +338,12 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
                           msg_type: 'text',
                           sender: { id: 'ou_1' },
                           body: { content: JSON.stringify({ text: '历史报错日志' }) },
+                        },
+                        {
+                          message_id: 'om_mf_2',
+                          msg_type: 'image',
+                          sender: { id: 'ou_2' },
+                          body: { content: JSON.stringify({ image_key: 'img_mf_child' }) },
                         },
                       ],
                     },
@@ -304,7 +439,7 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
       expect(quotedCardInbound?.quote?.text).toContain('服务运行正常');
       expect(resourceCalls.length).toBe(prevCalls);
 
-      // 3. Merge-forward inbound message expands sub-messages
+      // 3. Merge-forward inbound message expands sub-messages and downloads child media via root message_id
       const mfInbound = await adapter.normalizeInboundMessage({
         header: { event_id: 'evt_3' },
         sender: { sender_type: 'user', sender_id: { open_id: 'ou_user1' } },
@@ -318,6 +453,50 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
       });
       expect(mfInbound?.text).toContain('[合并转发消息]');
       expect(mfInbound?.text).toContain('- [ou_1] 历史报错日志');
+      expect(mfInbound?.text).toContain('- [ou_2] [图片]');
+      expect(mfInbound?.attachments).toHaveLength(1);
+      expect(mfInbound?.attachments[0]).toMatchObject({
+        kind: 'image',
+        fileName: 'img_mf_child.png',
+        mimeType: 'image/png',
+        source: 'message',
+      });
+      expect(resourceCalls).toContainEqual({
+        messageId: 'om_mf_msg',
+        fileKey: 'img_mf_child',
+        type: 'image',
+      });
+
+      // 4. Standalone Card 2.0 downgrade stub backfills via user_card_content, and quoted merge_forward downloads via parentId
+      const stubInbound = await adapter.normalizeInboundMessage({
+        header: { event_id: 'evt_4' },
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_user1' } },
+        message: {
+          message_id: 'om_card_stub',
+          parent_id: 'om_mf_msg',
+          chat_id: 'oc_1',
+          chat_type: 'p2p',
+          message_type: 'interactive',
+          content: JSON.stringify({
+            title: null,
+            elements: [
+              [{ tag: 'img', image_key: 'img_stub' }],
+              [{ tag: 'text', text: '请升级至最新版本客户端，以查看内容' }],
+            ],
+          }),
+        },
+      });
+      expect(stubInbound?.text).toContain('真实 Card 2.0 标题');
+      expect(stubInbound?.text).toContain('补拉成功');
+      expect(stubInbound?.quote?.text).toContain('历史报错日志');
+      expect(stubInbound?.attachments).toContainEqual(
+        expect.objectContaining({
+          kind: 'image',
+          fileName: 'img_mf_child.png',
+          source: 'quote',
+        }),
+      );
+      expect(messageGetCalls.every((c) => c.cardMsgContentType === 'user_card_content')).toBe(true);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
