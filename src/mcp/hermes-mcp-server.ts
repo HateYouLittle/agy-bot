@@ -243,7 +243,7 @@ export function createHermesMcpServer(botId: string, customHome?: string): McpSe
         notifyChatKey: chatKey,
         store,
       });
-      if (!res.autoApplied) {
+      if (!res.autoApplied && res.proposal) {
         await notifyControlPlane('/api/v1/internal/notify-proposal', {
           botId,
           proposalId: res.proposal.id,
@@ -274,7 +274,7 @@ export function createHermesMcpServer(botId: string, customHome?: string): McpSe
         notifyChatKey: chatKey,
         store,
       });
-      if (!res.autoApplied) {
+      if (!res.autoApplied && res.proposal) {
         await notifyControlPlane('/api/v1/internal/notify-proposal', {
           botId,
           proposalId: res.proposal.id,
@@ -305,7 +305,7 @@ export function createHermesMcpServer(botId: string, customHome?: string): McpSe
         notifyChatKey: chatKey,
         store,
       });
-      if (!res.autoApplied) {
+      if (!res.autoApplied && res.proposal) {
         await notifyControlPlane('/api/v1/internal/notify-proposal', {
           botId,
           proposalId: res.proposal.id,

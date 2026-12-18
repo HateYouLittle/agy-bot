@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
@@ -44,6 +44,91 @@ export function computeSimpleDiff(oldText: string, newText: string, fileLabel: s
   return out.join('\n');
 }
 
+const ENGLISH_STOPWORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'this',
+  'that',
+  'from',
+  'into',
+  'when',
+  'must',
+  'should',
+  'will',
+  'have',
+  'has',
+  'not',
+  'are',
+  'was',
+  'were',
+  'use',
+  'using',
+]);
+
+/**
+ * Extracts mixed CJK character bigrams and normalized ASCII word tokens for cross-slug
+ * duplicate detection on proposals and existing rules.
+ */
+export function extractProposalFeatureTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const lowered = text.toLowerCase();
+
+  for (const m of lowered.matchAll(/[a-z0-9_]{2,}/g)) {
+    const tok = m[0];
+    if (!ENGLISH_STOPWORDS.has(tok)) {
+      tokens.add(tok);
+    }
+  }
+
+  for (const seg of text.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+    const chars = seg[0];
+    for (let i = 0; i < chars.length - 1; i += 1) {
+      tokens.add(chars.slice(i, i + 2));
+    }
+  }
+
+  return tokens;
+}
+
+export function computeProposalSimilarity(a: string, b: string): {
+  dice: number;
+  containment: number;
+  minSize: number;
+} {
+  const ta = extractProposalFeatureTokens(a);
+  const tb = extractProposalFeatureTokens(b);
+  const minSize = Math.min(ta.size, tb.size);
+  if (minSize === 0) {
+    return { dice: 0, containment: 0, minSize: 0 };
+  }
+  let inter = 0;
+  const [smaller, larger] = ta.size <= tb.size ? [ta, tb] : [tb, ta];
+  for (const tok of smaller) {
+    if (larger.has(tok)) inter += 1;
+  }
+  return {
+    dice: (2 * inter) / (ta.size + tb.size),
+    containment: inter / minSize,
+    minSize,
+  };
+}
+
+export function isNearDuplicateText(a: string, b: string): boolean {
+  const { dice, containment, minSize } = computeProposalSimilarity(a, b);
+  return dice >= 0.42 || (minSize >= 10 && containment >= 0.58);
+}
+
+const RECENT_PROPOSAL_DEDUP_WINDOW_MS = 14 * 24 * 60 * 60_000;
+
+export interface CreateProposalResult {
+  proposal: EvolutionProposalRecord | null;
+  autoApplied: boolean;
+  skipped?: boolean;
+  skipReason?: string;
+}
+
 export class ProposalManager {
   constructor(private readonly customHome?: string) {}
 
@@ -71,6 +156,80 @@ export class ProposalManager {
     };
   }
 
+  findDuplicateReason(input: {
+    botId: string;
+    targetType: 'skill_create' | 'skill_patch' | 'rule_update';
+    targetName: string;
+    rationale: string;
+    fullContent: string;
+    store: BotSqliteStore;
+    nowMs?: number;
+  }): string | null {
+    const nowMs = input.nowMs ?? Date.now();
+    const { safeName, absPath } = this.resolveTargetPath(
+      input.botId,
+      input.targetType,
+      input.targetName,
+    );
+
+    const existingContent = existsSync(absPath) ? readFileSync(absPath, 'utf8') : '';
+    if (existingContent && existingContent.trim() === input.fullContent.trim()) {
+      return `unchanged: target "${safeName}" already has identical content`;
+    }
+
+    const candidateText = `${input.rationale}\n${input.fullContent}`;
+    const isSameCategory = (t: EvolutionProposalRecord['targetType']) =>
+      input.targetType === 'rule_update' ? t === 'rule_update' : t !== 'rule_update';
+
+    const recentProposals = input.store.listProposals().slice(0, 30);
+    for (const prev of recentProposals) {
+      if (!isSameCategory(prev.targetType)) continue;
+
+      if (prev.status === 'pending' && prev.targetName === safeName) {
+        return `duplicate_pending: pending proposal "${prev.id}" already targets "${safeName}"`;
+      }
+
+      const prevText = `${prev.rationale}\n${prev.fullContent}`;
+      const similar = isNearDuplicateText(candidateText, prevText);
+
+      if (prev.status === 'pending' && similar) {
+        return `duplicate_pending_similar: overlaps with pending proposal "${prev.id}" (${prev.targetName})`;
+      }
+
+      const ageMs = nowMs - prev.createdAt;
+      if (ageMs <= RECENT_PROPOSAL_DEDUP_WINDOW_MS) {
+        if (prev.status === 'rejected' && (prev.targetName === safeName || similar)) {
+          return `recently_rejected: similar proposal "${prev.id}" (${prev.targetName}) was recently rejected`;
+        }
+        if (prev.status === 'applied' && prev.targetName !== safeName && similar) {
+          return `duplicate_recent_applied: already covered by recently applied "${prev.targetName}" (${prev.id})`;
+        }
+      }
+    }
+
+    // For rule updates, also check against existing rule files on disk under different slugs
+    if (input.targetType === 'rule_update') {
+      const paths = getBotPaths(input.botId, this.customHome);
+      if (existsSync(paths.rulesDir)) {
+        for (const entry of readdirSync(paths.rulesDir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+          const existingRuleName = entry.name.replace(/\.md$/i, '');
+          if (existingRuleName === safeName) continue;
+          try {
+            const existingRuleText = readFileSync(join(paths.rulesDir, entry.name), 'utf8');
+            if (isNearDuplicateText(input.fullContent, existingRuleText)) {
+              return `duplicate_existing_rule: already covered by existing rule "${existingRuleName}.md"`;
+            }
+          } catch {
+            // ignore unreadable rule file
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
   createOrApplyProposal(input: {
     botId: string;
     targetType: 'skill_create' | 'skill_patch' | 'rule_update';
@@ -79,7 +238,8 @@ export class ProposalManager {
     fullContent: string;
     notifyChatKey?: string | null;
     store?: BotSqliteStore;
-  }): { proposal: EvolutionProposalRecord; autoApplied: boolean } {
+    skipIfDuplicate?: boolean;
+  }): CreateProposalResult {
     const bot = new BotRegistry(this.customHome).getBot(input.botId);
     const { safeName, absPath, relPath } = this.resolveTargetPath(
       input.botId,
@@ -93,6 +253,25 @@ export class ProposalManager {
     const ownStore = !input.store;
     const store = input.store ?? BotSqliteStore.forBot(input.botId, this.customHome);
     try {
+      if (input.skipIfDuplicate !== false) {
+        const dupReason = this.findDuplicateReason({
+          botId: input.botId,
+          targetType: input.targetType,
+          targetName: safeName,
+          rationale: input.rationale,
+          fullContent: input.fullContent,
+          store,
+        });
+        if (dupReason) {
+          return {
+            proposal: null,
+            autoApplied: false,
+            skipped: true,
+            skipReason: dupReason,
+          };
+        }
+      }
+
       const proposal = store.insertProposal({
         targetType: input.targetType,
         targetName: safeName,

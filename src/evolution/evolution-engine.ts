@@ -1,4 +1,5 @@
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { getBotPaths } from '../config/paths.js';
 import type { BotConfig } from '../config/schema.js';
@@ -29,9 +30,22 @@ export interface BuildReflectionPromptParams {
   botId: string;
   configuredLanguage?: string;
   existingSkills: string[];
+  existingRules?: Array<{ name: string; preview: string }>;
+  recentProposals?: Array<{
+    status: string;
+    targetType: string;
+    targetName: string;
+    rationale: string;
+  }>;
+  lastReflectedMessageId?: number;
   userMd: string;
   memoryMd: string;
-  recentMessages: Array<{ role: string; content: string; toolSummaryJson?: string | null }>;
+  recentMessages: Array<{
+    id?: number;
+    role: string;
+    content: string;
+    toolSummaryJson?: string | null;
+  }>;
 }
 
 /**
@@ -87,23 +101,53 @@ export function buildLanguageInstruction(
 }
 
 export function buildReflectionPrompt(params: BuildReflectionPromptParams): string {
+  const watermark = params.lastReflectedMessageId ?? 0;
   const transcriptText = params.recentMessages
-    .map(
-      (m) =>
-        `[${m.role}]${m.toolSummaryJson ? ` (tools: ${m.toolSummaryJson})` : ''}: ${m.content.slice(0, 800)}`,
-    )
+    .map((m) => {
+      const marker =
+        watermark > 0 && typeof m.id === 'number'
+          ? m.id > watermark
+            ? '[NEW] '
+            : '[ALREADY_REFLECTED] '
+          : '';
+      return `${marker}[${m.role}]${m.toolSummaryJson ? ` (tools: ${m.toolSummaryJson})` : ''}: ${m.content.slice(0, 800)}`;
+    })
     .join('\n\n');
 
   const languageRule = buildLanguageInstruction(params.configuredLanguage, params.recentMessages);
+  const rulesBlock =
+    params.existingRules && params.existingRules.length > 0
+      ? params.existingRules.map((r) => `- ${r.name}: ${r.preview}`).join('\n')
+      : 'none';
+  const proposalsBlock =
+    params.recentProposals && params.recentProposals.length > 0
+      ? params.recentProposals
+          .map(
+            (p) =>
+              `- [${p.status}] ${p.targetType}:${p.targetName} — ${p.rationale.slice(0, 140)}`,
+          )
+          .join('\n')
+      : 'none';
 
   return `You are the offline self-evolution & memory consolidation engine for bot "${params.botName}" (${params.botId}).
 Analyze the recent conversation transcript and current MEMORY.md / USER.md, then output strictly valid JSON matching the schema.
 
 Guidelines:
 1. Only extract durable, high-signal facts into memory_ops and user_profile_ops (avoid transient chatter).
-2. Propose a new skill (skill_proposals) or rule (rule_proposals) ONLY if a genuinely reusable multi-step workflow or important lesson/pitfall was discovered. Otherwise leave those arrays empty.
-3. ${languageRule}
-4. Existing private skills: ${params.existingSkills.join(', ') || 'none'}.
+2. Propose a new skill (skill_proposals) or rule (rule_proposals) ONLY if a genuinely reusable multi-step workflow or important lesson/pitfall was newly discovered in [NEW] messages (or when no watermark markers are present). Otherwise leave those arrays empty.
+3. STRICT ANTI-DUPLICATION:
+   - Do NOT create a new rule/skill under a different slug for a lesson already covered by Existing Rules, Existing Private Skills, or Recent Proposals below.
+   - If an existing rule truly needs a concrete refinement, reuse its EXACT existing name; otherwise emit NOTHING.
+   - NEVER re-propose something that is already [pending] or was [rejected] by the user.
+   - Treat [ALREADY_REFLECTED] messages strictly as background context — do NOT re-extract proposals from them.
+4. ${languageRule}
+5. Existing private skills: ${params.existingSkills.join(', ') || 'none'}.
+
+Existing Rules (.agents/rules/):
+${rulesBlock}
+
+Recent Proposals (pending / applied / rejected):
+${proposalsBlock}
 
 Current USER.md:
 ${params.userMd.slice(0, 2500)}
@@ -182,18 +226,52 @@ export class EvolutionEngine {
         return '暂无近期对话轨迹可供反思。';
       }
 
+      const lastReflectedRaw = store.getKv('last_reflected_message_id');
+      const lastReflectedMessageId = lastReflectedRaw ? Number(lastReflectedRaw) || 0 : 0;
+      const latestMessageId = recentMsgs[recentMsgs.length - 1]?.id ?? 0;
+
       const paths = getBotPaths(botId, this.options.customHome);
       const existingSkills = existsSync(paths.skillsDir)
         ? readdirSync(paths.skillsDir, { withFileTypes: true })
             .filter((d) => d.isDirectory())
             .map((d) => d.name)
         : [];
+      const existingRules = existsSync(paths.rulesDir)
+        ? readdirSync(paths.rulesDir, { withFileTypes: true })
+            .filter((d) => d.isFile() && d.name.endsWith('.md'))
+            .slice(0, 25)
+            .map((d) => {
+              const name = d.name.replace(/\.md$/i, '');
+              let preview = '';
+              try {
+                preview = readFileSync(join(paths.rulesDir, d.name), 'utf8')
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .slice(0, 140);
+              } catch {
+                preview = '';
+              }
+              return { name, preview };
+            })
+        : [];
+      const recentProposals = store
+        .listProposals()
+        .slice(0, 15)
+        .map((p) => ({
+          status: p.status,
+          targetType: p.targetType,
+          targetName: p.targetName,
+          rationale: p.rationale,
+        }));
 
       const prompt = buildReflectionPrompt({
         botName: bot.name,
         botId: bot.id,
         configuredLanguage: bot.evolution.language,
         existingSkills,
+        existingRules,
+        recentProposals,
+        lastReflectedMessageId,
         userMd: user,
         memoryMd: memory,
         recentMessages: recentMsgs,
@@ -209,7 +287,11 @@ export class EvolutionEngine {
       });
 
       const parsed = ReflectionOutputSchema.parse(result.structured_output ?? {});
-      return await this.applyReflectionOutput(botId, parsed, notifyTarget);
+      const summary = await this.applyReflectionOutput(botId, parsed, notifyTarget);
+      if (latestMessageId > lastReflectedMessageId) {
+        store.setKv('last_reflected_message_id', String(latestMessageId));
+      }
+      return summary;
     } finally {
       this.inFlight.delete(botId);
     }
@@ -263,38 +345,46 @@ export class EvolutionEngine {
     }
 
     const createdProposals: Array<{ proposal: EvolutionProposalRecord; autoApplied: boolean }> = [];
+    let skippedDuplicates = 0;
     if (bot.evolution.skillGovernance !== 'manual') {
       for (const sp of output.skill_proposals) {
         const content = sp.content.trimStart().startsWith('---')
           ? sp.content
           : `---\nname: ${sp.name}\ndescription: ${sp.description || sp.rationale}\n---\n\n${sp.content}\n`;
-        createdProposals.push(
-          this.proposalManager.createOrApplyProposal({
-            botId,
-            targetType: sp.action === 'patch' ? 'skill_patch' : 'skill_create',
-            targetName: sp.name,
-            rationale: sp.rationale,
-            fullContent: content,
-            notifyChatKey: notifyTarget?.chatKey ?? null,
-            store,
-          }),
-        );
+        const res = this.proposalManager.createOrApplyProposal({
+          botId,
+          targetType: sp.action === 'patch' ? 'skill_patch' : 'skill_create',
+          targetName: sp.name,
+          rationale: sp.rationale,
+          fullContent: content,
+          notifyChatKey: notifyTarget?.chatKey ?? null,
+          store,
+        });
+        if (res.proposal) {
+          createdProposals.push({ proposal: res.proposal, autoApplied: res.autoApplied });
+        } else if (res.skipped) {
+          skippedDuplicates += 1;
+        }
       }
 
       for (const rp of output.rule_proposals) {
-        createdProposals.push(
-          this.proposalManager.createOrApplyProposal({
-            botId,
-            targetType: 'rule_update',
-            targetName: rp.name,
-            rationale: rp.rationale,
-            fullContent: rp.content,
-            notifyChatKey: notifyTarget?.chatKey ?? null,
-            store,
-          }),
-        );
+        const res = this.proposalManager.createOrApplyProposal({
+          botId,
+          targetType: 'rule_update',
+          targetName: rp.name,
+          rationale: rp.rationale,
+          fullContent: rp.content,
+          notifyChatKey: notifyTarget?.chatKey ?? null,
+          store,
+        });
+        if (res.proposal) {
+          createdProposals.push({ proposal: res.proposal, autoApplied: res.autoApplied });
+        } else if (res.skipped) {
+          skippedDuplicates += 1;
+        }
       }
     }
+    void skippedDuplicates;
 
     // Dispatch approval cards or auto-applied notices
     for (const item of createdProposals) {

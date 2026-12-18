@@ -380,4 +380,122 @@ describe('Self-Evolution Engine & Governance', () => {
       sessionStore.closeAll();
     }
   });
+
+  it('deduplicates repeated rule proposals across different slugs and passes rules/watermark to reflection prompt', async () => {
+    const home = makeTempHome();
+    new BotRegistry(home).createBot({ id: 'dedup-bot', skillGovernance: 'approval' });
+    const sessionStore = new SessionStore(home);
+    const channelManager = new ChannelManager();
+    const pm = new ProposalManager(home);
+
+    try {
+      const store = sessionStore.getStore('dedup-bot');
+
+      // 1. First rule proposal succeeds
+      const first = pm.createOrApplyProposal({
+        botId: 'dedup-bot',
+        targetType: 'rule_update',
+        targetName: 'agy-bot-self-restart-delay',
+        rationale: '在对话中安排 8 秒延迟重启 agy-bot.service 导致飞书流式回复卡片未吐完即被中断。',
+        fullContent:
+          '需要重启 agy-bot.service 加载新版本时，若当前仍在通过飞书流式回复用户，禁止使用过短延迟（如 8s），应至少预留 25 秒延迟缓冲再重启。',
+        store,
+      });
+      expect(first.skipped).toBeUndefined();
+      expect(first.proposal).not.toBeNull();
+
+      // 2. Near-duplicate under a different slug while still pending -> blocked
+      const secondPending = pm.createOrApplyProposal({
+        botId: 'dedup-bot',
+        targetType: 'rule_update',
+        targetName: 'graceful_self_restart_delay',
+        rationale: '回复末尾仅预留 8 秒延迟重启 agy-bot.service，导致飞书流式卡片尚未吐完即被中断。',
+        fullContent:
+          '在飞书流式回复未结束前重启 agy-bot.service，禁止使用 8 秒等过短延迟，必须至少预留 25 秒延迟缓冲确保完整送达后再重启。',
+        store,
+      });
+      expect(secondPending.skipped).toBe(true);
+      expect(secondPending.proposal).toBeNull();
+      expect(secondPending.skipReason).toContain('duplicate_pending');
+
+      // 3. Approve first proposal -> third variant under yet another slug is still blocked
+      pm.applyProposal('dedup-bot', first.proposal!.id, store);
+      const thirdAfterApplied = pm.createOrApplyProposal({
+        botId: 'dedup-bot',
+        targetType: 'rule_update',
+        targetName: 'agy-bot-deferred-restart',
+        rationale: '在飞书流式回复未结束前使用 8 秒延迟重启 agy-bot.service 会导致卡片输出被截断，提高到 25 秒可完整送达。',
+        fullContent:
+          '需要重启 agy-bot.service 加载新版本时，若当前仍在通过飞书等流式渠道回复用户，禁止立即重启或使用 8s 延迟，应使用至少 25 秒延迟确保回复送达。',
+        store,
+      });
+      expect(thirdAfterApplied.skipped).toBe(true);
+      expect(thirdAfterApplied.proposal).toBeNull();
+
+      // 4. Completely unrelated rule is NOT blocked
+      const unrelated = pm.createOrApplyProposal({
+        botId: 'dedup-bot',
+        targetType: 'rule_update',
+        targetName: 'sql-migration-safety',
+        rationale: '修改数据库表结构时应先检查列是否已存在再执行 ALTER TABLE。',
+        fullContent: '执行 SQLite schema 变更时必须先查 PRAGMA table_info，避免重复 ADD COLUMN 报错。',
+        store,
+      });
+      expect(unrelated.skipped).toBeUndefined();
+      expect(unrelated.proposal).not.toBeNull();
+
+      // 5. Rejecting a proposal blocks re-proposing the same idea
+      pm.rejectProposal('dedup-bot', unrelated.proposal!.id, store);
+      const retryRejected = pm.createOrApplyProposal({
+        botId: 'dedup-bot',
+        targetType: 'rule_update',
+        targetName: 'sqlite-alter-guard',
+        rationale: '修改数据库表结构时应先检查列是否已存在再执行 ALTER TABLE。',
+        fullContent: '执行 SQLite schema 变更时必须先查 PRAGMA table_info，避免重复 ADD COLUMN 报错。',
+        store,
+      });
+      expect(retryRejected.skipped).toBe(true);
+      expect(retryRejected.skipReason).toContain('recently_rejected');
+
+      // 6. Reflection prompt includes existingRules, recentProposals, and [ALREADY_REFLECTED]/[NEW] markers
+      store.appendMessage({ sessionId: 'sess_1', role: 'user', content: '旧消息内容' });
+      store.appendMessage({ sessionId: 'sess_1', role: 'assistant', content: '旧回复内容' });
+      const capturedPrompts: string[] = [];
+      const engine = new EvolutionEngine({
+        customHome: home,
+        sessionStore,
+        channelManager,
+        runHeadless: async (opts) => {
+          capturedPrompts.push(opts.prompt);
+          return {
+            conversation_id: 'c1',
+            status: 'SUCCESS',
+            response: '{}',
+            structured_output: {
+              summary: 'ok',
+              memory_ops: [],
+              user_profile_ops: [],
+              skill_proposals: [],
+              rule_proposals: [],
+            },
+          };
+        },
+      });
+      try {
+        await engine.runReflection('dedup-bot');
+        expect(capturedPrompts[0]).toContain('agy-bot-self-restart-delay');
+        expect(capturedPrompts[0]).toContain('Recent Proposals');
+        expect(Number(store.getKv('last_reflected_message_id'))).toBeGreaterThan(0);
+
+        store.appendMessage({ sessionId: 'sess_1', role: 'user', content: '新消息内容' });
+        await engine.runReflection('dedup-bot');
+        expect(capturedPrompts[1]).toContain('[ALREADY_REFLECTED]');
+        expect(capturedPrompts[1]).toContain('[NEW]');
+      } finally {
+        engine.stop();
+      }
+    } finally {
+      sessionStore.closeAll();
+    }
+  });
 });

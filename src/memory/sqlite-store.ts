@@ -291,6 +291,12 @@ export class BotSqliteStore {
         last_used_at INTEGER NOT NULL,
         last_session_id TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS kv_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
     this.ensureColumn('cron_jobs', 'preflight_cmd', 'TEXT');
     this.ensureColumn('cron_jobs', 'silent_token', 'TEXT');
@@ -1064,5 +1070,26 @@ export class BotSqliteStore {
       lastUsedAt: Number(row.last_used_at),
       lastSessionId: row.last_session_id ? String(row.last_session_id) : null,
     }));
+  }
+
+  // ── Generic Key-Value State (e.g. reflection cursor) ─────────────────────
+
+  getKv(key: string): string | null {
+    const row = this.db
+      .prepare('SELECT value FROM kv_state WHERE key = ?')
+      .get(key) as { value?: unknown } | undefined;
+    return row && typeof row.value === 'string' ? row.value : null;
+  }
+
+  setKv(key: string, value: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO kv_state (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at`,
+      )
+      .run(key, value, Date.now());
   }
 }
