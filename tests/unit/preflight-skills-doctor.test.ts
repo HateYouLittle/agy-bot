@@ -201,8 +201,8 @@ describe('Skill Usage Telemetry & /skills audit', () => {
     expect(
       detectSkillNamesFromToolEvent(
         {
-          Path: '/home/ubuntu/.agy-bot/bots/agy-main/workspace/.agents/skills/opencode-worker/SKILL.md',
-          CommandLine: 'bash /home/ubuntu/.agy-bot/shared/skills/deploy-helper/scripts/run.sh',
+          Path: '/home/user/.agy-bot/bots/demo-bot/workspace/.agents/skills/opencode-worker/SKILL.md',
+          CommandLine: 'bash /home/user/.agy-bot/shared/skills/deploy-helper/scripts/run.sh',
         },
         [{ path: '/x/.agents/skills/opencode-worker/references/guide.md' }],
       ).sort(),

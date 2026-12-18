@@ -6,8 +6,9 @@
 
 Native `agy acp` · Isolated Multi-Bot Workspaces · Feishu Card 2.0 + Live CoT · Weixin Long-Polling · Hermes-Style Memory & Self-Evolution · Native Cron & Quota Alerts
 
-**English** | [简体中文](./README.zh-CN.md) | [Deployment Guide](./docs/DEPLOYMENT.md) | [Security & Permissions](./docs/SECURITY_AND_PERMISSIONS.md)
+**English** | [简体中文](./README.zh-CN.md) | [Deployment Guide](./docs/DEPLOYMENT.md) | [Security & Permissions](./docs/SECURITY_AND_PERMISSIONS.md) | [Contributing](./CONTRIBUTING.md)
 
+[![CI](https://github.com/HateYouLittle/agy-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/HateYouLittle/agy-bot/actions/workflows/ci.yml)
 [![Node.js >=22.13](https://img.shields.io/badge/node.js-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-ESM-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)

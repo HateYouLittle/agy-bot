@@ -6,8 +6,9 @@
 
 原生 `agy acp` · 多 Bot 强隔离 · 飞书 Card 2.0 + 实时 CoT · 微信免公网长轮询 · 类 Hermes 记忆与自进化 · 原生 Cron & 额度预警
 
-[English](./README.md) | **简体中文** | [部署与运维指南](./docs/DEPLOYMENT.md) | [安全与权限边界](./docs/SECURITY_AND_PERMISSIONS.md)
+[English](./README.md) | **简体中文** | [部署与运维指南](./docs/DEPLOYMENT.md) | [安全与权限边界](./docs/SECURITY_AND_PERMISSIONS.md) | [贡献指南](./CONTRIBUTING.md)
 
+[![CI](https://github.com/HateYouLittle/agy-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/HateYouLittle/agy-bot/actions/workflows/ci.yml)
 [![Node.js >=22.13](https://img.shields.io/badge/node.js-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-ESM-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
