@@ -10,6 +10,42 @@ import type { FeishuProgressReporter } from './feishu-progress.js';
 export const STREAM_ELEMENT_ID = 'stream_md';
 export const MAX_STREAM_CHARS = 28_000;
 const CARD_OPERATION_TIMEOUT_MS = 15_000;
+export const ERR_STREAM_TIMEOUT_CLOSED = 200850;
+export const ERR_CARD_STREAMING_CLOSED = 300309;
+export const ERR_SEQUENCE_CONFLICT = 300317;
+
+export function extractFeishuErrorInfo(input: unknown): { code?: number; msg: string } {
+  if (!input || typeof input !== 'object') {
+    return { msg: String(input ?? '') };
+  }
+  const obj = input as Record<string, unknown>;
+  const respData =
+    obj.response && typeof obj.response === 'object'
+      ? ((obj.response as Record<string, unknown>).data as Record<string, unknown> | undefined)
+      : undefined;
+  const rawCode = obj.code ?? respData?.code;
+  const code = typeof rawCode === 'number' ? rawCode : Number(rawCode);
+  const rawMsg =
+    (typeof obj.msg === 'string' && obj.msg) ||
+    (typeof respData?.msg === 'string' && respData.msg) ||
+    (typeof obj.message === 'string' && obj.message) ||
+    '';
+  return {
+    code: Number.isFinite(code) ? code : undefined,
+    msg: rawMsg,
+  };
+}
+
+export function isStreamingModeClosedError(input: unknown): boolean {
+  const { code, msg } = extractFeishuErrorInfo(input);
+  if (code === ERR_STREAM_TIMEOUT_CLOSED) return true;
+  return msg.toLowerCase().includes('streaming mode is closed');
+}
+
+function isSequenceConflictError(input: unknown): boolean {
+  const { code } = extractFeishuErrorInfo(input);
+  return code === ERR_SEQUENCE_CONFLICT;
+}
 
 export function streamTextPrefix(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -63,6 +99,7 @@ function buildStreamingCardJson(initialText: string) {
   return {
     schema: '2.0',
     config: {
+      update_multi: true,
       streaming_mode: true,
       summary: { content: summaryOf(initialText) || '正在生成…' },
       streaming_config: {
@@ -130,6 +167,7 @@ interface CardInstance {
   messageId: string;
   content: string;
   sequence: number;
+  streamingClosedByServer: boolean;
 }
 
 export interface FeishuStreamDeps {
@@ -421,47 +459,167 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     });
   }
 
-  private async updateCardContent(card: CardInstance, content: string): Promise<void> {
-    if (content === card.content) return;
-    const seq = ++card.sequence;
-    const resp = await withTimeout(
-      this.client.cardkit.v1.cardElement.content({
+  private async callCardKitWithSequenceRetry<T extends { code?: number; msg?: string }>(
+    card: CardInstance,
+    op: string,
+    fn: (seq: number) => Promise<T>,
+  ): Promise<T> {
+    let attempt = 0;
+    while (true) {
+      const seq = ++card.sequence;
+      try {
+        const resp = await withTimeout(fn(seq), CARD_OPERATION_TIMEOUT_MS, op, this.signal);
+        if (resp?.code && resp.code !== 0) {
+          if (attempt === 0 && isSequenceConflictError(resp)) {
+            card.sequence += 10;
+            attempt += 1;
+            continue;
+          }
+          return resp;
+        }
+        return resp;
+      } catch (err) {
+        if (attempt === 0 && isSequenceConflictError(err)) {
+          card.sequence += 10;
+          attempt += 1;
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  private async patchCardElementContent(card: CardInstance, content: string): Promise<void> {
+    const resp = await this.callCardKitWithSequenceRetry(card, 'cardElement.patch', (seq) =>
+      this.client.cardkit.v1.cardElement.patch({
         path: { card_id: card.cardId, element_id: STREAM_ELEMENT_ID },
         data: {
-          content,
+          partial_element: JSON.stringify({ content }),
           sequence: seq,
-          uuid: `content_${card.cardId}_${seq}`,
+          uuid: `patch_${card.cardId}_${seq}`,
         },
       }),
-      CARD_OPERATION_TIMEOUT_MS,
-      'cardElement.content',
-      this.signal,
     );
-    assertFeishuOk('cardElement.content', resp);
+    assertFeishuOk('cardElement.patch', resp);
     card.content = content;
   }
 
+  private async tryReopenStreamingMode(card: CardInstance): Promise<boolean> {
+    try {
+      const resp = await this.callCardKitWithSequenceRetry(card, 'card.settings(reopen)', (seq) =>
+        this.client.cardkit.v1.card.settings({
+          path: { card_id: card.cardId },
+          data: {
+            settings: JSON.stringify({
+              config: {
+                update_multi: true,
+                streaming_mode: true,
+              },
+            }),
+            sequence: seq,
+            uuid: `reopen_${card.cardId}_${seq}`,
+          },
+        }),
+      );
+      return !resp?.code || resp.code === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private async updateCardContent(card: CardInstance, content: string): Promise<void> {
+    if (content === card.content) return;
+
+    if (card.streamingClosedByServer) {
+      await this.patchCardElementContent(card, content);
+      return;
+    }
+
+    const sendStreamContent = () =>
+      this.callCardKitWithSequenceRetry(card, 'cardElement.content', (seq) =>
+        this.client.cardkit.v1.cardElement.content({
+          path: { card_id: card.cardId, element_id: STREAM_ELEMENT_ID },
+          data: {
+            content,
+            sequence: seq,
+            uuid: `content_${card.cardId}_${seq}`,
+          },
+        }),
+      );
+
+    let firstFailure: unknown = null;
+    try {
+      const resp = await sendStreamContent();
+      if (!resp?.code || resp.code === 0) {
+        card.content = content;
+        return;
+      }
+      firstFailure = resp;
+    } catch (err) {
+      firstFailure = err;
+    }
+
+    if (!isStreamingModeClosedError(firstFailure)) {
+      if (firstFailure instanceof Error) throw firstFailure;
+      assertFeishuOk('cardElement.content', firstFailure as { code?: number; msg?: string });
+      return;
+    }
+
+    // Feishu auto-closes streaming mode after ~10 minutes. Try reopening once; if that
+    // fails (or streaming update still rejects), switch this card to in-place element PATCH.
+    const reopened = await this.tryReopenStreamingMode(card);
+    if (reopened) {
+      try {
+        const retryResp = await sendStreamContent();
+        if (!retryResp?.code || retryResp.code === 0) {
+          card.content = content;
+          return;
+        }
+        if (!isStreamingModeClosedError(retryResp)) {
+          assertFeishuOk('cardElement.content', retryResp);
+          return;
+        }
+      } catch (err) {
+        if (!isStreamingModeClosedError(err)) throw err;
+      }
+    }
+
+    card.streamingClosedByServer = true;
+    await this.patchCardElementContent(card, content);
+  }
+
   private async finishCard(card: CardInstance): Promise<void> {
-    const seq = ++card.sequence;
-    const resp = await withTimeout(
-      this.client.cardkit.v1.card.settings({
-        path: { card_id: card.cardId },
-        data: {
-          settings: JSON.stringify({
-            config: {
-              streaming_mode: false,
-              summary: { content: summaryOf(card.content) },
-            },
-          }),
-          sequence: seq,
-          uuid: `settings_${card.cardId}_${seq}`,
-        },
-      }),
-      CARD_OPERATION_TIMEOUT_MS,
-      'card.settings',
-      this.signal,
-    );
-    assertFeishuOk('card.settings', resp);
+    const configPayload = card.streamingClosedByServer
+      ? { summary: { content: summaryOf(card.content) } }
+      : {
+          streaming_mode: false,
+          summary: { content: summaryOf(card.content) },
+        };
+    try {
+      const resp = await this.callCardKitWithSequenceRetry(card, 'card.settings', (seq) =>
+        this.client.cardkit.v1.card.settings({
+          path: { card_id: card.cardId },
+          data: {
+            settings: JSON.stringify({ config: configPayload }),
+            sequence: seq,
+            uuid: `settings_${card.cardId}_${seq}`,
+          },
+        }),
+      );
+      if (resp?.code && resp.code !== 0) {
+        if (isStreamingModeClosedError(resp)) {
+          card.streamingClosedByServer = true;
+          return;
+        }
+        assertFeishuOk('card.settings', resp);
+      }
+    } catch (err) {
+      if (isStreamingModeClosedError(err)) {
+        card.streamingClosedByServer = true;
+        return;
+      }
+      throw err;
+    }
   }
 
   private static async createCard(
@@ -516,6 +674,6 @@ export class FeishuStreamSession implements ChannelStreamHandle {
       throw new Error('Feishu card.send returned no message_id');
     }
 
-    return { cardId, messageId, content: initialContent, sequence: 0 };
+    return { cardId, messageId, content: initialContent, sequence: 0, streamingClosedByServer: false };
   }
 }
