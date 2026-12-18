@@ -20,6 +20,30 @@ Native `agy acp` · Isolated Multi-Bot Workspaces · Feishu Card 2.0 + Live CoT 
 
 ---
 
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Subscription Quota Dashboard (<code>/usage</code>)</strong><br />
+      Native Feishu Card 2.0 multi-pool monitor with live reset countdowns &amp; in-place refresh.<br /><br />
+      <img src="./docs/images/feishu-usage-card.png" alt="Feishu /usage Quota Card" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Self-Evolution Approval Card (<code>/evolve</code>)</strong><br />
+      Diff preview, rationale, one-tap approval, and automatic Git commit snapshot for instant <code>/rollback</code>.<br /><br />
+      <img src="./docs/images/feishu-evolution-card.png" alt="Feishu Self-Evolution Proposal Card" />
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <strong>Multimodal Vision + Native Live CoT + Streaming Card 2.0 Reply</strong><br />
+  <img src="./docs/images/feishu-multimodal-cot.png" alt="Feishu Multimodal Vision, Live CoT and Streaming Reply" width="100%" />
+</p>
+
+---
+
 ## Why `agy-bot`?
 
 - **Multi-Bot Strong Isolation + Optional Shared Pool**

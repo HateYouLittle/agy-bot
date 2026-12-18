@@ -20,6 +20,30 @@
 
 ---
 
+## 飞书实机截图
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>订阅额度监控面板（<code>/usage</code>）</strong><br />
+      飞书原生 Card 2.0 多池额度面板，带刷新倒计时与原地一键刷新。<br /><br />
+      <img src="./docs/images/feishu-usage-card.png" alt="飞书 /usage 订阅额度面板" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>自进化提案审批卡（<code>/evolve</code>）</strong><br />
+      Diff 预览、提炼依据、一键审批生效，并自动生成 Git 快照支持 <code>/rollback</code>。<br /><br />
+      <img src="./docs/images/feishu-evolution-card.png" alt="飞书自进化提案审批卡" />
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <strong>多模态识图 + 原生实时 CoT 思考过程 + Card 2.0 流式回复</strong><br />
+  <img src="./docs/images/feishu-multimodal-cot.png" alt="飞书多模态识图与实时 CoT 流式回复" width="100%" />
+</p>
+
+---
+
 ## 核心特性
 
 1. **多 Bot 强隔离 + 可选公共资产池**
