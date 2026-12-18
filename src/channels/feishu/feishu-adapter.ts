@@ -194,8 +194,13 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     await this.sendInteractiveCard(target, buildMenuCard(state));
   }
 
-  async sendStatusCard(target: DeliveryTarget, title: string, markdown: string): Promise<void> {
-    await this.sendInteractiveCard(target, buildStatusCard(title, markdown));
+  async sendStatusCard(
+    target: DeliveryTarget,
+    title: string,
+    markdown: string,
+  ): Promise<string | null> {
+    const ref = await this.sendInteractiveCard(target, buildStatusCard(title, markdown));
+    return ref.messageId || null;
   }
 
   async sendUsageCard(target: DeliveryTarget, usage: AgyUsageResult): Promise<InteractiveCardRef> {
@@ -501,7 +506,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
               );
             }
           }
-          if (quoteText) {
+          if (quoteText || parentId) {
             quote = {
               messageId: parentId,
               text: quoteText,

@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
+import { auditBotSkills } from '../bots/skill-auditor.js';
 import { ChannelBindingSchema, QuotaAlertConfigSchema } from '../config/schema.js';
 import { loadGlobalConfig } from '../config/store.js';
 import type { EvolutionEngine } from '../evolution/evolution-engine.js';
@@ -256,6 +257,8 @@ export class ControlPlaneServer {
           jobType: (typeof body.jobType === 'string' ? body.jobType : 'prompt') as CronJobType,
           prompt: String(body.prompt ?? ''),
           model: typeof body.model === 'string' ? body.model : null,
+          preflightCmd: typeof body.preflightCmd === 'string' ? body.preflightCmd : null,
+          silentToken: typeof body.silentToken === 'string' ? body.silentToken : null,
           channelId: String(body.channelId ?? ''),
           chatId: String(body.chatId ?? ''),
           chatType: body.chatType === 'group' ? 'group' : 'p2p',
@@ -263,6 +266,13 @@ export class ControlPlaneServer {
           enabled: body.enabled !== false,
         });
         sendJson(res, 201, { job: created });
+        return;
+      }
+
+      if (sub === 'skills/audit' && method === 'GET') {
+        const store = this.options.sessionStore.getStore(botId);
+        const report = auditBotSkills(botId, store, { customHome: this.options.customHome });
+        sendJson(res, 200, { report });
         return;
       }
 

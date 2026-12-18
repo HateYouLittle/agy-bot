@@ -65,7 +65,11 @@ export interface ChannelAdapter {
   ): Promise<Record<string, unknown> | void>;
 
   sendMenuCard(target: DeliveryTarget, state: MenuState): Promise<void>;
-  sendStatusCard(target: DeliveryTarget, title: string, markdown: string): Promise<void>;
+  sendStatusCard(
+    target: DeliveryTarget,
+    title: string,
+    markdown: string,
+  ): Promise<string | null | void>;
   sendUsageCard?(target: DeliveryTarget, usage: AgyUsageResult): Promise<InteractiveCardRef>;
   updateUsageCard?(ref: InteractiveCardRef, usage: AgyUsageResult): Promise<void>;
   sendCronListCard?(

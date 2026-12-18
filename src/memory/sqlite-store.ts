@@ -74,13 +74,15 @@ export interface CronJobRecord {
   jobType: CronJobType;
   prompt: string;
   model: string | null;
+  preflightCmd: string | null;
+  silentToken: string | null;
   channelId: string;
   chatId: string;
   chatType: 'p2p' | 'group';
   threadId: string | null;
   enabled: boolean;
   lastRunAt: number | null;
-  lastStatus: 'ok' | 'error' | null;
+  lastStatus: 'ok' | 'skipped' | 'error' | null;
   lastError: string | null;
   lastSummary: string | null;
   nextRunAt: number | null;
@@ -93,9 +95,28 @@ export interface CronRunRecord {
   jobId: string;
   startedAt: number;
   finishedAt: number;
-  status: 'ok' | 'error';
+  status: 'ok' | 'skipped' | 'error';
   summary: string | null;
   error: string | null;
+}
+
+export interface BroadcastMessageRecord {
+  messageId: string;
+  channelId: string;
+  chatId: string;
+  kind: 'cron' | 'quota_alert';
+  sourceId: string | null;
+  title: string;
+  summary: string;
+  metaJson: string | null;
+  createdAt: number;
+}
+
+export interface SkillUsageRecord {
+  skillName: string;
+  callCount: number;
+  lastUsedAt: number;
+  lastSessionId: string | null;
 }
 
 export interface QuotaAlertStateRecord {
@@ -215,6 +236,8 @@ export class BotSqliteStore {
         job_type TEXT NOT NULL DEFAULT 'prompt',
         prompt TEXT NOT NULL DEFAULT '',
         model TEXT,
+        preflight_cmd TEXT,
+        silent_token TEXT,
         channel_id TEXT NOT NULL,
         chat_id TEXT NOT NULL,
         chat_type TEXT NOT NULL DEFAULT 'p2p',
@@ -248,7 +271,36 @@ export class BotSqliteStore {
         reset_time TEXT NOT NULL DEFAULT '',
         notified_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS broadcast_messages (
+        message_id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        source_id TEXT,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        meta_json TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_broadcast_created ON broadcast_messages(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS skill_usage (
+        skill_name TEXT PRIMARY KEY,
+        call_count INTEGER NOT NULL DEFAULT 0,
+        last_used_at INTEGER NOT NULL,
+        last_session_id TEXT
+      );
     `);
+    this.ensureColumn('cron_jobs', 'preflight_cmd', 'TEXT');
+    this.ensureColumn('cron_jobs', 'silent_token', 'TEXT');
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   // ── Sessions ─────────────────────────────────────────────────────────────
@@ -661,6 +713,8 @@ export class BotSqliteStore {
     jobType?: CronJobType;
     prompt: string;
     model?: string | null;
+    preflightCmd?: string | null;
+    silentToken?: string | null;
     channelId: string;
     chatId: string;
     chatType?: 'p2p' | 'group';
@@ -674,9 +728,10 @@ export class BotSqliteStore {
       .prepare(
         `INSERT INTO cron_jobs (
            id, name, schedule, timezone, job_type, prompt, model,
+           preflight_cmd, silent_token,
            channel_id, chat_id, chat_type, thread_id, enabled,
            next_run_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -686,6 +741,8 @@ export class BotSqliteStore {
         input.jobType ?? 'prompt',
         input.prompt,
         input.model ?? null,
+        input.preflightCmd ?? null,
+        input.silentToken ?? null,
         input.channelId,
         input.chatId,
         input.chatType ?? 'p2p',
@@ -725,13 +782,15 @@ export class BotSqliteStore {
       jobType: CronJobType;
       prompt: string;
       model: string | null;
+      preflightCmd: string | null;
+      silentToken: string | null;
       channelId: string;
       chatId: string;
       chatType: 'p2p' | 'group';
       threadId: string | null;
       enabled: boolean;
       lastRunAt: number | null;
-      lastStatus: 'ok' | 'error' | null;
+      lastStatus: 'ok' | 'skipped' | 'error' | null;
       lastError: string | null;
       lastSummary: string | null;
       nextRunAt: number | null;
@@ -744,6 +803,7 @@ export class BotSqliteStore {
       .prepare(
         `UPDATE cron_jobs
          SET name = ?, schedule = ?, timezone = ?, job_type = ?, prompt = ?, model = ?,
+             preflight_cmd = ?, silent_token = ?,
              channel_id = ?, chat_id = ?, chat_type = ?, thread_id = ?, enabled = ?,
              last_run_at = ?, last_status = ?, last_error = ?, last_summary = ?,
              next_run_at = ?, updated_at = ?
@@ -756,6 +816,8 @@ export class BotSqliteStore {
         patch.jobType ?? existing.jobType,
         patch.prompt ?? existing.prompt,
         patch.model !== undefined ? patch.model : existing.model,
+        patch.preflightCmd !== undefined ? patch.preflightCmd : existing.preflightCmd,
+        patch.silentToken !== undefined ? patch.silentToken : existing.silentToken,
         patch.channelId ?? existing.channelId,
         patch.chatId ?? existing.chatId,
         patch.chatType ?? existing.chatType,
@@ -782,7 +844,7 @@ export class BotSqliteStore {
     jobId: string;
     startedAt: number;
     finishedAt: number;
-    status: 'ok' | 'error';
+    status: 'ok' | 'skipped' | 'error';
     summary?: string | null;
     error?: string | null;
   }): void {
@@ -820,7 +882,7 @@ export class BotSqliteStore {
       jobId: String(r.job_id),
       startedAt: Number(r.started_at),
       finishedAt: Number(r.finished_at),
-      status: r.status === 'error' ? 'error' : 'ok',
+      status: r.status === 'error' ? 'error' : r.status === 'skipped' ? 'skipped' : 'ok',
       summary: r.summary ? String(r.summary) : null,
       error: r.error ? String(r.error) : null,
     }));
@@ -835,6 +897,8 @@ export class BotSqliteStore {
       jobType: (row.job_type as CronJobType) || 'prompt',
       prompt: String(row.prompt ?? ''),
       model: row.model ? String(row.model) : null,
+      preflightCmd: row.preflight_cmd ? String(row.preflight_cmd) : null,
+      silentToken: row.silent_token ? String(row.silent_token) : null,
       channelId: String(row.channel_id),
       chatId: String(row.chat_id),
       chatType: row.chat_type === 'group' ? 'group' : 'p2p',
@@ -842,7 +906,9 @@ export class BotSqliteStore {
       enabled: Number(row.enabled) === 1,
       lastRunAt: row.last_run_at !== null && row.last_run_at !== undefined ? Number(row.last_run_at) : null,
       lastStatus:
-        row.last_status === 'ok' || row.last_status === 'error' ? row.last_status : null,
+        row.last_status === 'ok' || row.last_status === 'skipped' || row.last_status === 'error'
+          ? row.last_status
+          : null,
       lastError: row.last_error ? String(row.last_error) : null,
       lastSummary: row.last_summary ? String(row.last_summary) : null,
       nextRunAt: row.next_run_at !== null && row.next_run_at !== undefined ? Number(row.next_run_at) : null,
@@ -901,6 +967,102 @@ export class BotSqliteStore {
       lastPct: Number(row.last_pct),
       resetTime: String(row.reset_time ?? ''),
       notifiedAt: Number(row.notified_at),
+    }));
+  }
+
+  // ── Broadcast Message Index (Direct Reply to Cron / Quota Cards) ─────────
+
+  recordBroadcastMessage(input: {
+    messageId: string;
+    channelId: string;
+    chatId: string;
+    kind: 'cron' | 'quota_alert';
+    sourceId?: string | null;
+    title: string;
+    summary: string;
+    meta?: Record<string, unknown>;
+    createdAt?: number;
+  }): void {
+    const msgId = input.messageId.trim();
+    if (!msgId) return;
+    const now = input.createdAt ?? Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO broadcast_messages (
+           message_id, channel_id, chat_id, kind, source_id, title, summary, meta_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(message_id) DO UPDATE SET
+           title = excluded.title,
+           summary = excluded.summary,
+           meta_json = excluded.meta_json,
+           created_at = excluded.created_at`,
+      )
+      .run(
+        msgId,
+        input.channelId,
+        input.chatId,
+        input.kind,
+        input.sourceId ?? null,
+        input.title,
+        input.summary.slice(0, 4000),
+        input.meta ? JSON.stringify(input.meta) : null,
+        now,
+      );
+    // Keep last 200 broadcasts
+    this.db
+      .prepare(
+        `DELETE FROM broadcast_messages
+         WHERE message_id NOT IN (
+           SELECT message_id FROM broadcast_messages ORDER BY created_at DESC LIMIT 200
+         )`,
+      )
+      .run();
+  }
+
+  getBroadcastMessage(messageId: string): BroadcastMessageRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM broadcast_messages WHERE message_id = ?')
+      .get(messageId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      messageId: String(row.message_id),
+      channelId: String(row.channel_id),
+      chatId: String(row.chat_id),
+      kind: row.kind === 'quota_alert' ? 'quota_alert' : 'cron',
+      sourceId: row.source_id ? String(row.source_id) : null,
+      title: String(row.title),
+      summary: String(row.summary),
+      metaJson: row.meta_json ? String(row.meta_json) : null,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  // ── Skill Usage Telemetry ────────────────────────────────────────────────
+
+  recordSkillUsage(skillName: string, sessionId?: string | null, usedAt = Date.now()): void {
+    const normalized = skillName.trim();
+    if (!normalized) return;
+    this.db
+      .prepare(
+        `INSERT INTO skill_usage (skill_name, call_count, last_used_at, last_session_id)
+         VALUES (?, 1, ?, ?)
+         ON CONFLICT(skill_name) DO UPDATE SET
+           call_count = skill_usage.call_count + 1,
+           last_used_at = MAX(skill_usage.last_used_at, excluded.last_used_at),
+           last_session_id = COALESCE(excluded.last_session_id, skill_usage.last_session_id)`,
+      )
+      .run(normalized, usedAt, sessionId ?? null);
+  }
+
+  listSkillUsage(): SkillUsageRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM skill_usage ORDER BY call_count DESC, last_used_at DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      skillName: String(row.skill_name),
+      callCount: Number(row.call_count),
+      lastUsedAt: Number(row.last_used_at),
+      lastSessionId: row.last_session_id ? String(row.last_session_id) : null,
     }));
   }
 }

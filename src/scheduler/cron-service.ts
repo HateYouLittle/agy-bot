@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { getBotPaths } from '../config/paths.js';
@@ -29,6 +30,12 @@ import {
   type QuotaAlertFinding,
 } from './quota-monitor.js';
 
+export interface PreflightResult {
+  proceed: boolean;
+  stdout?: string;
+  reason?: string;
+}
+
 export interface SchedulerServiceOptions {
   customHome?: string;
   sessionStore: SessionStore;
@@ -40,6 +47,9 @@ export interface SchedulerServiceOptions {
     model?: string;
     customHome?: string;
   }) => Promise<string>;
+  runPreflight?: (cmd: string, cwd: string) => Promise<PreflightResult>;
+  deliveryRetryAttempts?: number;
+  deliveryRetryDelayMs?: number;
   now?: () => number;
   tickIntervalMs?: number;
   onEvent?: (evt: { type: string; data: unknown }) => void;
@@ -53,6 +63,8 @@ export interface CreateCronJobInput {
   jobType?: CronJobType;
   prompt: string;
   model?: string | null;
+  preflightCmd?: string | null;
+  silentToken?: string | null;
   channelId: string;
   chatId: string;
   chatType?: 'p2p' | 'group';
@@ -62,10 +74,11 @@ export interface CreateCronJobInput {
 
 export interface CronRunOutcome {
   job: CronJobRecord;
-  status: 'ok' | 'error';
+  status: 'ok' | 'skipped' | 'error';
   summary?: string;
   error?: string;
   delivered: boolean;
+  messageId?: string | null;
 }
 
 export interface QuotaCheckOutcome {
@@ -78,6 +91,49 @@ export interface QuotaCheckOutcome {
 }
 
 const MAX_CRON_RESULT_CHARS = 3500;
+export const DEFAULT_SILENT_TOKEN = '[NO_ALERT]';
+
+export function shouldSuppressCronOutput(output: string, silentToken?: string | null): boolean {
+  const trimmed = output.trim();
+  if (!trimmed) return false;
+  const custom = silentToken?.trim();
+  if (custom) {
+    return trimmed.toLowerCase().includes(custom.toLowerCase());
+  }
+  const lowered = trimmed.toLowerCase();
+  return (
+    lowered === DEFAULT_SILENT_TOKEN.toLowerCase() ||
+    lowered === 'no_alert' ||
+    lowered.startsWith(`${DEFAULT_SILENT_TOKEN.toLowerCase()}\n`) ||
+    lowered.startsWith(`${DEFAULT_SILENT_TOKEN.toLowerCase()} `)
+  );
+}
+
+function defaultRunPreflight(cmd: string, cwd: string): Promise<PreflightResult> {
+  return new Promise((resolve) => {
+    execFile(
+      '/bin/sh',
+      ['-c', cmd],
+      {
+        cwd: existsSync(cwd) ? cwd : undefined,
+        timeout: 15_000,
+        maxBuffer: 256 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve({ proceed: true, stdout: stdout.trim() });
+          return;
+        }
+        const detail = stderr.trim() || stdout.trim() || err.message;
+        resolve({
+          proceed: false,
+          stdout: stdout.trim(),
+          reason: detail.slice(0, 300),
+        });
+      },
+    );
+  });
+}
 
 function truncateSummary(text: string, maxChars = MAX_CRON_RESULT_CHARS): string {
   const trimmed = text.trim();
@@ -201,6 +257,8 @@ export class SchedulerService {
       jobType,
       prompt: prompt || (jobType === 'usage_report' ? '推送订阅额度使用情况' : ''),
       model: input.model?.trim() || null,
+      preflightCmd: input.preflightCmd?.trim() || null,
+      silentToken: input.silentToken?.trim() || null,
       channelId: input.channelId,
       chatId: input.chatId,
       chatType: input.chatType ?? 'p2p',
@@ -331,22 +389,37 @@ export class SchedulerService {
 
     const { adapter, target } = resolved;
     try {
-      if (adapter.sendQuotaAlertCard) {
-        await adapter.sendQuotaAlertCard(target, findings, usage);
-      } else {
-        const hasCritical = findings.some((f) => f.kind === 'critical');
-        const hasLow = findings.some((f) => f.kind === 'low');
-        const title = hasCritical
-          ? '🚨 订阅额度严重预警'
-          : hasLow
-            ? '⚠️ 订阅额度低余量预警'
-            : '⏳ 订阅周额重置前提醒';
-        await adapter.sendStatusCard(
-          target,
+      const alertSummary = formatQuotaAlertMarkdown(findings, { now: nowDate });
+      const hasCritical = findings.some((f) => f.kind === 'critical');
+      const hasLow = findings.some((f) => f.kind === 'low');
+      const title = hasCritical
+        ? '🚨 订阅额度严重预警'
+        : hasLow
+          ? '⚠️ 订阅额度低余量预警'
+          : '⏳ 订阅周额重置前提醒';
+
+      const sentMessageId = await this.deliverWithRetry(async () => {
+        if (adapter.sendQuotaAlertCard) {
+          const ref = await adapter.sendQuotaAlertCard(target, findings, usage);
+          return ref?.messageId || null;
+        }
+        const msgId = await adapter.sendStatusCard(target, title, alertSummary);
+        return typeof msgId === 'string' ? msgId : null;
+      });
+
+      if (sentMessageId) {
+        store.recordBroadcastMessage({
+          messageId: sentMessageId,
+          channelId: adapter.channelId,
+          chatId: target.chatId,
+          kind: 'quota_alert',
           title,
-          formatQuotaAlertMarkdown(findings, { now: nowDate }),
-        );
+          summary: alertSummary,
+          meta: { findingsCount: findings.length },
+          createdAt: nowDate.getTime(),
+        });
       }
+
       commitQuotaAlertFindings(findings, store, nowDate.getTime());
       this.options.onEvent?.({
         type: 'quota_alert_sent',
@@ -458,8 +531,45 @@ export class SchedulerService {
     const store = this.options.sessionStore.getStore(botId);
 
     try {
+      // Optional lightweight preflight gate (zero LLM token cost when condition is not met)
+      let preflightStdout = '';
+      if (job.preflightCmd) {
+        const workspaceDir = getBotPaths(botId, this.options.customHome).workspaceDir;
+        const preflightRunner = this.options.runPreflight ?? defaultRunPreflight;
+        const gate = await preflightRunner(job.preflightCmd, workspaceDir);
+        if (!gate.proceed) {
+          const finishedAt = this.nowFn();
+          const skipSummary = `Preflight 静默跳过${gate.reason ? `：${gate.reason}` : ''}`;
+          const nextRunAt = job.enabled
+            ? getNextRunAt(job.schedule, finishedAt, job.timezone)
+            : null;
+          const updated =
+            store.updateCronJob(job.id, {
+              lastRunAt: finishedAt,
+              lastStatus: 'skipped',
+              lastError: null,
+              lastSummary: skipSummary.slice(0, 400),
+              nextRunAt: opts.manual ? job.nextRunAt ?? nextRunAt : nextRunAt,
+            }) ?? job;
+          store.recordCronRun({
+            jobId: job.id,
+            startedAt,
+            finishedAt,
+            status: 'skipped',
+            summary: skipSummary.slice(0, 600),
+          });
+          this.options.onEvent?.({
+            type: 'cron_job_finished',
+            data: { botId, jobId: job.id, status: 'skipped', delivered: false },
+          });
+          return { job: updated, status: 'skipped', summary: skipSummary, delivered: false };
+        }
+        preflightStdout = gate.stdout ?? '';
+      }
+
       let summary = '';
       let delivered = false;
+      let sentMessageId: string | null = null;
       const target: DeliveryTarget = {
         channelId: job.channelId,
         channelType: 'feishu',
@@ -476,25 +586,35 @@ export class SchedulerService {
         const usage = await this.loadUsage(botId);
         summary = truncateSummary(formatUsageMarkdown(usage));
         if (delivery) {
-          if (delivery.adapter.sendUsageCard) {
-            await delivery.adapter.sendUsageCard(delivery.target, usage);
-          } else {
-            await delivery.adapter.sendStatusCard(
+          sentMessageId = await this.deliverWithRetry(async () => {
+            if (delivery.adapter.sendUsageCard) {
+              const ref = await delivery.adapter.sendUsageCard(delivery.target, usage);
+              return ref?.messageId || null;
+            }
+            const id = await delivery.adapter.sendStatusCard(
               delivery.target,
               `⏰ ${job.name}`,
               summary,
             );
-          }
+            return typeof id === 'string' ? id : null;
+          });
           delivered = true;
         }
       } else if (job.jobType === 'text') {
-        summary = truncateSummary(job.prompt);
+        summary = truncateSummary(
+          preflightStdout && job.prompt.includes('{{preflight}}')
+            ? job.prompt.replaceAll('{{preflight}}', preflightStdout)
+            : job.prompt,
+        );
         if (delivery) {
-          await delivery.adapter.sendStatusCard(
-            delivery.target,
-            `⏰ 定时提醒 · ${job.name}`,
-            summary,
-          );
+          sentMessageId = await this.deliverWithRetry(async () => {
+            const id = await delivery.adapter.sendStatusCard(
+              delivery.target,
+              `⏰ 定时提醒 · ${job.name}`,
+              summary,
+            );
+            return typeof id === 'string' ? id : null;
+          });
           delivered = true;
         }
       } else {
@@ -505,21 +625,73 @@ export class SchedulerService {
             ? job.model
             : bot.runtime.defaultModel;
 
-        const output = await this.executePrompt(botId, job.prompt, effectiveModel);
+        const effectivePrompt =
+          preflightStdout && job.prompt.includes('{{preflight}}')
+            ? job.prompt.replaceAll('{{preflight}}', preflightStdout)
+            : preflightStdout
+              ? `${job.prompt}\n\n[Preflight Output]\n${preflightStdout}`
+              : job.prompt;
+
+        const output = await this.executePrompt(botId, effectivePrompt, effectiveModel);
+        if (shouldSuppressCronOutput(output, job.silentToken)) {
+          const finishedAt = this.nowFn();
+          const skipSummary = `命中静默标记（${job.silentToken || DEFAULT_SILENT_TOKEN}），已静默跳过推送`;
+          const nextRunAt = job.enabled
+            ? getNextRunAt(job.schedule, finishedAt, job.timezone)
+            : null;
+          const updated =
+            store.updateCronJob(job.id, {
+              lastRunAt: finishedAt,
+              lastStatus: 'skipped',
+              lastError: null,
+              lastSummary: skipSummary,
+              nextRunAt: opts.manual ? job.nextRunAt ?? nextRunAt : nextRunAt,
+            }) ?? job;
+          store.recordCronRun({
+            jobId: job.id,
+            startedAt,
+            finishedAt,
+            status: 'skipped',
+            summary: skipSummary,
+          });
+          this.options.onEvent?.({
+            type: 'cron_job_finished',
+            data: { botId, jobId: job.id, status: 'skipped', delivered: false },
+          });
+          return { job: updated, status: 'skipped', summary: skipSummary, delivered: false };
+        }
+
         summary = truncateSummary(output || '（任务已完成，无文本输出）');
 
         if (delivery) {
-          const footer = `\n\n---\n_定时任务 \`${job.id}\` · \`${job.schedule}\`${effectiveModel ? ` · 模型 \`${effectiveModel}\`` : ''}_`;
-          await delivery.adapter.sendStatusCard(
-            delivery.target,
-            `⏰ ${job.name}`,
-            `${summary}${footer}`,
-          );
+          const footer = `\n\n---\n_定时任务 \`${job.id}\` · \`${job.schedule}\`${effectiveModel ? ` · 模型 \`${effectiveModel}\`` : ''} · 直接引用回复可延续上下文_`;
+          sentMessageId = await this.deliverWithRetry(async () => {
+            const id = await delivery.adapter.sendStatusCard(
+              delivery.target,
+              `⏰ ${job.name}`,
+              `${summary}${footer}`,
+            );
+            return typeof id === 'string' ? id : null;
+          });
           delivered = true;
         }
       }
 
       const finishedAt = this.nowFn();
+      if (delivered && sentMessageId && delivery) {
+        store.recordBroadcastMessage({
+          messageId: sentMessageId,
+          channelId: delivery.adapter.channelId,
+          chatId: delivery.target.chatId,
+          kind: 'cron',
+          sourceId: job.id,
+          title: job.name,
+          summary,
+          meta: { schedule: job.schedule, jobType: job.jobType },
+          createdAt: finishedAt,
+        });
+      }
+
       const nextRunAt = job.enabled
         ? getNextRunAt(job.schedule, finishedAt, job.timezone)
         : null;
@@ -542,7 +714,7 @@ export class SchedulerService {
         type: 'cron_job_finished',
         data: { botId, jobId: job.id, status: 'ok', delivered },
       });
-      return { job: updated, status: 'ok', summary, delivered };
+      return { job: updated, status: 'ok', summary, delivered, messageId: sentMessageId };
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       const finishedAt = this.nowFn();
@@ -568,6 +740,23 @@ export class SchedulerService {
     } finally {
       this.runningJobs.delete(runKey);
     }
+  }
+
+  private async deliverWithRetry<T>(fn: () => Promise<T>): Promise<T> {
+    const maxAttempts = Math.max(1, this.options.deliveryRetryAttempts ?? 2);
+    const delayMs = Math.max(0, this.options.deliveryRetryDelayMs ?? 1200);
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        return await fn();
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts && delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs * attempt));
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
   }
 
   private async executePrompt(
@@ -694,7 +883,7 @@ export function formatCronJobListMarkdown(jobs: CronJobRecord[], botName?: strin
       ? formatScheduledTime(job.nextRunAt, job.timezone)
       : '已暂停';
     const lastStr = job.lastRunAt
-      ? `${job.lastStatus === 'ok' ? '✅' : '❌'} ${formatScheduledTime(job.lastRunAt, job.timezone)}`
+      ? `${job.lastStatus === 'ok' ? '✅' : job.lastStatus === 'skipped' ? '⏭️' : '❌'} ${formatScheduledTime(job.lastRunAt, job.timezone)}`
       : '尚未执行';
     lines.push(
       `${idx + 1}. ${statusIcon} **${job.name}** (\`${job.id}\`) · [${typeLabel}]`,
@@ -704,6 +893,9 @@ export function formatCronJobListMarkdown(jobs: CronJobRecord[], botName?: strin
     );
     if (job.model) {
       lines.push(`   指定模型：\`${job.model}\``);
+    }
+    if (job.preflightCmd) {
+      lines.push(`   Preflight：\`${job.preflightCmd}\``);
     }
     if (job.lastError) {
       lines.push(`   ⚠️ 最近报错：${job.lastError.slice(0, 140)}`);

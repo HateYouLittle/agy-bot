@@ -2,6 +2,7 @@ import { Command } from 'commander';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
+import { auditBotSkills, formatSkillAuditMarkdown } from '../bots/skill-auditor.js';
 import { detectAgyBinary, getBotPaths, getHomePaths } from '../config/paths.js';
 import { initHomeStorage, loadGlobalConfig } from '../config/store.js';
 import { EvolutionEngine } from '../evolution/evolution-engine.js';
@@ -16,7 +17,13 @@ import {
 import { formatQuotaAlertMarkdown } from '../scheduler/quota-monitor.js';
 import { ChannelManager } from '../semantic/channel-adapter.js';
 import { SessionStore } from '../semantic/session-store.js';
+import { formatDoctorReport, runDoctorChecks } from './doctor.js';
 import { runBotOnboardWizard, triggerGatewayReload } from './onboard.js';
+import {
+  controlBackgroundService,
+  installBackgroundService,
+  uninstallBackgroundService,
+} from './service.js';
 import { runInteractiveSetupMenu } from './setup-menu.js';
 import { runWeixinChannelBinding } from './weixin-bind.js';
 
@@ -446,6 +453,8 @@ export function buildCli(): Command {
     .option('--type <type>', 'Job type: prompt | text | usage_report', 'prompt')
     .option('--name <name>', 'Optional display name')
     .option('--model <model>', 'Optional model override for prompt jobs')
+    .option('--preflight <cmd>', 'Optional shell preflight command (exit 0 runs job, non-zero skips silently)')
+    .option('--silent-token <token>', 'Suppress delivery when model output matches this token (default: [NO_ALERT])')
     .option('--tz <timezone>', 'IANA timezone or "auto"', 'auto')
     .option('--channel <channelId>', 'Target channel ID (optional, auto-routes if omitted)', '')
     .option('--chat <chatId>', 'Target chat ID (optional, auto-routes if omitted)', '')
@@ -472,6 +481,8 @@ export function buildCli(): Command {
           jobType,
           prompt: opts.prompt,
           model: opts.model,
+          preflightCmd: opts.preflight,
+          silentToken: opts.silentToken,
           channelId: opts.channel || '',
           chatId: opts.chat || '',
           chatType: opts.chatType === 'group' ? 'group' : 'p2p',
@@ -762,6 +773,116 @@ export function buildCli(): Command {
     .command('status')
     .description('Query running gateway status via local Control Plane API')
     .action(printStatus);
+
+  program
+    .command('doctor')
+    .description('Run environment, credentials, permissions, bot, and gateway health diagnostics')
+    .option('--json', 'Output structured JSON report', false)
+    .action(async (opts) => {
+      const report = await runDoctorChecks({ customHome: homeOf() });
+      if (opts.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatDoctorReport(report));
+      }
+      if (!report.ok) {
+        process.exitCode = 1;
+      }
+    });
+
+  const skillsCmd = program.command('skills').description('Inspect skill telemetry and run read-only audits');
+
+  skillsCmd
+    .command('audit <botId>')
+    .description('Run read-only health audit on a bot’s local and mounted skills')
+    .option('--json', 'Output JSON report', false)
+    .action((botId: string, opts) => {
+      const store = BotSqliteStore.forBot(botId, homeOf());
+      try {
+        const report = auditBotSkills(botId, store, { customHome: homeOf() });
+        if (opts.json) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(formatSkillAuditMarkdown(report));
+        }
+        if (report.summary.errors > 0) {
+          process.exitCode = 1;
+        }
+      } finally {
+        store.close();
+      }
+    });
+
+  skillsCmd
+    .command('stats <botId>')
+    .description('Show skill usage telemetry for a bot')
+    .action((botId: string) => {
+      const store = BotSqliteStore.forBot(botId, homeOf());
+      try {
+        const stats = store.listSkillUsage();
+        if (stats.length === 0) {
+          console.log('No skill usage recorded yet.');
+          return;
+        }
+        for (const s of stats) {
+          console.log(`${s.skillName} | calls=${s.callCount} | lastUsed=${new Date(s.lastUsedAt).toISOString()}`);
+        }
+      } finally {
+        store.close();
+      }
+    });
+
+  const serviceCmd = program
+    .command('service')
+    .description('Install and manage background systemd (Linux) or launchd (macOS) service');
+
+  serviceCmd
+    .command('install')
+    .description('Install and enable background service for the gateway')
+    .action(() => {
+      const res = installBackgroundService(homeOf());
+      console.log(res.message);
+    });
+
+  serviceCmd
+    .command('uninstall')
+    .description('Stop and remove the background service')
+    .action(() => {
+      console.log(uninstallBackgroundService());
+    });
+
+  serviceCmd
+    .command('start')
+    .description('Start the background service')
+    .action(() => controlBackgroundService('start', { customHome: homeOf() }));
+
+  serviceCmd
+    .command('stop')
+    .description('Stop the background service')
+    .action(() => controlBackgroundService('stop', { customHome: homeOf() }));
+
+  serviceCmd
+    .command('restart')
+    .description('Restart the background service')
+    .action(() => controlBackgroundService('restart', { customHome: homeOf() }));
+
+  serviceCmd
+    .command('status')
+    .description('Show background service status')
+    .action(() => controlBackgroundService('status', { customHome: homeOf() }));
+
+  serviceCmd
+    .command('logs')
+    .description('Show recent background service logs')
+    .option('-n, --lines <n>', 'Number of lines to display', '60')
+    .option('-f, --follow', 'Follow log output', false)
+    .action((opts) =>
+      controlBackgroundService('logs', {
+        lines: Number(opts.lines) || 60,
+        follow: Boolean(opts.follow),
+        customHome: homeOf(),
+      }),
+    );
 
   return program;
 }

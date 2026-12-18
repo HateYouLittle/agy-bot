@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
+import { auditBotSkills, formatSkillAuditMarkdown } from '../bots/skill-auditor.js';
 import { getBotPaths } from '../config/paths.js';
 import type { BotConfig, QuotaAlertConfig } from '../config/schema.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
@@ -72,6 +73,8 @@ export interface ParsedCronAddInput {
   model?: string;
   name?: string;
   timezone?: string;
+  preflightCmd?: string;
+  silentToken?: string;
 }
 
 export function parseCronAddArgs(rawArgs: string): ParsedCronAddInput {
@@ -111,6 +114,8 @@ export function parseCronAddArgs(rawArgs: string): ParsedCronAddInput {
   let model: string | undefined;
   let name: string | undefined;
   let timezone: string | undefined;
+  let preflightCmd: string | undefined;
+  let silentToken: string | undefined;
 
   while (rest.startsWith('--')) {
     const flagMatch =
@@ -161,6 +166,18 @@ export function parseCronAddArgs(rawArgs: string): ParsedCronAddInput {
       rest = nextRest;
       continue;
     }
+    if (key === 'preflight') {
+      if (!val) throw new Error('`--preflight` 需要指定预检命令。');
+      preflightCmd = val;
+      rest = nextRest;
+      continue;
+    }
+    if (key === 'silent' || key === 'silent-token') {
+      if (!val) throw new Error('`--silent` 需要指定静默标记（如 [NO_ALERT]）。');
+      silentToken = val;
+      rest = nextRest;
+      continue;
+    }
     break;
   }
 
@@ -171,6 +188,8 @@ export function parseCronAddArgs(rawArgs: string): ParsedCronAddInput {
     model,
     name,
     timezone,
+    preflightCmd,
+    silentToken,
   };
 }
 
@@ -445,8 +464,26 @@ export class CommandRouter {
       }
 
       case 'skills': {
+        const sub = parsed.args.trim().toLowerCase();
+        const store = this.deps.sessionStore.getStore(botId);
+        if (sub === 'audit' || sub === 'check') {
+          const report = auditBotSkills(botId, store, { customHome: this.deps.customHome });
+          await adapter.sendStatusCard(
+            target,
+            `🩺 技能健康体检 · ${report.botName}`,
+            formatSkillAuditMarkdown(report),
+          );
+          return true;
+        }
+
         const bot = new BotRegistry(this.deps.customHome).getBot(botId);
         const paths = getBotPaths(botId, this.deps.customHome);
+        const usageMap = new Map(store.listSkillUsage().map((u) => [u.skillName, u]));
+        const formatSkillLine = (name: string) => {
+          const u = usageMap.get(name);
+          return u && u.callCount > 0 ? `- \`${name}\`（已调用 ${u.callCount} 次）` : `- \`${name}\``;
+        };
+
         const localSkills = existsSync(paths.skillsDir)
           ? readdirSync(paths.skillsDir, { withFileTypes: true })
               .filter((d) => d.isDirectory() && existsSync(`${paths.skillsDir}/${d.name}/SKILL.md`))
@@ -455,10 +492,12 @@ export class CommandRouter {
         const mounted = bot.isolation.mountedSharedSkills;
         const md = [
           `**私有 / 自进化技能 (${localSkills.length})**:`,
-          localSkills.length ? localSkills.map((s) => `- \`${s}\``).join('\n') : '_暂无_',
+          localSkills.length ? localSkills.map(formatSkillLine).join('\n') : '_暂无_',
           '',
           `**挂载公共池技能 (${mounted.length})**:`,
-          mounted.length ? mounted.map((s) => `- \`${s}\``).join('\n') : '_暂无_',
+          mounted.length ? mounted.map(formatSkillLine).join('\n') : '_暂无_',
+          '',
+          '_提示：发送 `/skills audit` 可执行只读健康体检与调用统计分析。_',
         ].join('\n');
         await adapter.sendStatusCard(target, `Bot「${bot.name}」技能清单`, md);
         return true;
@@ -608,7 +647,7 @@ export class CommandRouter {
           '',
           '**Hermes 记忆与自进化**',
           '- `/memory [关键词]`：查看或检索当前 Bot 专属长期记忆',
-          '- `/skills`：查看当前 Bot 私有技能与挂载公共技能',
+          '- `/skills [audit]`：查看 Bot 技能调用统计或执行只读健康体检',
           '- `/evolve`：手动触发一次后台反思与技能/记忆提炼',
           '- `/evo [list|show|approve|reject]`：查看、审阅、批准或拒绝待审的自进化提案',
           '- `/rollback [序号|SHA]`：查看快照历史或一键回滚',
@@ -1018,6 +1057,8 @@ export class CommandRouter {
           jobType: parsed.jobType,
           prompt: parsed.prompt,
           model: parsed.model ?? null,
+          preflightCmd: parsed.preflightCmd ?? null,
+          silentToken: parsed.silentToken ?? null,
           channelId: target.channelId,
           chatId: target.chatId,
           chatType: target.chatType,
@@ -1030,6 +1071,8 @@ export class CommandRouter {
             `✅ 已创建定时任务 **${created.name}** (\`${created.id}\`)`,
             `- 表达式：\`${created.schedule}\` (${created.timezone === 'auto' ? '系统时区' : created.timezone})`,
             `- 类型：\`${created.jobType}\`${created.model ? ` ｜ 模型：\`${created.model}\`` : ''}`,
+            ...(created.preflightCmd ? [`- Preflight 预检：\`${created.preflightCmd}\``] : []),
+            ...(created.silentToken ? [`- 静默标记：\`${created.silentToken}\``] : []),
             `- 下次触发：${nextStr}`,
           ].join('\n'),
         );
@@ -1099,6 +1142,8 @@ export class CommandRouter {
         const outcome = await scheduler.runJobNow(botId, resolved.job.id);
         if (outcome.status === 'error') {
           await adapter.sendText(target, `❌ 定时任务执行失败：${outcome.error}`);
+        } else if (outcome.status === 'skipped') {
+          await adapter.sendText(target, `⏭️ 定时任务已静默跳过：${outcome.summary ?? ''}`);
         } else if (!outcome.delivered) {
           await adapter.sendStatusCard(
             target,
@@ -1124,13 +1169,13 @@ export class CommandRouter {
         }
         const md = runs
           .map((r, idx) => {
-            const icon = r.status === 'ok' ? '✅' : '❌';
+            const icon = r.status === 'ok' ? '✅' : r.status === 'skipped' ? '⏭️' : '❌';
             const durationSec = Math.max(0, Math.round((r.finishedAt - r.startedAt) / 1000));
             const ts = formatScheduledTime(r.startedAt, job.timezone);
             const detail =
-              r.status === 'ok'
-                ? (r.summary ?? '完成').slice(0, 120)
-                : `错误：${(r.error ?? '未知错误').slice(0, 120)}`;
+              r.status === 'error'
+                ? `错误：${(r.error ?? '未知错误').slice(0, 120)}`
+                : (r.summary ?? '完成').slice(0, 120);
             return `${idx + 1}. ${icon} ${ts}（耗时 ${durationSec}s）\n   ${detail}`;
           })
           .join('\n\n');

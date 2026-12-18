@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { BotRegistry } from '../bots/bot-registry.js';
+import { detectSkillNamesFromToolEvent } from '../bots/skill-auditor.js';
 import { ensureIsolatedDirPermissions } from '../bots/workspace-sync.js';
 import { getBotPaths } from '../config/paths.js';
+import type { BroadcastMessageRecord } from '../memory/sqlite-store.js';
 import type { AcpClient } from '../runtime/acp-client.js';
 import type {
   AcpConfigOption,
@@ -49,9 +51,18 @@ interface PendingInteraction {
 }
 
 /** Build ACP prompt content blocks from an inbound message, normalizing image MIME types by magic bytes. */
-export function buildInboundPromptBlocks(message: InboundMessage): AcpContentBlock[] {
+export function buildInboundPromptBlocks(
+  message: InboundMessage,
+  broadcastContext?: BroadcastMessageRecord | null,
+): AcpContentBlock[] {
   const parts: string[] = [];
-  if (message.quote?.text) {
+  if (broadcastContext) {
+    const kindLabel = broadcastContext.kind === 'quota_alert' ? '订阅额度提醒' : '定时任务广播';
+    const meta = broadcastContext.sourceId ? ` (ID: ${broadcastContext.sourceId})` : '';
+    parts.push(
+      `[回复${kindLabel}上下文]\n标题：${broadcastContext.title}${meta}\n内容：\n${broadcastContext.summary}`,
+    );
+  } else if (message.quote?.text) {
     parts.push(`[引用消息]\n> ${message.quote.text.replace(/\n/g, '\n> ')}`);
   }
 
@@ -686,6 +697,8 @@ export class TurnCoordinator {
 
     let fullText = '';
     const toolSummaries: string[] = [];
+    const recordedSkillsThisTurn = new Set<string>();
+    const botStore = this.options.sessionStore.getStore(botId);
     const toolStates = new Map<
       string,
       { title: string; kind?: string; argsText: string; outputText: string; ended: boolean }
@@ -700,6 +713,20 @@ export class TurnCoordinator {
         void stream.pushProgress?.({ kind: 'thought', title: '思考中', detail: evt.text });
       } else if (evt.type === 'tool_call') {
         sessionCtx.toolCallCount += 1;
+        for (const skillName of detectSkillNamesFromToolEvent(
+          evt.rawInput,
+          evt.locations,
+          evt.title,
+        )) {
+          if (!recordedSkillsThisTurn.has(skillName)) {
+            recordedSkillsThisTurn.add(skillName);
+            try {
+              botStore.recordSkillUsage(skillName, sessionId);
+            } catch {
+              // ignore telemetry write failure
+            }
+          }
+        }
         const toolCallId = evt.toolCallId.trim() || `tool_${sessionCtx.toolCallCount}`;
         const argsText = formatToolInput(evt.rawInput, evt.locations);
         const outputText = extractToolResultText(evt.content, evt.rawOutput);
@@ -811,7 +838,10 @@ export class TurnCoordinator {
 
     try {
       ensureIsolatedDirPermissions(getBotPaths(botId, this.options.customHome).geminiIsolatedDir);
-      const contentBlocks = this.buildPromptBlocks(message);
+      const broadcastCtx = message.quote?.messageId
+        ? botStore.getBroadcastMessage(message.quote.messageId)
+        : null;
+      const contentBlocks = buildInboundPromptBlocks(message, broadcastCtx);
       await client.prompt(sessionId, contentBlocks);
 
       // If user sent /steer notes during execution, run follow-up prompt in same turn loop

@@ -458,7 +458,7 @@ export function buildCronListCard(
         ? formatScheduledTime(job.nextRunAt, job.timezone)
         : '已暂停';
       const lastStr = job.lastRunAt
-        ? `${job.lastStatus === 'ok' ? '✅' : '❌'} ${formatScheduledTime(job.lastRunAt, job.timezone)}`
+        ? `${job.lastStatus === 'ok' ? '✅' : job.lastStatus === 'skipped' ? '⏭️' : '❌'} ${formatScheduledTime(job.lastRunAt, job.timezone)}`
         : '尚未执行';
 
       elements.push({
@@ -504,6 +504,7 @@ export function buildCronListCard(
 
       const metaParts: string[] = [];
       if (job.model) metaParts.push(`模型：\`${job.model}\``);
+      if (job.preflightCmd) metaParts.push(`预检：\`${job.preflightCmd.slice(0, 40)}\``);
       if (job.lastError) metaParts.push(`⚠️ ${job.lastError.slice(0, 80)}`);
       if (metaParts.length > 0) {
         elements.push({
