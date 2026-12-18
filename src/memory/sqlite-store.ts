@@ -129,6 +129,7 @@ export interface QuotaAlertStateRecord {
 
 export class BotSqliteStore {
   private readonly db: DatabaseSync;
+  private ftsEnabled = false;
 
   constructor(dbPath: string) {
     ensureDir(dirname(dbPath));
@@ -170,24 +171,6 @@ export class BotSqliteStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id DESC);
-
-      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-        content,
-        session_id UNINDEXED,
-        role UNINDEXED,
-        content='messages',
-        content_rowid='id'
-      );
-
-      CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-        INSERT INTO messages_fts(rowid, content, session_id, role)
-        VALUES (new.id, new.content, new.session_id, new.role);
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-        INSERT INTO messages_fts(messages_fts, rowid, content, session_id, role)
-        VALUES ('delete', old.id, old.content, old.session_id, old.role);
-      END;
 
       CREATE TABLE IF NOT EXISTS memory_notes (
         id TEXT PRIMARY KEY,
@@ -300,6 +283,33 @@ export class BotSqliteStore {
     `);
     this.ensureColumn('cron_jobs', 'preflight_cmd', 'TEXT');
     this.ensureColumn('cron_jobs', 'silent_token', 'TEXT');
+
+    // Enable FTS5 full-text index when supported by the runtime SQLite build
+    // (Node 22.13–22.15 may omit SQLITE_ENABLE_FTS5; searchMessages gracefully falls back to LIKE).
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+          content,
+          session_id UNINDEXED,
+          role UNINDEXED,
+          content='messages',
+          content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+          INSERT INTO messages_fts(rowid, content, session_id, role)
+          VALUES (new.id, new.content, new.session_id, new.role);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, content, session_id, role)
+          VALUES ('delete', old.id, old.content, old.session_id, old.role);
+        END;
+      `);
+      this.ftsEnabled = true;
+    } catch {
+      this.ftsEnabled = false;
+    }
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -427,29 +437,31 @@ export class BotSqliteStore {
     const cleaned = query.trim();
     if (!cleaned) return [];
 
-    // Try FTS5 MATCH first (works great for English/tokenized queries)
-    try {
-      const ftsQuery = cleaned
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((tok) => `"${tok.replace(/"/g, '""')}"`)
-        .join(' OR ');
-      if (ftsQuery) {
-        const rows = this.db
-          .prepare(
-            `SELECT m.* FROM messages_fts f
-             JOIN messages m ON m.id = f.rowid
-             WHERE messages_fts MATCH ?
-             ORDER BY bm25(messages_fts)
-             LIMIT ?`,
-          )
-          .all(ftsQuery, limit) as Array<Record<string, unknown>>;
-        if (rows.length > 0) {
-          return rows.map((r) => this.mapMessage(r));
+    // Try FTS5 MATCH first when available (works great for English/tokenized queries)
+    if (this.ftsEnabled) {
+      try {
+        const ftsQuery = cleaned
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((tok) => `"${tok.replace(/"/g, '""')}"`)
+          .join(' OR ');
+        if (ftsQuery) {
+          const rows = this.db
+            .prepare(
+              `SELECT m.* FROM messages_fts f
+               JOIN messages m ON m.id = f.rowid
+               WHERE messages_fts MATCH ?
+               ORDER BY bm25(messages_fts)
+               LIMIT ?`,
+            )
+            .all(ftsQuery, limit) as Array<Record<string, unknown>>;
+          if (rows.length > 0) {
+            return rows.map((r) => this.mapMessage(r));
+          }
         }
+      } catch {
+        // Fall back to LIKE below on syntax issues or CJK substring queries
       }
-    } catch {
-      // Fall back to LIKE below on syntax issues or CJK substring queries
     }
 
     // Fallback LIKE search for CJK unspaced substrings
