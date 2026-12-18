@@ -16,6 +16,7 @@ export interface RunHeadlessOptions {
   prompt: string;
   jsonSchema?: Record<string, unknown>;
   model?: string;
+  mode?: 'plan' | 'accept-edits' | 'auto';
   timeoutMs?: number;
   customHome?: string;
 }
@@ -34,7 +35,7 @@ export async function runHeadlessStructured<T = unknown>(
     'json',
     '--disable-slash-commands',
     '--mode',
-    'plan',
+    options.mode ?? 'plan',
   ];
   if (options.model) {
     args.push('--model', options.model);

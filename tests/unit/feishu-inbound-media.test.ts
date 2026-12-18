@@ -501,4 +501,170 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('blocks unauthorized DM/group messages BEFORE any REST lookups or media downloads', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-bot-adapter-preflight-'));
+    try {
+      const messageGetCalls: string[] = [];
+      const resourceCalls: string[] = [];
+      const fakeClient = {
+        im: {
+          v1: {
+            message: {
+              get: async ({ path }: { path: { message_id: string } }) => {
+                messageGetCalls.push(path.message_id);
+                if (path.message_id === 'om_other_user_parent') {
+                  return {
+                    data: {
+                      items: [
+                        {
+                          message_id: 'om_other_user_parent',
+                          msg_type: 'text',
+                          sender: { id: 'ou_colleague', sender_type: 'user' },
+                          body: { content: JSON.stringify({ text: '普通消息' }) },
+                        },
+                      ],
+                    },
+                  };
+                }
+                if (path.message_id === 'om_bot_parent') {
+                  return {
+                    data: {
+                      items: [
+                        {
+                          message_id: 'om_bot_parent',
+                          msg_type: 'text',
+                          sender: { id: 'cli_bot', sender_type: 'app' },
+                          body: { content: JSON.stringify({ text: '机器人回复' }) },
+                        },
+                      ],
+                    },
+                  };
+                }
+                return { data: { items: [] } };
+              },
+            },
+            messageResource: {
+              get: async ({ path }: { path: { file_key: string } }) => {
+                resourceCalls.push(path.file_key);
+                return { getReadableStream: () => Readable.from([PNG_BYTES]) };
+              },
+            },
+          },
+        },
+      } as unknown as lark.Client;
+
+      const adapter = new FeishuChannelAdapter(
+        'bot-preflight',
+        {
+          id: 'fs-preflight',
+          type: 'feishu',
+          enabled: true,
+          appId: 'cli_test',
+          appSecret: 'sec_test',
+          domain: 'feishu',
+          access: {
+            dmPolicy: 'allowlist',
+            allowedUsers: ['ou_owner'],
+            groupPolicy: 'allowlist',
+            allowedGroups: ['oc_allowed_grp'],
+          },
+          ux: { enableLiveCot: false, enableSlashPanelSync: false, showToolDetails: false },
+        },
+        { customHome: tmpRoot },
+      );
+      (adapter as unknown as { transport: { client: lark.Client; getBotOpenId: () => string } }).transport = {
+        client: fakeClient,
+        getBotOpenId: () => 'ou_bot',
+      };
+
+      // 1. Unauthorized DM sender sending merge_forward + image must be rejected with zero REST/media calls
+      const deniedDm = await adapter.normalizeInboundMessage({
+        header: { event_id: 'evt_dm_deny' },
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_stranger' } },
+        message: {
+          message_id: 'om_dm_mf',
+          chat_id: 'oc_dm_1',
+          chat_type: 'p2p',
+          message_type: 'merge_forward',
+          content: '{}',
+        },
+      });
+      expect(deniedDm).toBeNull();
+      expect(messageGetCalls).toEqual([]);
+      expect(resourceCalls).toEqual([]);
+
+      // 2. Unlisted group chat with @mention must be rejected with zero REST/media calls
+      const deniedGroup = await adapter.normalizeInboundMessage({
+        header: { event_id: 'evt_grp_deny' },
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+        message: {
+          message_id: 'om_grp_img',
+          chat_id: 'oc_unlisted_grp',
+          chat_type: 'group',
+          message_type: 'image',
+          content: JSON.stringify({ image_key: 'img_secret' }),
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Bot' }],
+        },
+      });
+      expect(deniedGroup).toBeNull();
+      expect(messageGetCalls).toEqual([]);
+      expect(resourceCalls).toEqual([]);
+
+      // 3. Allowed group without @mention and without parent_id must be rejected with zero calls
+      const unmentionedGroup = await adapter.normalizeInboundMessage({
+        header: { event_id: 'evt_grp_chatter' },
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+        message: {
+          message_id: 'om_grp_chatter',
+          chat_id: 'oc_allowed_grp',
+          chat_type: 'group',
+          message_type: 'image',
+          content: JSON.stringify({ image_key: 'img_chatter' }),
+        },
+      });
+      expect(unmentionedGroup).toBeNull();
+      expect(messageGetCalls).toEqual([]);
+      expect(resourceCalls).toEqual([]);
+
+      // 4. Allowed group replying to a non-bot user checks parent once, then aborts before downloading image
+      const replyToOther = await adapter.normalizeInboundMessage({
+        header: { event_id: 'evt_grp_reply_other' },
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+        message: {
+          message_id: 'om_grp_reply_other',
+          parent_id: 'om_other_user_parent',
+          chat_id: 'oc_allowed_grp',
+          chat_type: 'group',
+          message_type: 'image',
+          content: JSON.stringify({ image_key: 'img_should_not_dl' }),
+        },
+      });
+      expect(replyToOther).toBeNull();
+      expect(messageGetCalls).toEqual(['om_other_user_parent']);
+      expect(resourceCalls).toEqual([]);
+
+      // 5. Allowed group replying to the bot reuses the prefetched parent items (only 1 get call) and downloads media
+      messageGetCalls.length = 0;
+      const replyToBot = await adapter.normalizeInboundMessage({
+        header: { event_id: 'evt_grp_reply_bot' },
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+        message: {
+          message_id: 'om_grp_reply_bot',
+          parent_id: 'om_bot_parent',
+          chat_id: 'oc_allowed_grp',
+          chat_type: 'group',
+          message_type: 'image',
+          content: JSON.stringify({ image_key: 'img_for_bot' }),
+        },
+      });
+      expect(replyToBot).not.toBeNull();
+      expect(replyToBot?.isReplyToBot).toBe(true);
+      expect(replyToBot?.quote?.text).toBe('机器人回复');
+      expect(messageGetCalls).toEqual(['om_bot_parent']);
+      expect(resourceCalls).toEqual(['img_for_bot']);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

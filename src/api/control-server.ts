@@ -1,10 +1,12 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
-import { ChannelBindingSchema } from '../config/schema.js';
+import { ChannelBindingSchema, QuotaAlertConfigSchema } from '../config/schema.js';
 import { loadGlobalConfig } from '../config/store.js';
 import type { EvolutionEngine } from '../evolution/evolution-engine.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
+import type { CronJobType } from '../memory/sqlite-store.js';
+import type { SchedulerService } from '../scheduler/cron-service.js';
 import type { ChannelManager } from '../semantic/channel-adapter.js';
 import type { SessionStore } from '../semantic/session-store.js';
 
@@ -13,6 +15,7 @@ export interface ControlServerOptions {
   sessionStore: SessionStore;
   channelManager: ChannelManager;
   evolutionEngine: EvolutionEngine;
+  scheduler?: SchedulerService;
   onReloadChannels?: (botId?: string) => Promise<{ started: string[]; stopped: string[] }>;
 }
 
@@ -229,6 +232,103 @@ export class ControlPlaneServer {
             ? pm.applyProposal(botId, pid, store)
             : pm.rejectProposal(botId, pid, store);
         sendJson(res, 200, { proposal: updated });
+        return;
+      }
+
+      if (sub === 'cron' && method === 'GET') {
+        const jobs = this.options.scheduler
+          ? this.options.scheduler.listJobs(botId)
+          : this.options.sessionStore.getStore(botId).listCronJobs();
+        sendJson(res, 200, { jobs });
+        return;
+      }
+
+      if (sub === 'cron' && method === 'POST') {
+        if (!this.options.scheduler) {
+          sendJson(res, 503, { error: 'Scheduler is not enabled' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const created = this.options.scheduler.createJob(botId, {
+          name: typeof body.name === 'string' ? body.name : undefined,
+          schedule: String(body.schedule ?? ''),
+          timezone: typeof body.timezone === 'string' ? body.timezone : 'auto',
+          jobType: (typeof body.jobType === 'string' ? body.jobType : 'prompt') as CronJobType,
+          prompt: String(body.prompt ?? ''),
+          model: typeof body.model === 'string' ? body.model : null,
+          channelId: String(body.channelId ?? ''),
+          chatId: String(body.chatId ?? ''),
+          chatType: body.chatType === 'group' ? 'group' : 'p2p',
+          threadId: typeof body.threadId === 'string' ? body.threadId : null,
+          enabled: body.enabled !== false,
+        });
+        sendJson(res, 201, { job: created });
+        return;
+      }
+
+      const cronRunMatch = /^cron\/([^/]+)\/run$/.exec(sub);
+      if (cronRunMatch && method === 'POST') {
+        if (!this.options.scheduler) {
+          sendJson(res, 503, { error: 'Scheduler is not enabled' });
+          return;
+        }
+        const outcome = await this.options.scheduler.runJobNow(botId, cronRunMatch[1]);
+        sendJson(res, 200, outcome);
+        return;
+      }
+
+      const cronJobMatch = /^cron\/([^/]+)$/.exec(sub);
+      if (cronJobMatch && method === 'PATCH') {
+        if (!this.options.scheduler) {
+          sendJson(res, 503, { error: 'Scheduler is not enabled' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (typeof body.enabled !== 'boolean') {
+          sendJson(res, 400, { error: 'Missing boolean field "enabled"' });
+          return;
+        }
+        const job = this.options.scheduler.setJobEnabled(botId, cronJobMatch[1], body.enabled);
+        sendJson(res, 200, { job });
+        return;
+      }
+
+      if (cronJobMatch && method === 'DELETE') {
+        if (!this.options.scheduler) {
+          sendJson(res, 503, { error: 'Scheduler is not enabled' });
+          return;
+        }
+        const deleted = this.options.scheduler.deleteJob(botId, cronJobMatch[1]);
+        sendJson(res, 200, { deleted: true, job: deleted });
+        return;
+      }
+
+      if (sub === 'quota-alert' && method === 'GET') {
+        sendJson(res, 200, { quotaAlert: registry.getBot(botId).quotaAlert });
+        return;
+      }
+
+      if (sub === 'quota-alert' && method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const current = registry.getBot(botId).quotaAlert;
+        const parsed = QuotaAlertConfigSchema.parse({ ...current, ...body });
+        const updated = this.options.scheduler
+          ? this.options.scheduler.updateQuotaAlertConfig(botId, parsed)
+          : registry.updateBot(botId, (b) => ({ ...b, quotaAlert: parsed })).quotaAlert;
+        sendJson(res, 200, { quotaAlert: updated });
+        return;
+      }
+
+      if (sub === 'quota-alert/check' && method === 'POST') {
+        if (!this.options.scheduler) {
+          sendJson(res, 503, { error: 'Scheduler is not enabled' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const outcome = await this.options.scheduler.checkQuotaAlertsForBot(botId, {
+          force: body.force === true,
+        });
+        sendJson(res, 200, outcome);
         return;
       }
     }

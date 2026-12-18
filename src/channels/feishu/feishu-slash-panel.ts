@@ -21,6 +21,8 @@ const SLASH_MANIFEST = [
   { command: 'rollback', icon: 'clear_outlined', default: '查看或回滚演化快照', en_us: 'View or rollback evolution snapshots' },
   { command: 'status', icon: 'ai-functions_outlined', default: '查看运行与渠道状态', en_us: 'Show status' },
   { command: 'usage', icon: 'ai-functions_outlined', default: '查看订阅额度与刷新时间', en_us: 'View subscription quota usage' },
+  { command: 'cron', icon: 'ai-functions_outlined', default: '管理定时任务 (list/add/run/pause/del)', en_us: 'Manage scheduled cron jobs' },
+  { command: 'quota', icon: 'ai-functions_outlined', default: '配置订阅额度与重置前余量提醒', en_us: 'Configure quota alerts' },
   { command: 'help', icon: 'chat-ai_outlined', default: '查看命令帮助', en_us: 'Show help' },
 ];
 

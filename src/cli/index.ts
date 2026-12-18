@@ -7,11 +7,18 @@ import { initHomeStorage, loadGlobalConfig } from '../config/store.js';
 import { EvolutionEngine } from '../evolution/evolution-engine.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
 import { AgyBotGateway } from '../gateway/daemon.js';
-import { BotSqliteStore } from '../memory/sqlite-store.js';
+import { BotSqliteStore, type CronJobType } from '../memory/sqlite-store.js';
+import { formatScheduledTime } from '../scheduler/cron-expr.js';
+import {
+  formatQuotaAlertConfigMarkdown,
+  SchedulerService,
+} from '../scheduler/cron-service.js';
+import { formatQuotaAlertMarkdown } from '../scheduler/quota-monitor.js';
 import { ChannelManager } from '../semantic/channel-adapter.js';
 import { SessionStore } from '../semantic/session-store.js';
 import { runBotOnboardWizard, triggerGatewayReload } from './onboard.js';
 import { runInteractiveSetupMenu } from './setup-menu.js';
+import { runWeixinChannelBinding } from './weixin-bind.js';
 
 export function buildCli(): Command {
   const program = new Command();
@@ -142,10 +149,17 @@ export function buildCli(): Command {
       const bot = new BotRegistry(homeOf()).getBot(id);
       const masked = {
         ...bot,
-        channels: bot.channels.map((c) => ({
-          ...c,
-          appSecret: c.appSecret.startsWith('env:') ? c.appSecret : '***REDACTED***',
-        })),
+        channels: bot.channels.map((c) =>
+          c.type === 'feishu'
+            ? {
+                ...c,
+                appSecret: c.appSecret.startsWith('env:') ? c.appSecret : '***REDACTED***',
+              }
+            : {
+                ...c,
+                botToken: c.botToken.startsWith('env:') ? c.botToken : '***REDACTED***',
+              },
+        ),
       };
       console.log(JSON.stringify(masked, null, 2));
     });
@@ -245,9 +259,45 @@ export function buildCli(): Command {
     });
 
   channelCmd
+    .command('add-weixin <botId>')
+    .description('Bind a Weixin (iLink ClawBot) channel to a bot via terminal QR scan')
+    .option('--id <channelId>', 'Channel binding id')
+    .option('--dm-policy <policy>', 'open or allowlist', 'allowlist')
+    .option('--progress <mode>', 'typing, milestone or off', 'typing')
+    .option('--max-chunks <n>', 'Max chunks sent per turn', '3')
+    .action(async (botId: string, opts) => {
+      const maxChunks = Number(opts.maxChunks);
+      if (!Number.isInteger(maxChunks) || maxChunks < 1 || maxChunks > 8) {
+        throw new Error('--max-chunks must be an integer between 1 and 8');
+      }
+      if (opts.dmPolicy !== 'open' && opts.dmPolicy !== 'allowlist') {
+        throw new Error('--dm-policy must be "open" or "allowlist"');
+      }
+      if (!['typing', 'milestone', 'off'].includes(opts.progress)) {
+        throw new Error('--progress must be "typing", "milestone" or "off"');
+      }
+      await runWeixinChannelBinding({
+        botId,
+        customHome: homeOf(),
+        channelId: opts.id,
+        dmPolicy: opts.dmPolicy,
+        progress: opts.progress,
+        maxChunks,
+      });
+    });
+
+  channelCmd
     .command('qr <botId>')
-    .description('Create and bind a new Feishu app to an existing bot via QR code scan')
-    .action(async (botId: string) => {
+    .description('Bind a new Feishu app or Weixin iLink ClawBot to an existing bot via QR code scan')
+    .option('--type <type>', 'Channel type (feishu|weixin)', 'feishu')
+    .action(async (botId: string, opts) => {
+      if (opts.type === 'weixin') {
+        await runWeixinChannelBinding({ botId, customHome: homeOf() });
+        return;
+      }
+      if (opts.type !== 'feishu') {
+        throw new Error(`Unsupported channel type: ${opts.type}`);
+      }
       await runBotOnboardWizard({ initialBotId: botId, customHome: homeOf(), qrOnly: true });
     });
 
@@ -356,6 +406,314 @@ export function buildCli(): Command {
     .action((botId: string, refOrSteps = '1') => {
       const res = new GitVersioner(botId, homeOf()).rollback(refOrSteps);
       console.log(`Rolled back "${botId}" to ${res.targetSha.slice(0, 7)}`);
+    });
+
+  const cronCmd = program.command('cron').description('Manage scheduled cron jobs for a bot');
+
+  cronCmd
+    .command('list <botId>')
+    .description('List scheduled cron jobs for a bot')
+    .action((botId: string) => {
+      const sessionStore = new SessionStore(homeOf());
+      try {
+        const scheduler = new SchedulerService({
+          customHome: homeOf(),
+          sessionStore,
+          channelManager: new ChannelManager(),
+        });
+        const jobs = scheduler.listJobs(botId);
+        if (jobs.length === 0) {
+          console.log('No cron jobs configured.');
+          return;
+        }
+        for (const j of jobs) {
+          const state = j.enabled ? 'enabled' : 'paused';
+          const next = j.enabled ? formatScheduledTime(j.nextRunAt, j.timezone) : 'paused';
+          console.log(
+            `[${state}] ${j.id} | ${j.schedule} (${j.timezone}) | ${j.jobType} | next=${next} | ${j.name}`,
+          );
+        }
+      } finally {
+        sessionStore.closeAll();
+      }
+    });
+
+  cronCmd
+    .command('add <botId>')
+    .description('Create a scheduled cron job for a bot')
+    .requiredOption('-s, --schedule <expr>', '5-field cron expression or shortcut (@hourly/@daily/@weekly)')
+    .option('-p, --prompt <text>', 'Prompt or reminder text', '')
+    .option('--type <type>', 'Job type: prompt | text | usage_report', 'prompt')
+    .option('--name <name>', 'Optional display name')
+    .option('--model <model>', 'Optional model override for prompt jobs')
+    .option('--tz <timezone>', 'IANA timezone or "auto"', 'auto')
+    .option('--channel <channelId>', 'Target channel ID (optional, auto-routes if omitted)', '')
+    .option('--chat <chatId>', 'Target chat ID (optional, auto-routes if omitted)', '')
+    .option('--chat-type <chatType>', 'Target chat type: p2p | group', 'p2p')
+    .action((botId: string, opts) => {
+      const sessionStore = new SessionStore(homeOf());
+      try {
+        const scheduler = new SchedulerService({
+          customHome: homeOf(),
+          sessionStore,
+          channelManager: new ChannelManager(),
+        });
+        const rawType = String(opts.type ?? 'prompt').toLowerCase();
+        const jobType: CronJobType =
+          rawType === 'usage' || rawType === 'usage_report'
+            ? 'usage_report'
+            : rawType === 'text'
+              ? 'text'
+              : 'prompt';
+        const created = scheduler.createJob(botId, {
+          name: opts.name,
+          schedule: opts.schedule,
+          timezone: opts.tz,
+          jobType,
+          prompt: opts.prompt,
+          model: opts.model,
+          channelId: opts.channel || '',
+          chatId: opts.chat || '',
+          chatType: opts.chatType === 'group' ? 'group' : 'p2p',
+        });
+        console.log(
+          `Created cron job ${created.id} (${created.name}) | schedule="${created.schedule}" | next=${formatScheduledTime(created.nextRunAt, created.timezone)}`,
+        );
+      } finally {
+        sessionStore.closeAll();
+      }
+    });
+
+  cronCmd
+    .command('pause <botId> <jobRef>')
+    .description('Pause a scheduled cron job')
+    .action((botId: string, jobRef: string) => {
+      const sessionStore = new SessionStore(homeOf());
+      try {
+        const scheduler = new SchedulerService({
+          customHome: homeOf(),
+          sessionStore,
+          channelManager: new ChannelManager(),
+        });
+        const updated = scheduler.setJobEnabled(botId, jobRef, false);
+        console.log(`Paused cron job ${updated.id} (${updated.name})`);
+      } finally {
+        sessionStore.closeAll();
+      }
+    });
+
+  cronCmd
+    .command('resume <botId> <jobRef>')
+    .description('Resume a paused cron job')
+    .action((botId: string, jobRef: string) => {
+      const sessionStore = new SessionStore(homeOf());
+      try {
+        const scheduler = new SchedulerService({
+          customHome: homeOf(),
+          sessionStore,
+          channelManager: new ChannelManager(),
+        });
+        const updated = scheduler.setJobEnabled(botId, jobRef, true);
+        console.log(
+          `Resumed cron job ${updated.id} (${updated.name}) | next=${formatScheduledTime(updated.nextRunAt, updated.timezone)}`,
+        );
+      } finally {
+        sessionStore.closeAll();
+      }
+    });
+
+  cronCmd
+    .command('delete <botId> <jobRef>')
+    .description('Delete a scheduled cron job')
+    .action((botId: string, jobRef: string) => {
+      const sessionStore = new SessionStore(homeOf());
+      try {
+        const scheduler = new SchedulerService({
+          customHome: homeOf(),
+          sessionStore,
+          channelManager: new ChannelManager(),
+        });
+        const deleted = scheduler.deleteJob(botId, jobRef);
+        console.log(`Deleted cron job ${deleted.id} (${deleted.name})`);
+      } finally {
+        sessionStore.closeAll();
+      }
+    });
+
+  cronCmd
+    .command('logs <botId> <jobRef>')
+    .description('Show recent execution history of a cron job')
+    .option('-n, --limit <n>', 'Number of runs to display', '10')
+    .action((botId: string, jobRef: string, opts) => {
+      const sessionStore = new SessionStore(homeOf());
+      try {
+        const scheduler = new SchedulerService({
+          customHome: homeOf(),
+          sessionStore,
+          channelManager: new ChannelManager(),
+        });
+        const limit = Math.max(1, Number(opts.limit) || 10);
+        const { job, runs } = scheduler.listJobRuns(botId, jobRef, limit);
+        if (runs.length === 0) {
+          console.log(`No runs recorded for ${job.id} (${job.name}).`);
+          return;
+        }
+        for (const r of runs) {
+          console.log(
+            `[${r.status}] ${formatScheduledTime(r.startedAt, job.timezone)} (${Math.round((r.finishedAt - r.startedAt) / 1000)}s) | ${r.error ?? r.summary ?? ''}`,
+          );
+        }
+      } finally {
+        sessionStore.closeAll();
+      }
+    });
+
+  cronCmd
+    .command('run <botId> <jobRef>')
+    .description('Trigger a cron job immediately (prefers running gateway for live IM delivery)')
+    .action(async (botId: string, jobRef: string) => {
+      const cfg = loadGlobalConfig(homeOf());
+      if (cfg.controlPlane.enabled) {
+        try {
+          const resp = await fetch(
+            `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/bots/${encodeURIComponent(botId)}/cron/${encodeURIComponent(jobRef)}/run`,
+            {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${cfg.controlPlane.token}`,
+                'content-type': 'application/json',
+              },
+              body: '{}',
+            },
+          );
+          if (resp.ok) {
+            const data = await resp.json();
+            console.log(JSON.stringify(data, null, 2));
+            return;
+          }
+        } catch {
+          // gateway offline: fall back to local execution
+        }
+      }
+      const sessionStore = new SessionStore(homeOf());
+      try {
+        const scheduler = new SchedulerService({
+          customHome: homeOf(),
+          sessionStore,
+          channelManager: new ChannelManager(),
+        });
+        const outcome = await scheduler.runJobNow(botId, jobRef);
+        console.log(JSON.stringify(outcome, null, 2));
+        if (outcome.status === 'error') process.exitCode = 1;
+      } finally {
+        sessionStore.closeAll();
+      }
+    });
+
+  const quotaCmd = program.command('quota').description('Manage quota alerts and pre-reset reminders');
+
+  quotaCmd
+    .command('show <botId>')
+    .description('Show quota alert configuration for a bot')
+    .action((botId: string) => {
+      const bot = new BotRegistry(homeOf()).getBot(botId);
+      console.log(formatQuotaAlertConfigMarkdown(bot.quotaAlert));
+    });
+
+  quotaCmd
+    .command('set <botId>')
+    .description('Configure quota alerts and weekly pre-reset surplus reminders')
+    .option('--enable', 'Enable quota alerts')
+    .option('--disable', 'Disable quota alerts')
+    .option('--low <pct>', 'Low quota alert threshold percentage (1-95)')
+    .option('--critical <pct>', 'Critical quota alert threshold percentage (1-90)')
+    .option('--pre-reset-hours <hours>', 'Hours before weekly reset to send surplus reminder (0 to disable)')
+    .option('--pre-reset-min-pct <pct>', 'Minimum remaining % required for pre-reset reminder (1-100)')
+    .option('--interval <minutes>', 'Check interval in minutes (5-1440)')
+    .option('--windows <list>', 'Comma-separated windows to monitor: weekly,5h')
+    .option('--channel <channelId>', 'Target channel ID')
+    .option('--chat <chatId>', 'Target chat ID')
+    .option('--chat-type <type>', 'Target chat type: p2p | group')
+    .action((botId: string, opts) => {
+      const sessionStore = new SessionStore(homeOf());
+      try {
+        const scheduler = new SchedulerService({
+          customHome: homeOf(),
+          sessionStore,
+          channelManager: new ChannelManager(),
+        });
+        const patch: Record<string, unknown> = {};
+        if (opts.enable) patch.enabled = true;
+        if (opts.disable) patch.enabled = false;
+        if (opts.low !== undefined) patch.lowThresholdPct = Number(opts.low);
+        if (opts.critical !== undefined) patch.criticalThresholdPct = Number(opts.critical);
+        if (opts.preResetHours !== undefined) patch.preResetHours = Number(opts.preResetHours);
+        if (opts.preResetMinPct !== undefined)
+          patch.preResetMinRemainingPct = Number(opts.preResetMinPct);
+        if (opts.interval !== undefined) patch.checkIntervalMinutes = Number(opts.interval);
+        if (opts.windows !== undefined) {
+          patch.monitorWindows = String(opts.windows)
+            .split(',')
+            .map((w) => w.trim())
+            .filter(Boolean);
+        }
+        if (opts.channel !== undefined) patch.targetChannelId = String(opts.channel) || undefined;
+        if (opts.chat !== undefined) patch.targetChatId = String(opts.chat) || undefined;
+        if (opts.chatType !== undefined) patch.targetChatType = opts.chatType;
+
+        const updated = scheduler.updateQuotaAlertConfig(botId, patch);
+        console.log(formatQuotaAlertConfigMarkdown(updated));
+      } finally {
+        sessionStore.closeAll();
+      }
+    });
+
+  quotaCmd
+    .command('check <botId>')
+    .description('Run a quota alert check now (prefers running gateway for live IM delivery)')
+    .option('--force', 'Bypass deduplication state for this check', false)
+    .action(async (botId: string, opts) => {
+      const cfg = loadGlobalConfig(homeOf());
+      if (cfg.controlPlane.enabled) {
+        try {
+          const resp = await fetch(
+            `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/bots/${encodeURIComponent(botId)}/quota-alert/check`,
+            {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${cfg.controlPlane.token}`,
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({ force: Boolean(opts.force) }),
+            },
+          );
+          if (resp.ok) {
+            const data = await resp.json();
+            console.log(JSON.stringify(data, null, 2));
+            return;
+          }
+        } catch {
+          // gateway offline: fall back to local check
+        }
+      }
+      const sessionStore = new SessionStore(homeOf());
+      try {
+        const scheduler = new SchedulerService({
+          customHome: homeOf(),
+          sessionStore,
+          channelManager: new ChannelManager(),
+        });
+        const outcome = await scheduler.checkQuotaAlertsForBot(botId, {
+          force: Boolean(opts.force),
+        });
+        if (outcome.findings.length === 0) {
+          console.log('No quota alerts triggered.');
+        } else {
+          console.log(formatQuotaAlertMarkdown(outcome.findings));
+        }
+      } finally {
+        sessionStore.closeAll();
+      }
     });
 
   const gatewayCmd = program.command('gateway').description('Manage gateway & interactive setup (hermes-style)');

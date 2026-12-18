@@ -64,6 +64,48 @@ export interface OutboundArtifactQueueItem {
   createdAt: number;
 }
 
+export type CronJobType = 'prompt' | 'text' | 'usage_report';
+
+export interface CronJobRecord {
+  id: string;
+  name: string;
+  schedule: string;
+  timezone: string;
+  jobType: CronJobType;
+  prompt: string;
+  model: string | null;
+  channelId: string;
+  chatId: string;
+  chatType: 'p2p' | 'group';
+  threadId: string | null;
+  enabled: boolean;
+  lastRunAt: number | null;
+  lastStatus: 'ok' | 'error' | null;
+  lastError: string | null;
+  lastSummary: string | null;
+  nextRunAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CronRunRecord {
+  id: number;
+  jobId: string;
+  startedAt: number;
+  finishedAt: number;
+  status: 'ok' | 'error';
+  summary: string | null;
+  error: string | null;
+}
+
+export interface QuotaAlertStateRecord {
+  alertKey: string;
+  lastLevel: string;
+  lastPct: number;
+  resetTime: string;
+  notifiedAt: number;
+}
+
 export class BotSqliteStore {
   private readonly db: DatabaseSync;
 
@@ -163,6 +205,48 @@ export class BotSqliteStore {
         caption TEXT,
         status TEXT NOT NULL DEFAULT 'pending',
         created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS cron_jobs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        schedule TEXT NOT NULL,
+        timezone TEXT NOT NULL DEFAULT 'auto',
+        job_type TEXT NOT NULL DEFAULT 'prompt',
+        prompt TEXT NOT NULL DEFAULT '',
+        model TEXT,
+        channel_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        chat_type TEXT NOT NULL DEFAULT 'p2p',
+        thread_id TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at INTEGER,
+        last_status TEXT,
+        last_error TEXT,
+        last_summary TEXT,
+        next_run_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_cron_jobs_enabled_next ON cron_jobs(enabled, next_run_at);
+
+      CREATE TABLE IF NOT EXISTS cron_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        summary TEXT,
+        error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_cron_runs_job ON cron_runs(job_id, id DESC);
+
+      CREATE TABLE IF NOT EXISTS quota_alert_state (
+        alert_key TEXT PRIMARY KEY,
+        last_level TEXT NOT NULL,
+        last_pct INTEGER NOT NULL,
+        reset_time TEXT NOT NULL DEFAULT '',
+        notified_at INTEGER NOT NULL
       );
     `);
   }
@@ -564,6 +648,259 @@ export class BotSqliteStore {
       caption: r.caption ? String(r.caption) : null,
       status: 'sent' as const,
       createdAt: Number(r.created_at),
+    }));
+  }
+
+  // ── Cron Jobs & Run History ──────────────────────────────────────────────
+
+  createCronJob(input: {
+    id?: string;
+    name: string;
+    schedule: string;
+    timezone?: string;
+    jobType?: CronJobType;
+    prompt: string;
+    model?: string | null;
+    channelId: string;
+    chatId: string;
+    chatType?: 'p2p' | 'group';
+    threadId?: string | null;
+    enabled?: boolean;
+    nextRunAt?: number | null;
+  }): CronJobRecord {
+    const id = input.id ?? `cron_${randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO cron_jobs (
+           id, name, schedule, timezone, job_type, prompt, model,
+           channel_id, chat_id, chat_type, thread_id, enabled,
+           next_run_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.schedule,
+        input.timezone ?? 'auto',
+        input.jobType ?? 'prompt',
+        input.prompt,
+        input.model ?? null,
+        input.channelId,
+        input.chatId,
+        input.chatType ?? 'p2p',
+        input.threadId ?? null,
+        input.enabled === false ? 0 : 1,
+        input.nextRunAt ?? null,
+        now,
+        now,
+      );
+    return this.getCronJob(id)!;
+  }
+
+  getCronJob(id: string): CronJobRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM cron_jobs WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapCronJob(row) : null;
+  }
+
+  listCronJobs(options?: { enabledOnly?: boolean }): CronJobRecord[] {
+    const rows = options?.enabledOnly
+      ? (this.db
+          .prepare('SELECT * FROM cron_jobs WHERE enabled = 1 ORDER BY created_at ASC')
+          .all() as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM cron_jobs ORDER BY created_at ASC')
+          .all() as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapCronJob(r));
+  }
+
+  updateCronJob(
+    id: string,
+    patch: Partial<{
+      name: string;
+      schedule: string;
+      timezone: string;
+      jobType: CronJobType;
+      prompt: string;
+      model: string | null;
+      channelId: string;
+      chatId: string;
+      chatType: 'p2p' | 'group';
+      threadId: string | null;
+      enabled: boolean;
+      lastRunAt: number | null;
+      lastStatus: 'ok' | 'error' | null;
+      lastError: string | null;
+      lastSummary: string | null;
+      nextRunAt: number | null;
+    }>,
+  ): CronJobRecord | null {
+    const existing = this.getCronJob(id);
+    if (!existing) return null;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `UPDATE cron_jobs
+         SET name = ?, schedule = ?, timezone = ?, job_type = ?, prompt = ?, model = ?,
+             channel_id = ?, chat_id = ?, chat_type = ?, thread_id = ?, enabled = ?,
+             last_run_at = ?, last_status = ?, last_error = ?, last_summary = ?,
+             next_run_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.schedule ?? existing.schedule,
+        patch.timezone ?? existing.timezone,
+        patch.jobType ?? existing.jobType,
+        patch.prompt ?? existing.prompt,
+        patch.model !== undefined ? patch.model : existing.model,
+        patch.channelId ?? existing.channelId,
+        patch.chatId ?? existing.chatId,
+        patch.chatType ?? existing.chatType,
+        patch.threadId !== undefined ? patch.threadId : existing.threadId,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        patch.lastRunAt !== undefined ? patch.lastRunAt : existing.lastRunAt,
+        patch.lastStatus !== undefined ? patch.lastStatus : existing.lastStatus,
+        patch.lastError !== undefined ? patch.lastError : existing.lastError,
+        patch.lastSummary !== undefined ? patch.lastSummary : existing.lastSummary,
+        patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt,
+        now,
+        id,
+      );
+    return this.getCronJob(id);
+  }
+
+  deleteCronJob(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM cron_jobs WHERE id = ?').run(id);
+    this.db.prepare('DELETE FROM cron_runs WHERE job_id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  recordCronRun(input: {
+    jobId: string;
+    startedAt: number;
+    finishedAt: number;
+    status: 'ok' | 'error';
+    summary?: string | null;
+    error?: string | null;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO cron_runs (job_id, started_at, finished_at, status, summary, error)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.jobId,
+        input.startedAt,
+        input.finishedAt,
+        input.status,
+        input.summary ?? null,
+        input.error ?? null,
+      );
+    // Keep last 50 runs per job
+    this.db
+      .prepare(
+        `DELETE FROM cron_runs
+         WHERE job_id = ?
+           AND id NOT IN (
+             SELECT id FROM cron_runs WHERE job_id = ? ORDER BY id DESC LIMIT 50
+           )`,
+      )
+      .run(input.jobId, input.jobId);
+  }
+
+  listCronRuns(jobId: string, limit = 10): CronRunRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM cron_runs WHERE job_id = ? ORDER BY id DESC LIMIT ?')
+      .all(jobId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      jobId: String(r.job_id),
+      startedAt: Number(r.started_at),
+      finishedAt: Number(r.finished_at),
+      status: r.status === 'error' ? 'error' : 'ok',
+      summary: r.summary ? String(r.summary) : null,
+      error: r.error ? String(r.error) : null,
+    }));
+  }
+
+  private mapCronJob(row: Record<string, unknown>): CronJobRecord {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      schedule: String(row.schedule),
+      timezone: String(row.timezone || 'auto'),
+      jobType: (row.job_type as CronJobType) || 'prompt',
+      prompt: String(row.prompt ?? ''),
+      model: row.model ? String(row.model) : null,
+      channelId: String(row.channel_id),
+      chatId: String(row.chat_id),
+      chatType: row.chat_type === 'group' ? 'group' : 'p2p',
+      threadId: row.thread_id ? String(row.thread_id) : null,
+      enabled: Number(row.enabled) === 1,
+      lastRunAt: row.last_run_at !== null && row.last_run_at !== undefined ? Number(row.last_run_at) : null,
+      lastStatus:
+        row.last_status === 'ok' || row.last_status === 'error' ? row.last_status : null,
+      lastError: row.last_error ? String(row.last_error) : null,
+      lastSummary: row.last_summary ? String(row.last_summary) : null,
+      nextRunAt: row.next_run_at !== null && row.next_run_at !== undefined ? Number(row.next_run_at) : null,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  // ── Quota Alert Deduplication State ──────────────────────────────────────
+
+  getQuotaAlertState(alertKey: string): QuotaAlertStateRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM quota_alert_state WHERE alert_key = ?')
+      .get(alertKey) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      alertKey: String(row.alert_key),
+      lastLevel: String(row.last_level),
+      lastPct: Number(row.last_pct),
+      resetTime: String(row.reset_time ?? ''),
+      notifiedAt: Number(row.notified_at),
+    };
+  }
+
+  upsertQuotaAlertState(record: QuotaAlertStateRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO quota_alert_state (alert_key, last_level, last_pct, reset_time, notified_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(alert_key) DO UPDATE SET
+           last_level = excluded.last_level,
+           last_pct = excluded.last_pct,
+           reset_time = excluded.reset_time,
+           notified_at = excluded.notified_at`,
+      )
+      .run(
+        record.alertKey,
+        record.lastLevel,
+        record.lastPct,
+        record.resetTime,
+        record.notifiedAt,
+      );
+  }
+
+  deleteQuotaAlertState(alertKey: string): void {
+    this.db.prepare('DELETE FROM quota_alert_state WHERE alert_key = ?').run(alertKey);
+  }
+
+  listQuotaAlertStates(): QuotaAlertStateRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM quota_alert_state ORDER BY notified_at DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      alertKey: String(row.alert_key),
+      lastLevel: String(row.last_level),
+      lastPct: Number(row.last_pct),
+      resetTime: String(row.reset_time ?? ''),
+      notifiedAt: Number(row.notified_at),
     }));
   }
 }

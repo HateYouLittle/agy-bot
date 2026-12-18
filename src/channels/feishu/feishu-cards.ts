@@ -1,3 +1,5 @@
+import type { QuotaAlertConfig } from '../../config/schema.js';
+import type { CronJobRecord } from '../../memory/sqlite-store.js';
 import {
   extractGroupModels,
   formatBucketLabel,
@@ -7,6 +9,8 @@ import {
   type AgyUsageResult,
   type FormatUsageOptions,
 } from '../../runtime/usage-fetcher.js';
+import { formatScheduledTime } from '../../scheduler/cron-expr.js';
+import type { QuotaAlertFinding } from '../../scheduler/quota-monitor.js';
 import type {
   ApprovalDecision,
   ApprovalPrompt,
@@ -411,6 +415,410 @@ export function buildUsageCard(usage: AgyUsageResult, options?: FormatUsageOptio
         },
       ],
       template: 'blue',
+    },
+    body: { elements },
+  });
+}
+
+export function buildCronListCard(
+  jobs: CronJobRecord[],
+  botName: string,
+  options?: { now?: Date; timeZone?: string },
+): string {
+  const now = options?.now ?? new Date();
+  const activeCount = jobs.filter((j) => j.enabled).length;
+  const elements: unknown[] = [];
+
+  if (jobs.length === 0) {
+    elements.push(
+      markdown(
+        [
+          '暂无定时任务。可直接在聊天中创建：',
+          '- `/cron add 0 9 * * * 每天早上汇总重要待办`',
+          '- `/cron add 0 10 * * 1 --type=usage 每周一推送订阅额度`',
+          '- `/cron add 30 18 * * 1-5 --type=text 下班前记得提交代码`',
+        ].join('\n'),
+      ),
+    );
+  } else {
+    const shownJobs = jobs.slice(0, 6);
+    shownJobs.forEach((job, idx) => {
+      if (idx > 0) {
+        elements.push({ tag: 'hr' });
+      }
+      const statusDot = job.enabled ? '🟢 运行中' : '⏸️ 已暂停';
+      const typeLabel =
+        job.jobType === 'usage_report'
+          ? '额度播报'
+          : job.jobType === 'text'
+            ? '文本提醒'
+            : 'AI 任务';
+      const tzLabel = job.timezone === 'auto' ? '系统时区' : job.timezone;
+      const nextStr = job.enabled
+        ? formatScheduledTime(job.nextRunAt, job.timezone)
+        : '已暂停';
+      const lastStr = job.lastRunAt
+        ? `${job.lastStatus === 'ok' ? '✅' : '❌'} ${formatScheduledTime(job.lastRunAt, job.timezone)}`
+        : '尚未执行';
+
+      elements.push({
+        tag: 'markdown',
+        text_size: 'heading-4',
+        content: `**${idx + 1}. ${job.name}**  <font color='grey'>\`${job.id}\` · ${typeLabel}</font>`,
+      });
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'none',
+        horizontal_spacing: '8px',
+        columns: [
+          {
+            tag: 'column',
+            width: 'weighted',
+            weight: 1,
+            background_style: 'grey',
+            padding: '8px 10px 8px 10px',
+            elements: [
+              {
+                tag: 'markdown',
+                text_size: 'notation',
+                content: `<font color='grey'>状态 / 周期</font>\n${statusDot} · \`${job.schedule}\` (${tzLabel})`,
+              },
+            ],
+          },
+          {
+            tag: 'column',
+            width: 'weighted',
+            weight: 1,
+            background_style: 'grey',
+            padding: '8px 10px 8px 10px',
+            elements: [
+              {
+                tag: 'markdown',
+                text_size: 'notation',
+                content: `<font color='grey'>下次 / 上次</font>\n${nextStr} ｜ ${lastStr}`,
+              },
+            ],
+          },
+        ],
+      });
+
+      const metaParts: string[] = [];
+      if (job.model) metaParts.push(`模型：\`${job.model}\``);
+      if (job.lastError) metaParts.push(`⚠️ ${job.lastError.slice(0, 80)}`);
+      if (metaParts.length > 0) {
+        elements.push({
+          tag: 'markdown',
+          text_size: 'notation',
+          content: `<font color='grey'>${metaParts.join(' · ')}</font>`,
+        });
+      }
+
+      elements.push(
+        buttonRow([
+          {
+            label: '▶️ 立即执行',
+            type: 'default',
+            value: { kind: 'cron', action: 'cron_run', jobId: job.id },
+          },
+          {
+            label: job.enabled ? '⏸️ 暂停' : '▶️ 启用',
+            type: job.enabled ? 'default' : 'primary',
+            value: {
+              kind: 'cron',
+              action: job.enabled ? 'cron_pause' : 'cron_resume',
+              jobId: job.id,
+            },
+          },
+        ]),
+      );
+    });
+
+    if (jobs.length > shownJobs.length) {
+      elements.push({
+        tag: 'markdown',
+        text_size: 'notation',
+        content: `<font color='grey'>仅展示前 ${shownJobs.length} 条（共 ${jobs.length} 条），完整列表请运行 agy-bot cron list</font>`,
+      });
+    }
+  }
+
+  elements.push({ tag: 'hr' });
+  elements.push(
+    buttonRow([
+      {
+        label: '🔄 刷新列表',
+        type: 'default',
+        value: { kind: 'cron', action: 'cron_refresh' },
+      },
+      {
+        label: '🔔 额度提醒设置',
+        type: 'default',
+        value: { kind: 'quota', action: 'quota_show' },
+      },
+    ]),
+  );
+
+  return JSON.stringify({
+    schema: '2.0',
+    config: { update_multi: true },
+    header: {
+      title: plainText(`⏰ 定时任务 · ${botName}`),
+      subtitle: plainText(`更新于 ${formatUsageTimestamp(now, options?.timeZone, false)}`),
+      text_tag_list: [
+        {
+          tag: 'text_tag',
+          text: plainText(`${activeCount}/${jobs.length} 启用`),
+          color: activeCount > 0 ? 'green' : 'neutral',
+        },
+      ],
+      template: 'blue',
+    },
+    body: { elements },
+  });
+}
+
+export function buildQuotaAlertCard(
+  findings: QuotaAlertFinding[],
+  _usage: AgyUsageResult,
+  options?: FormatUsageOptions,
+): string {
+  const now = options?.now ?? new Date();
+  const hasCritical = findings.some((f) => f.kind === 'critical');
+  const hasLow = findings.some((f) => f.kind === 'low');
+
+  const template = hasCritical ? 'red' : hasLow ? 'orange' : 'blue';
+  const badge = hasCritical
+    ? { label: '严重低额度', color: 'red' }
+    : hasLow
+      ? { label: '低额度预警', color: 'orange' }
+      : { label: '周额临期余量', color: 'blue' };
+  const title = hasCritical
+    ? '🚨 订阅额度严重预警'
+    : hasLow
+      ? '⚠️ 订阅额度低余量预警'
+      : '⏳ 订阅周额重置前余量提醒';
+
+  const elements: unknown[] = [];
+
+  for (let i = 0; i < findings.length; i += 2) {
+    const pair = findings.slice(i, i + 2);
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'none',
+      horizontal_spacing: '8px',
+      columns: pair.map((f) => {
+        const level = getQuotaLevel(f.remainingPct / 100);
+        const color =
+          f.kind === 'critical' ? 'red' : f.kind === 'low' ? 'orange' : level.color;
+        const bar =
+          level.filled <= 0
+            ? `<font color='grey'>${'━'.repeat(8)}</font>`
+            : level.filled >= 8
+              ? `<font color='${color}'>${'━'.repeat(8)}</font>`
+              : `<font color='${color}'>${'━'.repeat(level.filled)}</font><font color='grey'>${'━'.repeat(8 - level.filled)}</font>`;
+        const kindLabel =
+          f.kind === 'critical'
+            ? '严重低额度'
+            : f.kind === 'low'
+              ? '低额度预警'
+              : '重置前余量充足';
+        const resetLines = f.resetSecondary
+          ? `${f.resetPrimary}\n${f.resetSecondary}`
+          : f.resetPrimary;
+
+        return {
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          background_style: 'grey',
+          padding: '10px 10px 10px 10px',
+          vertical_spacing: '4px',
+          vertical_align: 'top',
+          elements: [
+            {
+              tag: 'markdown',
+              text_size: 'notation',
+              content: `<font color='grey'>${f.groupName} · ${f.bucketLabel}</font>`,
+            },
+            {
+              tag: 'markdown',
+              text_size: 'heading-2',
+              content: `<font color='${color}'>**${f.remainingPct}%**</font>`,
+            },
+            {
+              tag: 'markdown',
+              text_size: 'notation',
+              content: bar,
+            },
+            {
+              tag: 'markdown',
+              text_size: 'notation',
+              content: `<font color='grey'>${kindLabel} · ${resetLines}</font>`,
+            },
+          ],
+        };
+      }),
+    });
+  }
+
+  const tip =
+    hasCritical || hasLow
+      ? '建议及时切换至更低配额消耗的模型（`/model`）或等待周期重置。'
+      : '以上模型池在周期重置前仍有较多未使用周额，趁刷新前尽情安排复杂任务吧！';
+  elements.push({
+    tag: 'markdown',
+    text_size: 'notation',
+    content: `<font color='grey'>${tip}</font>`,
+  });
+
+  elements.push(
+    buttonRow([
+      {
+        label: '📈 查看完整额度',
+        type: 'primary',
+        value: { kind: 'menu', action: 'menu_usage' },
+      },
+      {
+        label: '⚙️ 调整提醒规则',
+        type: 'default',
+        value: { kind: 'quota', action: 'quota_show' },
+      },
+    ]),
+  );
+
+  return JSON.stringify({
+    schema: '2.0',
+    config: { update_multi: true },
+    header: {
+      title: plainText(title),
+      subtitle: plainText(`检测于 ${formatUsageTimestamp(now, options?.timeZone, false)} · Antigravity`),
+      text_tag_list: [
+        {
+          tag: 'text_tag',
+          text: plainText(badge.label),
+          color: badge.color,
+        },
+      ],
+      template,
+    },
+    body: { elements },
+  });
+}
+
+export function buildQuotaConfigCard(
+  config: QuotaAlertConfig,
+  botName: string,
+  options?: { now?: Date; timeZone?: string },
+): string {
+  const now = options?.now ?? new Date();
+  const targetText =
+    config.targetChannelId && config.targetChatId
+      ? `\`${config.targetChannelId}\`\n${config.targetChatId}`
+      : '自动路由\n优先飞书最近活跃会话';
+
+  const elements: unknown[] = [
+    {
+      tag: 'column_set',
+      flex_mode: 'none',
+      horizontal_spacing: '8px',
+      columns: [
+        {
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          background_style: 'grey',
+          padding: '10px 10px 10px 10px',
+          elements: [
+            {
+              tag: 'markdown',
+              text_size: 'notation',
+              content: `<font color='grey'>低额度预警线</font>`,
+            },
+            {
+              tag: 'markdown',
+              text_size: 'heading-3',
+              content: `<font color='orange'>**≤ ${config.lowThresholdPct}%**</font>`,
+            },
+            {
+              tag: 'markdown',
+              text_size: 'notation',
+              content: `<font color='grey'>严重预警 ≤ ${config.criticalThresholdPct}%\n窗口：${config.monitorWindows.join(' + ')}</font>`,
+            },
+          ],
+        },
+        {
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          background_style: 'grey',
+          padding: '10px 10px 10px 10px',
+          elements: [
+            {
+              tag: 'markdown',
+              text_size: 'notation',
+              content: `<font color='grey'>周额重置前余量提醒</font>`,
+            },
+            {
+              tag: 'markdown',
+              text_size: 'heading-3',
+              content:
+                config.preResetHours > 0
+                  ? `<font color='blue'>**≤ ${config.preResetHours}h**</font>`
+                  : `<font color='grey'>**已关闭**</font>`,
+            },
+            {
+              tag: 'markdown',
+              text_size: 'notation',
+              content:
+                config.preResetHours > 0
+                  ? `<font color='grey'>余量 ≥ ${config.preResetMinRemainingPct}% 时提醒\n每 ${config.checkIntervalMinutes} 分钟巡检</font>`
+                  : `<font color='grey'>每 ${config.checkIntervalMinutes} 分钟巡检</font>`,
+            },
+          ],
+        },
+      ],
+    },
+    {
+      tag: 'markdown',
+      text_size: 'notation',
+      content: `<font color='grey'>推送目标：${targetText.replace('\n', ' · ')}\n自定义参数：\`/quota set low=20 critical=10 prereset=24 minpct=30 interval=30\`</font>`,
+    },
+    buttonRow([
+      {
+        label: config.enabled ? '⏸️ 关闭提醒' : '✅ 开启提醒（绑定当前会话）',
+        type: config.enabled ? 'default' : 'primary',
+        value: {
+          kind: 'quota',
+          action: config.enabled ? 'quota_off' : 'quota_on',
+        },
+      },
+      {
+        label: '🔍 立即检测',
+        type: 'default',
+        value: { kind: 'quota', action: 'quota_check' },
+      },
+      {
+        label: '📈 当前额度',
+        type: 'default',
+        value: { kind: 'menu', action: 'menu_usage' },
+      },
+    ]),
+  ];
+
+  return JSON.stringify({
+    schema: '2.0',
+    config: { update_multi: true },
+    header: {
+      title: plainText(`🔔 额度提醒配置 · ${botName}`),
+      subtitle: plainText(`更新于 ${formatUsageTimestamp(now, options?.timeZone, false)}`),
+      text_tag_list: [
+        {
+          tag: 'text_tag',
+          text: plainText(config.enabled ? '已开启' : '未开启'),
+          color: config.enabled ? 'green' : 'neutral',
+        },
+      ],
+      template: config.enabled ? 'blue' : 'grey',
     },
     body: { elements },
   });

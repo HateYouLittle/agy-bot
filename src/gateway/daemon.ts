@@ -1,9 +1,10 @@
 import { BotRegistry } from '../bots/bot-registry.js';
 import { loadGlobalConfig, reloadHomeEnv } from '../config/store.js';
 import { ControlPlaneServer } from '../api/control-server.js';
-import { FeishuChannelAdapter } from '../channels/feishu/feishu-adapter.js';
+import { createChannelAdapter } from '../channels/factory.js';
 import { EvolutionEngine } from '../evolution/evolution-engine.js';
 import { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
+import { SchedulerService } from '../scheduler/cron-service.js';
 import { ChannelManager } from '../semantic/channel-adapter.js';
 import { SessionStore } from '../semantic/session-store.js';
 import { TurnCoordinator } from '../semantic/turn-coordinator.js';
@@ -18,6 +19,7 @@ export class AgyBotGateway {
   readonly channelManager: ChannelManager;
   readonly runtimePool: BotRuntimePool;
   readonly evolutionEngine: EvolutionEngine;
+  readonly scheduler: SchedulerService;
   readonly turnCoordinator: TurnCoordinator;
   readonly controlServer: ControlPlaneServer;
   private readonly log: (msg: string) => void;
@@ -42,11 +44,19 @@ export class AgyBotGateway {
       channelManager: this.channelManager,
       onEvent: (evt) => this.controlServer?.emitEvent(evt),
     });
+    this.scheduler = new SchedulerService({
+      customHome: options.customHome,
+      sessionStore: this.sessionStore,
+      channelManager: this.channelManager,
+      onEvent: (evt) => this.controlServer?.emitEvent(evt),
+      onLog: this.log,
+    });
     this.turnCoordinator = new TurnCoordinator({
       customHome: options.customHome,
       runtimePool: this.runtimePool,
       sessionStore: this.sessionStore,
       channelManager: this.channelManager,
+      scheduler: this.scheduler,
       onTurnCompleted: (payload) => this.evolutionEngine.handleTurnCompleted(payload),
       onEvolveRequested: (botId, target) => this.evolutionEngine.runReflection(botId, target),
       onEvolutionCardAction: (adapter, action) =>
@@ -57,6 +67,7 @@ export class AgyBotGateway {
       sessionStore: this.sessionStore,
       channelManager: this.channelManager,
       evolutionEngine: this.evolutionEngine,
+      scheduler: this.scheduler,
       onReloadChannels: (botId) => this.syncChannels(botId),
     });
   }
@@ -92,23 +103,21 @@ export class AgyBotGateway {
     const started: string[] = [];
     for (const [channelId, { botId, channel }] of desired) {
       if (this.channelManager.get(channelId)) continue;
-      if (channel.type === 'feishu') {
-        const adapter = new FeishuChannelAdapter(botId, channel, {
-          customHome: this.options.customHome,
-          onLog: this.log,
-        });
-        this.channelManager.register(adapter);
-        await adapter.start({
-          onMessage: (msg) => this.turnCoordinator.handleInboundMessage(adapter, msg),
-          onCardAction: (action) => this.turnCoordinator.handleCardAction(adapter, action),
-        });
-        started.push(channelId);
-        this.controlServer.emitEvent({
-          type: 'channel_started',
-          data: { botId, channelId, type: channel.type },
-        });
-        this.log(`Started Feishu channel "${channelId}" for bot "${botId}"`);
-      }
+      const adapter = createChannelAdapter(botId, channel, {
+        customHome: this.options.customHome,
+        onLog: this.log,
+      });
+      this.channelManager.register(adapter);
+      await adapter.start({
+        onMessage: (msg) => this.turnCoordinator.handleInboundMessage(adapter, msg),
+        onCardAction: (action) => this.turnCoordinator.handleCardAction(adapter, action),
+      });
+      started.push(channelId);
+      this.controlServer.emitEvent({
+        type: 'channel_started',
+        data: { botId, channelId, type: channel.type },
+      });
+      this.log(`Started ${channel.type} channel "${channelId}" for bot "${botId}"`);
     }
 
     return { started, stopped };
@@ -125,9 +134,11 @@ export class AgyBotGateway {
 
     await this.syncChannels();
     this.evolutionEngine.startBackgroundConsolidators();
+    this.scheduler.start();
   }
 
   async stop(): Promise<void> {
+    this.scheduler.stop();
     this.evolutionEngine.stop();
     await this.channelManager.stopAll();
     await this.runtimePool.stopAll();

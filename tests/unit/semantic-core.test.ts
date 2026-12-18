@@ -98,5 +98,42 @@ describe('Semantic Core: BusyDispatcher, Commands & Access', () => {
     expect(
       evaluateChannelAccess(binding, makeMsg({ chatType: 'group', mentionsBot: true })).allowed,
     ).toBe(true);
+
+    // groupPolicy === 'allowlist' must fail closed when allowedGroups is empty
+    const emptyAllowlistGroupBinding: FeishuChannelBinding = {
+      ...binding,
+      access: {
+        ...binding.access,
+        groupPolicy: 'allowlist',
+        allowedGroups: [],
+      },
+    };
+    expect(
+      evaluateChannelAccess(
+        emptyAllowlistGroupBinding,
+        makeMsg({ chatType: 'group', chatId: 'oc_any', mentionsBot: true }),
+      ).allowed,
+    ).toBe(false);
+
+    const populatedGroupBinding: FeishuChannelBinding = {
+      ...binding,
+      access: {
+        ...binding.access,
+        groupPolicy: 'allowlist',
+        allowedGroups: ['oc_vip'],
+      },
+    };
+    expect(
+      evaluateChannelAccess(
+        populatedGroupBinding,
+        makeMsg({ chatType: 'group', chatId: 'oc_vip', mentionsBot: true }),
+      ).allowed,
+    ).toBe(true);
+    expect(
+      evaluateChannelAccess(
+        populatedGroupBinding,
+        makeMsg({ chatType: 'group', chatId: 'oc_other', mentionsBot: true }),
+      ).allowed,
+    ).toBe(false);
   });
 });

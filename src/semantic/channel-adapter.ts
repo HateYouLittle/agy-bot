@@ -1,4 +1,7 @@
+import type { QuotaAlertConfig } from '../config/schema.js';
+import type { CronJobRecord } from '../memory/sqlite-store.js';
 import type { AgyUsageResult } from '../runtime/usage-fetcher.js';
+import type { QuotaAlertFinding } from '../scheduler/quota-monitor.js';
 import type {
   ApprovalDecision,
   ApprovalPrompt,
@@ -65,6 +68,31 @@ export interface ChannelAdapter {
   sendStatusCard(target: DeliveryTarget, title: string, markdown: string): Promise<void>;
   sendUsageCard?(target: DeliveryTarget, usage: AgyUsageResult): Promise<InteractiveCardRef>;
   updateUsageCard?(ref: InteractiveCardRef, usage: AgyUsageResult): Promise<void>;
+  sendCronListCard?(
+    target: DeliveryTarget,
+    jobs: CronJobRecord[],
+    botName: string,
+  ): Promise<InteractiveCardRef>;
+  updateCronListCard?(
+    ref: InteractiveCardRef,
+    jobs: CronJobRecord[],
+    botName: string,
+  ): Promise<void>;
+  sendQuotaAlertCard?(
+    target: DeliveryTarget,
+    findings: QuotaAlertFinding[],
+    usage: AgyUsageResult,
+  ): Promise<InteractiveCardRef>;
+  sendQuotaConfigCard?(
+    target: DeliveryTarget,
+    config: QuotaAlertConfig,
+    botName: string,
+  ): Promise<InteractiveCardRef>;
+  updateQuotaConfigCard?(
+    ref: InteractiveCardRef,
+    config: QuotaAlertConfig,
+    botName: string,
+  ): Promise<void>;
   sendArtifact(target: DeliveryTarget, artifact: OutboundArtifact): Promise<void>;
   addReaction?(messageId: string, emojiType: string): Promise<void>;
   removeReaction?(messageId: string, emojiType: string): Promise<void>;

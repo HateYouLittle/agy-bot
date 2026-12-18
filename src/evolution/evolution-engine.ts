@@ -301,11 +301,26 @@ export class EvolutionEngine {
       if (!item.autoApplied && notifyTarget) {
         await this.dispatchProposalCard(botId, item.proposal.id, notifyTarget);
       } else if (item.autoApplied && notifyTarget) {
-        const adapter = this.options.channelManager.get(notifyTarget.channelId);
-        await adapter?.sendText(
-          notifyTarget,
-          `🧬 已自动应用自进化${item.proposal.targetType === 'rule_update' ? '规则' : '技能'} \`${item.proposal.targetName}\`（Git \`${item.proposal.gitCommit?.slice(0, 7) ?? 'committed'}\`，可发送 \`/rollback\` 回滚）。`,
-        );
+        const notice = `🧬 已自动应用自进化${item.proposal.targetType === 'rule_update' ? '规则' : '技能'} \`${item.proposal.targetName}\`（Git \`${item.proposal.gitCommit?.slice(0, 7) ?? 'committed'}\`，可发送 \`/rollback\` 回滚）。`;
+        if (notifyTarget.channelType === 'weixin') {
+          const fallback = this.findConnectedFeishuSessionTarget(botId);
+          if (fallback) {
+            await fallback.adapter.sendText(fallback.target, notice);
+          } else {
+            this.options.onEvent?.({
+              type: 'evolution_auto_applied_notice_skipped',
+              data: {
+                botId,
+                proposalId: item.proposal.id,
+                chatKey: notifyTarget.chatKey,
+                reason: 'weixin-no-connected-feishu-session',
+              },
+            });
+          }
+        } else {
+          const adapter = this.options.channelManager.get(notifyTarget.channelId);
+          await adapter?.sendText(notifyTarget, notice);
+        }
       }
     }
 
@@ -351,14 +366,28 @@ export class EvolutionEngine {
       diffText: proposal.diffText,
       fullContent: proposal.fullContent,
     };
-    const cardRef = await adapter.sendEvolutionProposalCard(resolvedTarget, view);
+    let pushAdapter: ChannelAdapter = adapter;
+    let pushTarget: DeliveryTarget = resolvedTarget;
+    if (resolvedTarget.channelType === 'weixin' || adapter.type === 'weixin') {
+      const fallback = this.findConnectedFeishuSessionTarget(botId);
+      if (fallback) {
+        pushAdapter = fallback.adapter;
+        pushTarget = fallback.target;
+      }
+    }
+    const cardRef = await pushAdapter.sendEvolutionProposalCard(pushTarget, view);
     store.updateProposalStatus(proposal.id, {
       status: 'pending',
       cardMessageId: cardRef.messageId,
     });
     this.options.onEvent?.({
       type: 'evolution_proposal_pushed',
-      data: { botId, proposalId: proposal.id, chatKey: resolvedTarget.chatKey },
+      data: {
+        botId,
+        proposalId: proposal.id,
+        chatKey: pushTarget.chatKey,
+        channelId: pushAdapter.channelId,
+      },
     });
   }
 
@@ -442,6 +471,25 @@ export class EvolutionEngine {
     }
 
     return { toast: { type: 'info', content: '未知操作' } };
+  }
+
+  private findConnectedFeishuSessionTarget(
+    botId: string,
+  ): { adapter: ChannelAdapter; target: DeliveryTarget } | null {
+    const feishuAdapters = this.options.channelManager
+      .listByBot(botId)
+      .filter((adapter) => adapter.type === 'feishu' && adapter.getStatus().connected);
+    if (feishuAdapters.length === 0) return null;
+    const sessions = this.options.sessionStore.getStore(botId).listSessions();
+    for (const adapter of feishuAdapters) {
+      const session = sessions.find((item) =>
+        item.chatKey.startsWith(`${adapter.channelId}:`),
+      );
+      if (!session) continue;
+      const target = this.resolveTargetFromChatKey(botId, session.chatKey);
+      if (target) return { adapter, target };
+    }
+    return null;
   }
 
   private resolveTargetFromChatKey(botId: string, chatKey: string): DeliveryTarget | null {

@@ -1,11 +1,14 @@
 import { getBotPaths } from '../../config/paths.js';
-import type { FeishuChannelBinding } from '../../config/schema.js';
+import type { FeishuChannelBinding, QuotaAlertConfig } from '../../config/schema.js';
+import type { CronJobRecord } from '../../memory/sqlite-store.js';
 import type { AgyUsageResult } from '../../runtime/usage-fetcher.js';
+import type { QuotaAlertFinding } from '../../scheduler/quota-monitor.js';
 import type {
   CardActionHandler,
   ChannelAdapter,
   InboundMessageHandler,
 } from '../../semantic/channel-adapter.js';
+import { evaluateInboundPreflightAccess } from '../../semantic/router.js';
 import type {
   ApprovalDecision,
   ApprovalPrompt,
@@ -23,9 +26,12 @@ import type {
 } from '../../semantic/types.js';
 import {
   buildApprovalCard,
+  buildCronListCard,
   buildEvolutionProposalCard,
   buildMenuCard,
   buildQuestionCard,
+  buildQuotaAlertCard,
+  buildQuotaConfigCard,
   buildStatusCard,
   buildUsageCard,
 } from './feishu-cards.js';
@@ -200,6 +206,46 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     await this.patchInteractiveCard(ref.messageId, buildUsageCard(usage));
   }
 
+  async sendCronListCard(
+    target: DeliveryTarget,
+    jobs: CronJobRecord[],
+    botName: string,
+  ): Promise<InteractiveCardRef> {
+    return await this.sendInteractiveCard(target, buildCronListCard(jobs, botName));
+  }
+
+  async updateCronListCard(
+    ref: InteractiveCardRef,
+    jobs: CronJobRecord[],
+    botName: string,
+  ): Promise<void> {
+    await this.patchInteractiveCard(ref.messageId, buildCronListCard(jobs, botName));
+  }
+
+  async sendQuotaAlertCard(
+    target: DeliveryTarget,
+    findings: QuotaAlertFinding[],
+    usage: AgyUsageResult,
+  ): Promise<InteractiveCardRef> {
+    return await this.sendInteractiveCard(target, buildQuotaAlertCard(findings, usage));
+  }
+
+  async sendQuotaConfigCard(
+    target: DeliveryTarget,
+    config: QuotaAlertConfig,
+    botName: string,
+  ): Promise<InteractiveCardRef> {
+    return await this.sendInteractiveCard(target, buildQuotaConfigCard(config, botName));
+  }
+
+  async updateQuotaConfigCard(
+    ref: InteractiveCardRef,
+    config: QuotaAlertConfig,
+    botName: string,
+  ): Promise<void> {
+    await this.patchInteractiveCard(ref.messageId, buildQuotaConfigCard(config, botName));
+  }
+
   async sendArtifact(target: DeliveryTarget, artifact: OutboundArtifact): Promise<void> {
     await sendFeishuArtifact(this.transport.client, target, artifact);
   }
@@ -294,6 +340,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     const mentions = Array.isArray(msg.mentions)
       ? (msg.mentions as Array<{ key?: string; id?: { open_id?: string }; name?: string }>)
       : undefined;
+    const parentId = typeof msg.parent_id === 'string' && msg.parent_id ? msg.parent_id : undefined;
 
     const parsed = parseFeishuInboundContent(
       messageType,
@@ -301,6 +348,43 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       mentions,
       this.transport.getBotOpenId(),
     );
+
+    const preflight = evaluateInboundPreflightAccess(this.binding, {
+      chatType,
+      chatId,
+      senderId,
+      mentionsBot: parsed.mentionsBot,
+      hasParentId: Boolean(parentId),
+    });
+    if (!preflight.allowed) {
+      this.onLog(
+        `[feishu:${this.channelId}] preflight denied (${messageId || 'no-id'}): ${preflight.reason ?? 'unauthorized'}`,
+      );
+      return null;
+    }
+
+    // For group messages without an explicit @mention, verify parent sender BEFORE any
+    // merge_forward expansion, Card 2.0 backfill, or media downloads.
+    let prefetchedParentItems: Awaited<ReturnType<typeof this.fetchMessageItems>> | undefined;
+    let isReplyToBot = false;
+    if (chatType === 'group' && !parsed.mentionsBot && parentId) {
+      try {
+        prefetchedParentItems = await this.fetchMessageItems(parentId);
+        const parentItem =
+          prefetchedParentItems.find((entry) => entry.message_id === parentId) ??
+          prefetchedParentItems[0];
+        const botOpenId = this.transport.getBotOpenId();
+        isReplyToBot = Boolean(
+          parentItem?.sender?.sender_type === 'app' ||
+            (botOpenId && parentItem?.sender?.id === botOpenId),
+        );
+      } catch {
+        isReplyToBot = false;
+      }
+      if (!isReplyToBot) {
+        return null;
+      }
+    }
 
     const warnings: string[] = [];
     if (parsed.notice) {
@@ -382,11 +466,9 @@ export class FeishuChannelAdapter implements ChannelAdapter {
 
     // Fetch quoted parent message text/media if present and check if parent was sent by this bot
     let quote: InboundMessage['quote'];
-    let isReplyToBot = false;
-    const parentId = typeof msg.parent_id === 'string' ? msg.parent_id : undefined;
     if (parentId) {
       try {
-        const items = await this.fetchMessageItems(parentId);
+        const items = prefetchedParentItems ?? (await this.fetchMessageItems(parentId));
         const item = items.find((entry) => entry.message_id === parentId) ?? items[0];
         const botOpenId = this.transport.getBotOpenId();
         isReplyToBot = Boolean(

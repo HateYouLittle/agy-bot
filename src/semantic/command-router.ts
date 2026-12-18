@@ -2,7 +2,9 @@ import { existsSync, readdirSync } from 'node:fs';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
 import { getBotPaths } from '../config/paths.js';
-import type { BotConfig } from '../config/schema.js';
+import type { BotConfig, QuotaAlertConfig } from '../config/schema.js';
+import { ProposalManager } from '../evolution/proposal-manager.js';
+import type { CronJobType, EvolutionProposalRecord } from '../memory/sqlite-store.js';
 import type { AcpConfigOption } from '../runtime/acp-protocol.js';
 import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
 import {
@@ -10,6 +12,12 @@ import {
   formatUsageMarkdown,
   type AgyUsageResult,
 } from '../runtime/usage-fetcher.js';
+import { formatScheduledTime } from '../scheduler/cron-expr.js';
+import {
+  formatCronJobListMarkdown,
+  formatQuotaAlertConfigMarkdown,
+  type SchedulerService,
+} from '../scheduler/cron-service.js';
 import type { ApprovalPolicyMode } from './approval-policy.js';
 import type { BusyTurnDispatcher } from './busy-dispatcher.js';
 import type { ChannelAdapter } from './channel-adapter.js';
@@ -21,6 +29,7 @@ export interface CommandDependencies {
   runtimePool: BotRuntimePool;
   sessionStore: SessionStore;
   dispatcher: BusyTurnDispatcher;
+  scheduler?: SchedulerService;
   onCompactRequested?: (botId: string, target: DeliveryTarget) => Promise<void>;
   onEvolveRequested?: (botId: string, target: DeliveryTarget) => Promise<string>;
   fetchUsage?: (botId: string) => Promise<AgyUsageResult>;
@@ -50,7 +59,187 @@ const BYPASS_COMMANDS = new Set([
   'memory',
   'skills',
   'rollback',
+  'evo',
+  'more',
+  'cron',
+  'quota',
 ]);
+
+export interface ParsedCronAddInput {
+  schedule: string;
+  prompt: string;
+  jobType: CronJobType;
+  model?: string;
+  name?: string;
+  timezone?: string;
+}
+
+export function parseCronAddArgs(rawArgs: string): ParsedCronAddInput {
+  let rest = rawArgs.trim();
+  if (!rest) {
+    throw new Error(
+      '用法：`/cron add <5段cron或@daily> [--type=prompt|text|usage] [--model=<模型>] [--name=<名称>] [--tz=<时区>] <任务内容>`',
+    );
+  }
+
+  let schedule = '';
+  if (rest.startsWith('"') || rest.startsWith("'")) {
+    const quote = rest[0];
+    const closeIdx = rest.indexOf(quote, 1);
+    if (closeIdx === -1) {
+      throw new Error('Cron 表达式引号未闭合。');
+    }
+    schedule = rest.slice(1, closeIdx).trim();
+    rest = rest.slice(closeIdx + 1).trim();
+  } else if (rest.startsWith('@')) {
+    const m = /^(@\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+    if (!m) throw new Error('无效的 Cron 快捷表达式。');
+    schedule = m[1];
+    rest = (m[2] ?? '').trim();
+  } else {
+    const m = /^(\S+\s+\S+\s+\S+\s+\S+\s+\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+    if (!m) {
+      throw new Error(
+        'Cron 表达式需为 5 段（分 时 日 月 周，如 `0 9 * * *`）或快捷别名（`@hourly`/`@daily`/`@weekly`）。',
+      );
+    }
+    schedule = m[1];
+    rest = (m[2] ?? '').trim();
+  }
+
+  let jobType: CronJobType = 'prompt';
+  let model: string | undefined;
+  let name: string | undefined;
+  let timezone: string | undefined;
+
+  while (rest.startsWith('--')) {
+    const flagMatch =
+      /^--([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|(\S+))|\s+(?:"([^"]*)"|'([^']*)'|(\S+)))?(?:\s+([\s\S]*))?$/.exec(
+        rest,
+      );
+    if (!flagMatch) break;
+    const key = flagMatch[1].toLowerCase();
+    const val =
+      flagMatch[2] ??
+      flagMatch[3] ??
+      flagMatch[4] ??
+      flagMatch[5] ??
+      flagMatch[6] ??
+      flagMatch[7] ??
+      '';
+    const nextRest = (flagMatch[8] ?? '').trim();
+
+    if (key === 'type') {
+      const normalized = val.toLowerCase();
+      if (normalized === 'usage' || normalized === 'usage_report') {
+        jobType = 'usage_report';
+      } else if (normalized === 'text') {
+        jobType = 'text';
+      } else if (normalized === 'prompt') {
+        jobType = 'prompt';
+      } else {
+        throw new Error(`不支持的任务类型 \`${val}\`，可选：prompt、text、usage`);
+      }
+      rest = nextRest;
+      continue;
+    }
+    if (key === 'model') {
+      if (!val) throw new Error('`--model` 需要指定模型名称。');
+      model = val;
+      rest = nextRest;
+      continue;
+    }
+    if (key === 'name') {
+      if (!val) throw new Error('`--name` 需要指定任务名称。');
+      name = val;
+      rest = nextRest;
+      continue;
+    }
+    if (key === 'tz' || key === 'timezone') {
+      if (!val) throw new Error('`--tz` 需要指定 IANA 时区（如 Asia/Shanghai 或 auto）。');
+      timezone = val;
+      rest = nextRest;
+      continue;
+    }
+    break;
+  }
+
+  return {
+    schedule,
+    prompt: rest,
+    jobType,
+    model,
+    name,
+    timezone,
+  };
+}
+
+export function parseQuotaSetArgs(rawArgs: string): Partial<QuotaAlertConfig> {
+  const patch: Partial<QuotaAlertConfig> = {};
+  const tokens = rawArgs.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    throw new Error(
+      '用法：`/quota set low=20 critical=10 prereset=24 minpct=30 interval=30 windows=weekly,5h`',
+    );
+  }
+
+  for (const token of tokens) {
+    const eqIdx = token.indexOf('=');
+    if (eqIdx === -1) {
+      throw new Error(`无法解析参数 \`${token}\`，请使用 \`key=value\` 格式。`);
+    }
+    const key = token.slice(0, eqIdx).trim().toLowerCase();
+    const val = token.slice(eqIdx + 1).trim();
+
+    if (key === 'low') {
+      const n = Number(val);
+      if (!Number.isInteger(n) || n < 1 || n > 95) {
+        throw new Error('`low` 需为 1–95 的整数百分比。');
+      }
+      patch.lowThresholdPct = n;
+    } else if (key === 'critical') {
+      const n = Number(val);
+      if (!Number.isInteger(n) || n < 1 || n > 90) {
+        throw new Error('`critical` 需为 1–90 的整数百分比。');
+      }
+      patch.criticalThresholdPct = n;
+    } else if (key === 'prereset' || key === 'preresethours') {
+      const n = Number(val);
+      if (!Number.isInteger(n) || n < 0 || n > 168) {
+        throw new Error('`prereset` 需为 0–168 的整数小时（0 表示关闭）。');
+      }
+      patch.preResetHours = n;
+    } else if (key === 'minpct' || key === 'preresetminpct') {
+      const n = Number(val);
+      if (!Number.isInteger(n) || n < 1 || n > 100) {
+        throw new Error('`minpct` 需为 1–100 的整数百分比。');
+      }
+      patch.preResetMinRemainingPct = n;
+    } else if (key === 'interval') {
+      const n = Number(val);
+      if (!Number.isInteger(n) || n < 5 || n > 1440) {
+        throw new Error('`interval` 需为 5–1440 的整数分钟。');
+      }
+      patch.checkIntervalMinutes = n;
+    } else if (key === 'windows') {
+      const list = val
+        .split(',')
+        .map((w) => w.trim().toLowerCase())
+        .filter(Boolean);
+      const valid = list.filter((w): w is 'weekly' | '5h' => w === 'weekly' || w === '5h');
+      if (valid.length === 0 || valid.length !== list.length) {
+        throw new Error('`windows` 仅支持 `weekly`、`5h` 或 `weekly,5h`。');
+      }
+      patch.monitorWindows = Array.from(new Set(valid));
+    } else {
+      throw new Error(
+        `未知参数 \`${key}\`，支持：\`low\`、\`critical\`、\`prereset\`、\`minpct\`、\`interval\`、\`windows\``,
+      );
+    }
+  }
+
+  return patch;
+}
 
 export function parseSlashCommand(text: string): ParsedSlashCommand | null {
   const trimmed = text.trim();
@@ -286,6 +475,19 @@ export class CommandRouter {
         return true;
       }
 
+      case 'evo': {
+        await this.handleEvoCommand(adapter, target, parsed.args);
+        return true;
+      }
+
+      case 'more': {
+        await adapter.sendText(
+          target,
+          '当前渠道暂不支持 /more 分页，或当前没有待续发的长回复内容。',
+        );
+        return true;
+      }
+
       case 'rollback': {
         const git = new GitVersioner(botId, this.deps.customHome);
         if (!parsed.args || parsed.args === 'log') {
@@ -356,6 +558,11 @@ export class CommandRouter {
       }
 
       case 'usage': {
+        if (parsed.args.toLowerCase().startsWith('alert')) {
+          const rest = parsed.args.slice(5).trim();
+          await this.handleQuotaCommand(adapter, target, rest);
+          return true;
+        }
         try {
           const usage = await this.loadUsage(botId);
           if (adapter.sendUsageCard) {
@@ -367,6 +574,16 @@ export class CommandRouter {
           const msg = err instanceof Error ? err.message : String(err);
           await adapter.sendText(target, `❌ 查询订阅额度失败：${msg}`);
         }
+        return true;
+      }
+
+      case 'cron': {
+        await this.handleCronCommand(adapter, target, parsed.args);
+        return true;
+      }
+
+      case 'quota': {
+        await this.handleQuotaCommand(adapter, target, parsed.args);
         return true;
       }
 
@@ -384,13 +601,21 @@ export class CommandRouter {
           '- `/history [N]`：查看当前私聊最近 N 条记录（最多 5 条）',
           '- `/compact`：压缩总结当前会话并切换干净上下文',
           '',
+          '**定时任务与额度监控**',
+          '- `/cron [list|add|run|pause|resume|del|logs]`：管理当前 Bot 定时任务与主动推送',
+          '- `/quota [status|on|off|check|set]`：配置低额度预警与周额重置前余量提醒',
+          '- `/usage`：查看当前 Antigravity 订阅额度与刷新时间',
+          '',
           '**Hermes 记忆与自进化**',
           '- `/memory [关键词]`：查看或检索当前 Bot 专属长期记忆',
           '- `/skills`：查看当前 Bot 私有技能与挂载公共技能',
           '- `/evolve`：手动触发一次后台反思与技能/记忆提炼',
+          '- `/evo [list|show|approve|reject]`：查看、审阅、批准或拒绝待审的自进化提案',
           '- `/rollback [序号|SHA]`：查看快照历史或一键回滚',
           '- `/status`：查看当前 Bot 运行与渠道状态',
-          '- `/usage`：查看当前 Antigravity 订阅额度与刷新时间',
+          ...(adapter.type === 'weixin'
+            ? ['- /more — 续发被分段截断的长回复']
+            : []),
         ].join('\n');
         await adapter.sendStatusCard(target, 'agy-bot 命令帮助', md);
         return true;
@@ -399,6 +624,194 @@ export class CommandRouter {
       default:
         return false;
     }
+  }
+
+  private resolveProposalByRef(
+    proposals: EvolutionProposalRecord[],
+    rawRef: string,
+  ): { proposal?: EvolutionProposalRecord; error?: string } {
+    const ref = rawRef.trim();
+    if (!ref) return { error: '请提供提案 ID。' };
+    const exact = proposals.find((proposal) => proposal.id === ref);
+    if (exact) return { proposal: exact };
+    const lowered = ref.toLowerCase();
+    const matches = proposals.filter((proposal) => proposal.id.toLowerCase().startsWith(lowered));
+    if (matches.length === 1) return { proposal: matches[0] };
+    if (matches.length > 1) {
+      const candidates = matches
+        .slice(0, 5)
+        .map((proposal) => `\`${proposal.id.slice(0, 8)}\``)
+        .join('、');
+      return { error: `匹配到多条提案（${candidates}），请提供更完整的 ID。` };
+    }
+    return { error: `未找到提案 \`${ref}\`。` };
+  }
+
+  private toProposalView(
+    botId: string,
+    proposal: EvolutionProposalRecord,
+  ): {
+    id: string;
+    botId: string;
+    targetType: EvolutionProposalRecord['targetType'];
+    targetName: string;
+    rationale: string;
+    diffText: string;
+    fullContent: string;
+  } {
+    return {
+      id: proposal.id,
+      botId,
+      targetType: proposal.targetType,
+      targetName: proposal.targetName,
+      rationale: proposal.rationale,
+      diffText: proposal.diffText,
+      fullContent: proposal.fullContent,
+    };
+  }
+
+  private async handleEvoCommand(
+    adapter: ChannelAdapter,
+    target: DeliveryTarget,
+    args: string,
+  ): Promise<void> {
+    const botId = adapter.botId;
+    const store = this.deps.sessionStore.getStore(botId);
+    const trimmed = args.trim();
+    const match = /^([a-zA-Z-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+    const sub = (match?.[1] ?? 'list').toLowerCase();
+    const ref = (match?.[2] ?? '').trim();
+
+    if (sub === 'list') {
+      const pending = store.listProposals('pending');
+      if (pending.length === 0) {
+        await adapter.sendText(target, '当前没有待审的自进化提案。');
+        return;
+      }
+      const lines = pending.map((proposal, index) => {
+        const reason =
+          proposal.rationale.length > 120
+            ? `${proposal.rationale.slice(0, 120)}…`
+            : proposal.rationale;
+        return `${index + 1}. \`${proposal.id.slice(0, 8)}\` **${proposal.targetName}** · \`${proposal.targetType}\`\n   理由：${reason || '（无）'}`;
+      });
+      lines.push(
+        '',
+        '查看详情：`/evo show <id>` · 批准生效：`/evo approve <id>` · 拒绝：`/evo reject <id>`',
+      );
+      await adapter.sendStatusCard(target, '待审自进化提案', lines.join('\n'));
+      return;
+    }
+
+    if (sub === 'show') {
+      if (!ref) {
+        await adapter.sendText(target, '用法：`/evo show <提案 ID 或唯一前缀>`');
+        return;
+      }
+      const resolved = this.resolveProposalByRef(store.listProposals(), ref);
+      if (!resolved.proposal) {
+        await adapter.sendText(target, `❌ ${resolved.error ?? '未找到提案。'}`);
+        return;
+      }
+      const proposal = resolved.proposal;
+      const diffText =
+        proposal.diffText.length > 2_000
+          ? `${proposal.diffText.slice(0, 2_000)}\n…（已截断）`
+          : proposal.diffText;
+      const md = [
+        `- **ID**: \`${proposal.id}\``,
+        `- **类型**: \`${proposal.targetType}\``,
+        `- **目标名称**: \`${proposal.targetName}\``,
+        `- **状态**: \`${proposal.status}\``,
+        `- **理由**: ${proposal.rationale || '（无）'}`,
+        '',
+        '**Diff 摘要**：',
+        '```diff',
+        diffText || '（无差异内容）',
+        '```',
+      ].join('\n');
+      await adapter.sendStatusCard(target, `提案详情 — ${proposal.targetName}`, md);
+      return;
+    }
+
+    if (sub === 'approve' || sub === 'reject') {
+      const verb = sub === 'approve' ? 'approve' : 'reject';
+      if (!ref) {
+        await adapter.sendText(target, `用法：\`/evo ${verb} <提案 ID 或唯一前缀>\``);
+        return;
+      }
+      const resolved = this.resolveProposalByRef(store.listProposals(), ref);
+      if (!resolved.proposal) {
+        await adapter.sendText(target, `❌ ${resolved.error ?? '未找到提案。'}`);
+        return;
+      }
+      const proposal = resolved.proposal;
+      if (proposal.status !== 'pending') {
+        await adapter.sendText(
+          target,
+          `该提案当前状态为 \`${proposal.status}\`，仅待审提案可执行 \`/evo ${verb}\`。`,
+        );
+        return;
+      }
+
+      const view = this.toProposalView(botId, proposal);
+      const cardRef = {
+        channelId: adapter.channelId,
+        messageId: proposal.cardMessageId ?? '',
+        chatId: target.chatId,
+      };
+      const manager = new ProposalManager(this.deps.customHome);
+
+      if (sub === 'approve') {
+        let applied: EvolutionProposalRecord;
+        try {
+          applied = manager.applyProposal(botId, proposal.id, store);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          await adapter.sendText(target, `❌ 应用提案失败：${msg}`);
+          return;
+        }
+        const shortSha = applied.gitCommit?.slice(0, 7) ?? 'committed';
+        try {
+          await adapter.updateEvolutionProposalCard(
+            cardRef,
+            view,
+            'applied',
+            `Git ${shortSha}`,
+          );
+        } catch {
+          // Applying the proposal already succeeded; card refresh is best effort.
+        }
+        await adapter.sendText(
+          target,
+          `✅ 已应用自进化${proposal.targetType === 'rule_update' ? '规则' : '技能'} \`${proposal.targetName}\`（\`${proposal.id.slice(0, 8)}\`，Git \`${shortSha}\`）。\n如需撤销，请发送 \`/rollback\`。`,
+        );
+        return;
+      }
+
+      try {
+        manager.rejectProposal(botId, proposal.id, store);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        await adapter.sendText(target, `❌ 拒绝提案失败：${msg}`);
+        return;
+      }
+      try {
+        await adapter.updateEvolutionProposalCard(cardRef, view, 'rejected');
+      } catch {
+        // Rejecting the proposal already succeeded; card refresh is best effort.
+      }
+      await adapter.sendText(
+        target,
+        `🗑️ 已拒绝自进化提案 \`${proposal.targetName}\`（\`${proposal.id.slice(0, 8)}\`）。`,
+      );
+      return;
+    }
+
+    await adapter.sendText(
+      target,
+      '用法：`/evo [list|show <id>|approve <id>|reject <id>]`',
+    );
   }
 
   async handleMenuCardAction(
@@ -561,6 +974,441 @@ export class CommandRouter {
         this.usageCardRefreshing.delete(refreshKey);
       });
     return '🔄 正在刷新订阅额度…';
+  }
+
+  private async handleCronCommand(
+    adapter: ChannelAdapter,
+    target: DeliveryTarget,
+    args: string,
+  ): Promise<void> {
+    const scheduler = this.deps.scheduler;
+    if (!scheduler) {
+      await adapter.sendText(target, 'ℹ️ 定时任务调度引擎尚未启用。');
+      return;
+    }
+
+    const botId = adapter.botId;
+    const bot = new BotRegistry(this.deps.customHome).getBot(botId);
+    const trimmed = args.trim();
+    const match = /^([a-zA-Z-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+    const sub = (match?.[1] ?? 'list').toLowerCase();
+    const rest = (match?.[2] ?? '').trim();
+
+    if (sub === 'list' || sub === 'ls') {
+      const jobs = scheduler.listJobs(botId);
+      if (adapter.sendCronListCard) {
+        await adapter.sendCronListCard(target, jobs, bot.name);
+      } else {
+        await adapter.sendStatusCard(
+          target,
+          `⏰ 定时任务 · ${bot.name}`,
+          formatCronJobListMarkdown(jobs, bot.name),
+        );
+      }
+      return;
+    }
+
+    if (sub === 'add' || sub === 'create') {
+      try {
+        const parsed = parseCronAddArgs(rest);
+        const created = scheduler.createJob(botId, {
+          name: parsed.name,
+          schedule: parsed.schedule,
+          timezone: parsed.timezone ?? 'auto',
+          jobType: parsed.jobType,
+          prompt: parsed.prompt,
+          model: parsed.model ?? null,
+          channelId: target.channelId,
+          chatId: target.chatId,
+          chatType: target.chatType,
+          threadId: target.threadId ?? null,
+        });
+        const nextStr = formatScheduledTime(created.nextRunAt, created.timezone);
+        await adapter.sendText(
+          target,
+          [
+            `✅ 已创建定时任务 **${created.name}** (\`${created.id}\`)`,
+            `- 表达式：\`${created.schedule}\` (${created.timezone === 'auto' ? '系统时区' : created.timezone})`,
+            `- 类型：\`${created.jobType}\`${created.model ? ` ｜ 模型：\`${created.model}\`` : ''}`,
+            `- 下次触发：${nextStr}`,
+          ].join('\n'),
+        );
+      } catch (err) {
+        await adapter.sendText(
+          target,
+          `❌ 创建定时任务失败：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return;
+    }
+
+    if (sub === 'pause' || sub === 'disable' || sub === 'stop') {
+      try {
+        const updated = scheduler.setJobEnabled(botId, rest, false);
+        await adapter.sendText(target, `⏸️ 已暂停定时任务 **${updated.name}** (\`${updated.id}\`)。`);
+      } catch (err) {
+        await adapter.sendText(
+          target,
+          `❌ ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return;
+    }
+
+    if (sub === 'resume' || sub === 'enable' || sub === 'start') {
+      try {
+        const updated = scheduler.setJobEnabled(botId, rest, true);
+        const nextStr = formatScheduledTime(updated.nextRunAt, updated.timezone);
+        await adapter.sendText(
+          target,
+          `▶️ 已恢复定时任务 **${updated.name}** (\`${updated.id}\`)，下次触发：${nextStr}。`,
+        );
+      } catch (err) {
+        await adapter.sendText(
+          target,
+          `❌ ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return;
+    }
+
+    if (sub === 'del' || sub === 'delete' || sub === 'rm' || sub === 'remove') {
+      try {
+        const deleted = scheduler.deleteJob(botId, rest);
+        await adapter.sendText(target, `🗑️ 已删除定时任务 **${deleted.name}** (\`${deleted.id}\`)。`);
+      } catch (err) {
+        await adapter.sendText(
+          target,
+          `❌ ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return;
+    }
+
+    if (sub === 'run' || sub === 'trigger') {
+      const resolved = scheduler.resolveJobByRef(botId, rest);
+      if (!resolved.job) {
+        await adapter.sendText(target, `❌ ${resolved.error ?? '定时任务不存在'}`);
+        return;
+      }
+      await adapter.sendText(
+        target,
+        `▶️ 正在立即执行定时任务 **${resolved.job.name}** (\`${resolved.job.id}\`)…`,
+      );
+      try {
+        const outcome = await scheduler.runJobNow(botId, resolved.job.id);
+        if (outcome.status === 'error') {
+          await adapter.sendText(target, `❌ 定时任务执行失败：${outcome.error}`);
+        } else if (!outcome.delivered) {
+          await adapter.sendStatusCard(
+            target,
+            `⏰ ${outcome.job.name}（执行结果）`,
+            outcome.summary || '任务已完成。',
+          );
+        }
+      } catch (err) {
+        await adapter.sendText(
+          target,
+          `❌ 定时任务执行失败：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return;
+    }
+
+    if (sub === 'logs' || sub === 'history') {
+      try {
+        const { job, runs } = scheduler.listJobRuns(botId, rest, 5);
+        if (runs.length === 0) {
+          await adapter.sendText(target, `定时任务 **${job.name}** (\`${job.id}\`) 尚无执行记录。`);
+          return;
+        }
+        const md = runs
+          .map((r, idx) => {
+            const icon = r.status === 'ok' ? '✅' : '❌';
+            const durationSec = Math.max(0, Math.round((r.finishedAt - r.startedAt) / 1000));
+            const ts = formatScheduledTime(r.startedAt, job.timezone);
+            const detail =
+              r.status === 'ok'
+                ? (r.summary ?? '完成').slice(0, 120)
+                : `错误：${(r.error ?? '未知错误').slice(0, 120)}`;
+            return `${idx + 1}. ${icon} ${ts}（耗时 ${durationSec}s）\n   ${detail}`;
+          })
+          .join('\n\n');
+        await adapter.sendStatusCard(target, `执行记录 · ${job.name} (${job.id})`, md);
+      } catch (err) {
+        await adapter.sendText(
+          target,
+          `❌ ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return;
+    }
+
+    await adapter.sendStatusCard(
+      target,
+      '⏰ /cron 定时任务用法',
+      [
+        '- `/cron` 或 `/cron list` — 查看当前定时任务',
+        '- `/cron add <5段cron> [--type=prompt|text|usage] [--model=<模型>] [--name=<名称>] [--tz=<时区>] <任务内容>`',
+        '- `/cron run <ID或序号>` — 立即触发一次',
+        '- `/cron pause <ID或序号>` / `/cron resume <ID或序号>` — 暂停或恢复',
+        '- `/cron del <ID或序号>` — 删除任务',
+        '- `/cron logs <ID或序号>` — 查看最近 5 次执行记录',
+      ].join('\n'),
+    );
+  }
+
+  private async handleQuotaCommand(
+    adapter: ChannelAdapter,
+    target: DeliveryTarget,
+    args: string,
+  ): Promise<void> {
+    const scheduler = this.deps.scheduler;
+    if (!scheduler) {
+      await adapter.sendText(target, 'ℹ️ 额度提醒引擎尚未启用。');
+      return;
+    }
+
+    const botId = adapter.botId;
+    const bot = new BotRegistry(this.deps.customHome).getBot(botId);
+    const trimmed = args.trim();
+    const match = /^([a-zA-Z-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+    const sub = (match?.[1] ?? 'status').toLowerCase();
+    const rest = (match?.[2] ?? '').trim();
+
+    if (sub === 'status' || sub === 'show') {
+      const cfg = scheduler.getQuotaAlertConfig(botId);
+      if (adapter.sendQuotaConfigCard) {
+        await adapter.sendQuotaConfigCard(target, cfg, bot.name);
+      } else {
+        await adapter.sendStatusCard(
+          target,
+          `🔔 额度提醒配置 · ${bot.name}`,
+          formatQuotaAlertConfigMarkdown(cfg),
+        );
+      }
+      return;
+    }
+
+    if (sub === 'on' || sub === 'enable') {
+      const updated = scheduler.updateQuotaAlertConfig(botId, {
+        enabled: true,
+        targetChannelId: target.channelId,
+        targetChatId: target.chatId,
+        targetChatType: target.chatType,
+      });
+      if (adapter.sendQuotaConfigCard) {
+        await adapter.sendQuotaConfigCard(target, updated, bot.name);
+      } else {
+        await adapter.sendText(
+          target,
+          `✅ 已开启额度提醒，并绑定当前会话（低额度 ≤ ${updated.lowThresholdPct}% / 周额重置前 ≤ ${updated.preResetHours}h 且余量 ≥ ${updated.preResetMinRemainingPct}%）。`,
+        );
+      }
+      return;
+    }
+
+    if (sub === 'off' || sub === 'disable') {
+      const updated = scheduler.updateQuotaAlertConfig(botId, { enabled: false });
+      if (adapter.sendQuotaConfigCard) {
+        await adapter.sendQuotaConfigCard(target, updated, bot.name);
+      } else {
+        await adapter.sendText(target, '⏸️ 已关闭额度提醒。');
+      }
+      return;
+    }
+
+    if (sub === 'set' || sub === 'config') {
+      try {
+        const patch = parseQuotaSetArgs(rest);
+        const updated = scheduler.updateQuotaAlertConfig(botId, patch);
+        if (adapter.sendQuotaConfigCard) {
+          await adapter.sendQuotaConfigCard(target, updated, bot.name);
+        } else {
+          await adapter.sendStatusCard(
+            target,
+            `✅ 额度提醒规则已更新 · ${bot.name}`,
+            formatQuotaAlertConfigMarkdown(updated),
+          );
+        }
+      } catch (err) {
+        await adapter.sendText(
+          target,
+          `❌ 更新规则失败：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return;
+    }
+
+    if (sub === 'check' || sub === 'test') {
+      try {
+        const outcome = await scheduler.checkQuotaAlertsForBot(botId, {
+          force: true,
+          notifyTarget: target,
+        });
+        if (outcome.findings.length === 0) {
+          const cfg = scheduler.getQuotaAlertConfig(botId);
+          await adapter.sendText(
+            target,
+            `✅ 额度检测正常：当前未命中低额度（≤ ${cfg.lowThresholdPct}%）或周额重置前余量提醒（≤ ${cfg.preResetHours}h 且 ≥ ${cfg.preResetMinRemainingPct}%）条件。`,
+          );
+        } else if (!outcome.notified && outcome.error) {
+          await adapter.sendText(target, `⚠️ 命中 ${outcome.findings.length} 条提醒，但推送失败：${outcome.error}`);
+        }
+      } catch (err) {
+        await adapter.sendText(
+          target,
+          `❌ 额度检测失败：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return;
+    }
+
+    await adapter.sendStatusCard(
+      target,
+      '🔔 /quota 额度提醒用法',
+      formatQuotaAlertConfigMarkdown(scheduler.getQuotaAlertConfig(botId)),
+    );
+  }
+
+  async handleCronCardAction(
+    adapter: ChannelAdapter,
+    action: CardActionEvent,
+    target: DeliveryTarget,
+  ): Promise<string | null> {
+    const scheduler = this.deps.scheduler;
+    if (!scheduler) return '定时任务引擎未启用';
+
+    const botId = adapter.botId;
+    const bot = new BotRegistry(this.deps.customHome).getBot(botId);
+    const act = String(action.value.action ?? '');
+    const jobId = String(action.value.jobId ?? '');
+
+    const refreshCard = async () => {
+      if (adapter.updateCronListCard && action.messageId) {
+        await adapter.updateCronListCard(
+          { channelId: action.channelId, messageId: action.messageId, chatId: action.chatId },
+          scheduler.listJobs(botId),
+          bot.name,
+        );
+      }
+    };
+
+    if (act === 'cron_refresh') {
+      await refreshCard();
+      return '🔄 已刷新定时任务列表';
+    }
+
+    if (act === 'cron_pause' && jobId) {
+      try {
+        const updated = scheduler.setJobEnabled(botId, jobId, false);
+        await refreshCard();
+        return `⏸️ 已暂停 ${updated.name}`;
+      } catch (err) {
+        return `❌ ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+
+    if (act === 'cron_resume' && jobId) {
+      try {
+        const updated = scheduler.setJobEnabled(botId, jobId, true);
+        await refreshCard();
+        return `▶️ 已启用 ${updated.name}`;
+      } catch (err) {
+        return `❌ ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+
+    if (act === 'cron_run' && jobId) {
+      void scheduler
+        .runJobNow(botId, jobId)
+        .then(async (outcome) => {
+          if (outcome.status === 'error') {
+            await adapter.sendText(target, `❌ 定时任务执行失败：${outcome.error}`);
+          }
+          await refreshCard().catch(() => undefined);
+        })
+        .catch(async (err) => {
+          await adapter
+            .sendText(target, `❌ 定时任务执行失败：${err instanceof Error ? err.message : String(err)}`)
+            .catch(() => undefined);
+        });
+      return '▶️ 已触发立即执行…';
+    }
+
+    return null;
+  }
+
+  async handleQuotaCardAction(
+    adapter: ChannelAdapter,
+    action: CardActionEvent,
+    target: DeliveryTarget,
+  ): Promise<string | null> {
+    const scheduler = this.deps.scheduler;
+    if (!scheduler) return '额度提醒引擎未启用';
+
+    const botId = adapter.botId;
+    const bot = new BotRegistry(this.deps.customHome).getBot(botId);
+    const act = String(action.value.action ?? '');
+
+    const refreshConfigCard = async (cfg: QuotaAlertConfig) => {
+      if (adapter.updateQuotaConfigCard && action.messageId) {
+        await adapter.updateQuotaConfigCard(
+          { channelId: action.channelId, messageId: action.messageId, chatId: action.chatId },
+          cfg,
+          bot.name,
+        );
+      }
+    };
+
+    if (act === 'quota_show') {
+      const cfg = scheduler.getQuotaAlertConfig(botId);
+      if (adapter.sendQuotaConfigCard) {
+        await adapter.sendQuotaConfigCard(target, cfg, bot.name);
+      } else {
+        await adapter.sendStatusCard(
+          target,
+          `🔔 额度提醒配置 · ${bot.name}`,
+          formatQuotaAlertConfigMarkdown(cfg),
+        );
+      }
+      return '已打开额度提醒配置';
+    }
+
+    if (act === 'quota_on') {
+      const updated = scheduler.updateQuotaAlertConfig(botId, {
+        enabled: true,
+        targetChannelId: target.channelId,
+        targetChatId: target.chatId,
+        targetChatType: target.chatType,
+      });
+      await refreshConfigCard(updated);
+      return '✅ 已开启额度提醒并绑定当前会话';
+    }
+
+    if (act === 'quota_off') {
+      const updated = scheduler.updateQuotaAlertConfig(botId, { enabled: false });
+      await refreshConfigCard(updated);
+      return '⏸️ 已关闭额度提醒';
+    }
+
+    if (act === 'quota_check') {
+      void scheduler
+        .checkQuotaAlertsForBot(botId, { force: true, notifyTarget: target })
+        .then(async (outcome) => {
+          if (outcome.findings.length === 0) {
+            await adapter.sendText(target, '✅ 额度检测正常，当前未触发任何告警或临期余量提醒。');
+          }
+        })
+        .catch(async (err) => {
+          await adapter
+            .sendText(target, `❌ 额度检测失败：${err instanceof Error ? err.message : String(err)}`)
+            .catch(() => undefined);
+        });
+      return '🔍 正在检测订阅额度…';
+    }
+
+    return null;
   }
 
   private async loadUsage(botId: string): Promise<AgyUsageResult> {

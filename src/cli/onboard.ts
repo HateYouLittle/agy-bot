@@ -5,10 +5,10 @@ import { createInterface } from 'node:readline/promises';
 import { BotRegistry } from '../bots/bot-registry.js';
 import {
   registerFeishuAppViaQr,
-  renderQrForTerminalAndFile,
   verifyFeishuCredentials,
 } from '../channels/feishu/feishu-onboarding.js';
 import { getHomePaths } from '../config/paths.js';
+import { renderQrForTerminalAndFile } from './qr-utils.js';
 import { BotIdSchema, type FeishuChannelBinding } from '../config/schema.js';
 import { initHomeStorage, loadGlobalConfig, upsertHomeEnvSecret } from '../config/store.js';
 import {
@@ -131,15 +131,37 @@ export async function runBotOnboardWizard(options: OnboardOptions = {}): Promise
     const defaultChannelId = `feishu-${botId}-${bot.channels.length + 1}`;
     let bindMode = options.qrOnly ? '1' : '';
     if (!bindMode) {
-      console.log('请选择飞书渠道绑定方式：');
+      console.log('请选择渠道绑定方式：');
       console.log('  [1] 飞书扫码一键创建应用并自动绑定（推荐，自动配权限与长连接）');
       console.log('  [2] 手动输入已有飞书应用的 App ID 与 App Secret');
       console.log('  [3] 暂不绑定渠道（仅创建 Bot）');
+      console.log('  [4] 微信终端扫码绑定（iLink ClawBot）');
       bindMode = await ask('请输入选项编号', '1');
     }
 
     if (bindMode === '3') {
-      console.log(`\n已完成 Bot "${botId}" 创建，可随时用 \`agy-bot bot channel qr ${botId}\` 补绑飞书。`);
+      console.log(
+        `\n已完成 Bot "${botId}" 创建，可随时用 \`agy-bot bot channel qr ${botId}\` 补绑飞书，或用 \`agy-bot bot channel add-weixin ${botId}\` 绑定微信。`,
+      );
+      return;
+    }
+
+    if (bindMode === '4') {
+      const weixinChannelId = await ask(
+        '微信渠道实例 ID',
+        `weixin-${botId}-${bot.channels.length + 1}`,
+      );
+      rl.pause();
+      try {
+        const { runWeixinChannelBinding } = await import('./weixin-bind.js');
+        await runWeixinChannelBinding({
+          botId,
+          customHome: options.customHome,
+          channelId: weixinChannelId,
+        });
+      } finally {
+        rl.resume();
+      }
       return;
     }
 

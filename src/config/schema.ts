@@ -52,8 +52,54 @@ export const FeishuChannelBindingSchema = z.object({
 });
 export type FeishuChannelBinding = z.infer<typeof FeishuChannelBindingSchema>;
 
-export const ChannelBindingSchema = z.discriminatedUnion('type', [FeishuChannelBindingSchema]);
+export const WeixinChannelBindingSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('weixin'),
+  enabled: z.boolean().default(true),
+  accountId: z.string().min(1),
+  ownerUserId: z.string().min(1).optional(),
+  baseUrl: z.string().url().default('https://ilinkai.weixin.qq.com/'),
+  botToken: z.string().min(1),
+  access: z
+    .object({
+      dmPolicy: z.enum(['open', 'allowlist']).default('allowlist'),
+      allowedUsers: z.array(z.string()).default([]),
+      groupPolicy: z.literal('disabled').default('disabled'),
+      allowedGroups: z.array(z.string()).default([]),
+    })
+    .default({}),
+  ux: z
+    .object({
+      progress: z.enum(['typing', 'milestone', 'off']).default('typing'),
+      maxChars: z.number().int().min(300).max(4000).default(1800),
+      maxChunksPerTurn: z.number().int().min(1).max(8).default(3),
+      sendBudget: z.number().int().min(2).max(10).default(8),
+    })
+    .default({}),
+});
+export type WeixinChannelBinding = z.infer<typeof WeixinChannelBindingSchema>;
+
+export const ChannelBindingSchema = z.discriminatedUnion('type', [
+  FeishuChannelBindingSchema,
+  WeixinChannelBindingSchema,
+]);
 export type ChannelBinding = z.infer<typeof ChannelBindingSchema>;
+
+export const QuotaAlertConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  checkIntervalMinutes: z.number().int().min(5).max(1440).default(30),
+  lowThresholdPct: z.number().int().min(1).max(95).default(20),
+  criticalThresholdPct: z.number().int().min(1).max(90).default(10),
+  /** Hours before weekly reset to send a surplus reminder (0 disables pre-reset reminders). */
+  preResetHours: z.number().int().min(0).max(168).default(24),
+  /** Minimum remaining percentage required to trigger the pre-reset surplus reminder. */
+  preResetMinRemainingPct: z.number().int().min(1).max(100).default(30),
+  monitorWindows: z.array(z.enum(['weekly', '5h'])).min(1).default(['weekly']),
+  targetChannelId: z.string().min(1).optional(),
+  targetChatId: z.string().min(1).optional(),
+  targetChatType: z.enum(['p2p', 'group']).optional(),
+});
+export type QuotaAlertConfig = z.infer<typeof QuotaAlertConfigSchema>;
 
 export const BotConfigSchema = z.object({
   id: BotIdSchema,
@@ -93,6 +139,7 @@ export const BotConfigSchema = z.object({
       memoryMaxChars: z.number().int().min(1000).default(12000),
     })
     .default({}),
+  quotaAlert: QuotaAlertConfigSchema.default({}),
   channels: z.array(ChannelBindingSchema).default([]),
 });
 export type BotConfig = z.infer<typeof BotConfigSchema>;

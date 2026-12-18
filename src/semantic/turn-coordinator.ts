@@ -12,6 +12,7 @@ import type {
 } from '../runtime/acp-protocol.js';
 import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
 import { composeSystemPromptAppend } from '../runtime/prompt-composer.js';
+import type { SchedulerService } from '../scheduler/cron-service.js';
 import { BusyTurnDispatcher } from './busy-dispatcher.js';
 import { evaluateApprovalPolicy } from './approval-policy.js';
 import type { ChannelAdapter, ChannelManager } from './channel-adapter.js';
@@ -243,6 +244,7 @@ export interface TurnCoordinatorOptions {
   runtimePool: BotRuntimePool;
   sessionStore: SessionStore;
   channelManager: ChannelManager;
+  scheduler?: SchedulerService;
   dispatcher?: BusyTurnDispatcher;
   onTurnCompleted?: (payload: TurnCompletedHookPayload) => void;
   onEvolveRequested?: (botId: string, target: DeliveryTarget) => Promise<string>;
@@ -275,6 +277,7 @@ export class TurnCoordinator {
       runtimePool: options.runtimePool,
       sessionStore: options.sessionStore,
       dispatcher: this.dispatcher,
+      scheduler: options.scheduler,
       onCompactRequested: (botId, target) => this.compactSession(botId, target),
       onEvolveRequested: options.onEvolveRequested,
     });
@@ -389,17 +392,23 @@ export class TurnCoordinator {
       }
     }
 
-    if (kind === 'menu' || kind === 'usage') {
+    if (kind === 'menu' || kind === 'usage' || kind === 'cron' || kind === 'quota') {
       const target = this.resolveCardActionTarget(adapter, action);
-      const feedback =
-        kind === 'menu'
-          ? await this.commandRouter.handleMenuCardAction(
-              adapter,
-              action,
-              target,
-              (botId, tgt, opts) => this.ensureAcpSession(botId, tgt, opts),
-            )
-          : this.commandRouter.handleUsageCardAction(adapter, action, target);
+      let feedback: string | null = null;
+      if (kind === 'menu') {
+        feedback = await this.commandRouter.handleMenuCardAction(
+          adapter,
+          action,
+          target,
+          (botId, tgt, opts) => this.ensureAcpSession(botId, tgt, opts),
+        );
+      } else if (kind === 'usage') {
+        feedback = this.commandRouter.handleUsageCardAction(adapter, action, target);
+      } else if (kind === 'cron') {
+        feedback = await this.commandRouter.handleCronCardAction(adapter, action, target);
+      } else if (kind === 'quota') {
+        feedback = await this.commandRouter.handleQuotaCardAction(adapter, action, target);
+      }
       if (feedback) {
         return { toast: { type: 'info', content: feedback } };
       }

@@ -1,0 +1,735 @@
+import { existsSync } from 'node:fs';
+import { BotRegistry } from '../bots/bot-registry.js';
+import { getBotPaths } from '../config/paths.js';
+import type { QuotaAlertConfig } from '../config/schema.js';
+import type {
+  CronJobRecord,
+  CronJobType,
+  CronRunRecord,
+} from '../memory/sqlite-store.js';
+import { runHeadlessStructured } from '../runtime/headless-runner.js';
+import {
+  fetchAgyUsage,
+  formatUsageMarkdown,
+  type AgyUsageResult,
+} from '../runtime/usage-fetcher.js';
+import type { ChannelAdapter, ChannelManager } from '../semantic/channel-adapter.js';
+import type { SessionStore } from '../semantic/session-store.js';
+import type { DeliveryTarget } from '../semantic/types.js';
+import {
+  formatScheduledTime,
+  getNextRunAt,
+  normalizeTimeZone,
+  validateCronExpression,
+} from './cron-expr.js';
+import {
+  commitQuotaAlertFindings,
+  evaluateQuotaAlerts,
+  formatQuotaAlertMarkdown,
+  type QuotaAlertFinding,
+} from './quota-monitor.js';
+
+export interface SchedulerServiceOptions {
+  customHome?: string;
+  sessionStore: SessionStore;
+  channelManager: ChannelManager;
+  fetchUsage?: (botId: string) => Promise<AgyUsageResult>;
+  runPrompt?: (opts: {
+    botId: string;
+    prompt: string;
+    model?: string;
+    customHome?: string;
+  }) => Promise<string>;
+  now?: () => number;
+  tickIntervalMs?: number;
+  onEvent?: (evt: { type: string; data: unknown }) => void;
+  onLog?: (msg: string) => void;
+}
+
+export interface CreateCronJobInput {
+  name?: string;
+  schedule: string;
+  timezone?: string;
+  jobType?: CronJobType;
+  prompt: string;
+  model?: string | null;
+  channelId: string;
+  chatId: string;
+  chatType?: 'p2p' | 'group';
+  threadId?: string | null;
+  enabled?: boolean;
+}
+
+export interface CronRunOutcome {
+  job: CronJobRecord;
+  status: 'ok' | 'error';
+  summary?: string;
+  error?: string;
+  delivered: boolean;
+}
+
+export interface QuotaCheckOutcome {
+  botId: string;
+  usage: AgyUsageResult;
+  findings: QuotaAlertFinding[];
+  notified: boolean;
+  targetChannelId?: string;
+  error?: string;
+}
+
+const MAX_CRON_RESULT_CHARS = 3500;
+
+function truncateSummary(text: string, maxChars = MAX_CRON_RESULT_CHARS): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars - 1)}…`;
+}
+
+function parseChatKey(chatKey: string): {
+  channelId: string;
+  chatType: 'p2p' | 'group';
+  chatId: string;
+  threadId?: string;
+} | null {
+  const parts = chatKey.split(':');
+  if (parts.length < 3) return null;
+  const channelId = parts[0];
+  const chatType = parts[1] === 'group' ? 'group' : 'p2p';
+  const chatId = parts[2];
+  const threadId = parts.length > 3 ? parts.slice(3).join(':') : undefined;
+  return { channelId, chatType, chatId, threadId };
+}
+
+export class SchedulerService {
+  private timer: NodeJS.Timeout | null = null;
+  private ticking = false;
+  private readonly runningJobs = new Set<string>();
+  private readonly lastQuotaCheckAt = new Map<string, number>();
+  private readonly log: (msg: string) => void;
+  private readonly nowFn: () => number;
+
+  constructor(private readonly options: SchedulerServiceOptions) {
+    this.log = options.onLog ?? (() => {});
+    this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  start(): void {
+    if (this.timer) return;
+    const intervalMs = this.options.tickIntervalMs ?? 30_000;
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, intervalMs);
+    this.timer.unref?.();
+    this.log(`SchedulerService started (tick every ${Math.round(intervalMs / 1000)}s)`);
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  // ── Cron Job Management ──────────────────────────────────────────────────
+
+  listJobs(botId: string): CronJobRecord[] {
+    return this.options.sessionStore.getStore(botId).listCronJobs();
+  }
+
+  resolveJobByRef(
+    botId: string,
+    rawRef: string,
+  ): { job?: CronJobRecord; error?: string } {
+    const ref = rawRef.trim();
+    if (!ref) return { error: '请提供定时任务 ID 或序号。' };
+    const jobs = this.listJobs(botId);
+
+    const exact = jobs.find((j) => j.id === ref);
+    if (exact) return { job: exact };
+
+    if (/^\d+$/.test(ref)) {
+      const idx = Number(ref) - 1;
+      if (idx >= 0 && idx < jobs.length) {
+        return { job: jobs[idx] };
+      }
+    }
+
+    const lowered = ref.toLowerCase();
+    const matches = jobs.filter(
+      (j) =>
+        j.id.toLowerCase().startsWith(lowered) ||
+        j.name.toLowerCase() === lowered,
+    );
+    if (matches.length === 1) return { job: matches[0] };
+    if (matches.length > 1) {
+      const preview = matches
+        .slice(0, 5)
+        .map((j) => `\`${j.id}\``)
+        .join('、');
+      return { error: `匹配到多个定时任务（${preview}），请提供更完整的 ID。` };
+    }
+    return { error: `未找到定时任务 \`${ref}\`。` };
+  }
+
+  createJob(botId: string, input: CreateCronJobInput): CronJobRecord {
+    const schedule = input.schedule.trim();
+    const timezone = (input.timezone ?? 'auto').trim() || 'auto';
+    validateCronExpression(schedule, timezone);
+
+    const jobType: CronJobType = input.jobType ?? 'prompt';
+    const prompt = input.prompt.trim();
+    if (jobType !== 'usage_report' && !prompt) {
+      throw new Error('定时任务内容不能为空');
+    }
+
+    const defaultName =
+      jobType === 'usage_report'
+        ? prompt || '定时额度播报'
+        : prompt.length > 24
+          ? `${prompt.slice(0, 24)}…`
+          : prompt;
+
+    const nowMs = this.nowFn();
+    const enabled = input.enabled !== false;
+    const nextRunAt = enabled ? getNextRunAt(schedule, nowMs, timezone) : null;
+    const store = this.options.sessionStore.getStore(botId);
+
+    const created = store.createCronJob({
+      name: input.name?.trim() || defaultName,
+      schedule,
+      timezone,
+      jobType,
+      prompt: prompt || (jobType === 'usage_report' ? '推送订阅额度使用情况' : ''),
+      model: input.model?.trim() || null,
+      channelId: input.channelId,
+      chatId: input.chatId,
+      chatType: input.chatType ?? 'p2p',
+      threadId: input.threadId ?? null,
+      enabled,
+      nextRunAt,
+    });
+
+    this.options.onEvent?.({
+      type: 'cron_job_created',
+      data: { botId, jobId: created.id, schedule: created.schedule },
+    });
+    return created;
+  }
+
+  setJobEnabled(botId: string, ref: string, enabled: boolean): CronJobRecord {
+    const resolved = this.resolveJobByRef(botId, ref);
+    if (!resolved.job) {
+      throw new Error(resolved.error ?? '定时任务不存在');
+    }
+    const nextRunAt = enabled
+      ? getNextRunAt(resolved.job.schedule, this.nowFn(), resolved.job.timezone)
+      : null;
+    const updated = this.options.sessionStore.getStore(botId).updateCronJob(resolved.job.id, {
+      enabled,
+      nextRunAt,
+    });
+    if (!updated) {
+      throw new Error(`定时任务 ${resolved.job.id} 更新失败`);
+    }
+    return updated;
+  }
+
+  deleteJob(botId: string, ref: string): CronJobRecord {
+    const resolved = this.resolveJobByRef(botId, ref);
+    if (!resolved.job) {
+      throw new Error(resolved.error ?? '定时任务不存在');
+    }
+    this.options.sessionStore.getStore(botId).deleteCronJob(resolved.job.id);
+    this.options.onEvent?.({
+      type: 'cron_job_deleted',
+      data: { botId, jobId: resolved.job.id },
+    });
+    return resolved.job;
+  }
+
+  listJobRuns(botId: string, ref: string, limit = 5): { job: CronJobRecord; runs: CronRunRecord[] } {
+    const resolved = this.resolveJobByRef(botId, ref);
+    if (!resolved.job) {
+      throw new Error(resolved.error ?? '定时任务不存在');
+    }
+    const runs = this.options.sessionStore.getStore(botId).listCronRuns(resolved.job.id, limit);
+    return { job: resolved.job, runs };
+  }
+
+  async runJobNow(botId: string, ref: string): Promise<CronRunOutcome> {
+    const resolved = this.resolveJobByRef(botId, ref);
+    if (!resolved.job) {
+      throw new Error(resolved.error ?? '定时任务不存在');
+    }
+    return await this.executeJob(botId, resolved.job, { manual: true });
+  }
+
+  // ── Quota Alert Management ───────────────────────────────────────────────
+
+  getQuotaAlertConfig(botId: string): QuotaAlertConfig {
+    return new BotRegistry(this.options.customHome).getBot(botId).quotaAlert;
+  }
+
+  updateQuotaAlertConfig(
+    botId: string,
+    patch: Partial<QuotaAlertConfig>,
+  ): QuotaAlertConfig {
+    const registry = new BotRegistry(this.options.customHome);
+    const updated = registry.updateBot(botId, (current) => ({
+      ...current,
+      quotaAlert: {
+        ...current.quotaAlert,
+        ...patch,
+      },
+    }));
+    // Reset check throttle so newly enabled alerts run promptly on next tick
+    if (patch.enabled === true) {
+      this.lastQuotaCheckAt.delete(botId);
+    }
+    return updated.quotaAlert;
+  }
+
+  async checkQuotaAlertsForBot(
+    botId: string,
+    opts?: { force?: boolean; notifyTarget?: DeliveryTarget; now?: Date },
+  ): Promise<QuotaCheckOutcome> {
+    const nowDate = opts?.now ?? new Date(this.nowFn());
+    const bot = new BotRegistry(this.options.customHome).getBot(botId);
+    const config = bot.quotaAlert;
+    const usage = await this.loadUsage(botId);
+    const store = this.options.sessionStore.getStore(botId);
+
+    const findings = evaluateQuotaAlerts(usage, config, store, {
+      now: nowDate,
+      force: opts?.force,
+    });
+
+    if (findings.length === 0) {
+      return { botId, usage, findings, notified: false };
+    }
+
+    const resolved = this.resolveNotificationDelivery(botId, opts?.notifyTarget ?? {
+      channelId: config.targetChannelId ?? '',
+      channelType: 'feishu',
+      chatId: config.targetChatId ?? '',
+      chatType: config.targetChatType ?? 'p2p',
+      chatKey: '',
+    });
+
+    if (!resolved) {
+      this.log(
+        `[quota-alert:${botId}] ${findings.length} alert(s) triggered but no active target channel/chat found`,
+      );
+      return {
+        botId,
+        usage,
+        findings,
+        notified: false,
+        error: '未找到可用的推送渠道或会话（请先在飞书/微信对话中发送 /quota on 绑定目标会话）',
+      };
+    }
+
+    const { adapter, target } = resolved;
+    try {
+      if (adapter.sendQuotaAlertCard) {
+        await adapter.sendQuotaAlertCard(target, findings, usage);
+      } else {
+        const hasCritical = findings.some((f) => f.kind === 'critical');
+        const hasLow = findings.some((f) => f.kind === 'low');
+        const title = hasCritical
+          ? '🚨 订阅额度严重预警'
+          : hasLow
+            ? '⚠️ 订阅额度低余量预警'
+            : '⏳ 订阅周额重置前提醒';
+        await adapter.sendStatusCard(
+          target,
+          title,
+          formatQuotaAlertMarkdown(findings, { now: nowDate }),
+        );
+      }
+      commitQuotaAlertFindings(findings, store, nowDate.getTime());
+      this.options.onEvent?.({
+        type: 'quota_alert_sent',
+        data: { botId, channelId: adapter.channelId, count: findings.length },
+      });
+      return {
+        botId,
+        usage,
+        findings,
+        notified: true,
+        targetChannelId: adapter.channelId,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log(`[quota-alert:${botId}] failed to deliver alert via ${adapter.channelId}: ${msg}`);
+      return {
+        botId,
+        usage,
+        findings,
+        notified: false,
+        targetChannelId: adapter.channelId,
+        error: msg,
+      };
+    }
+  }
+
+  // ── Scheduler Loop ───────────────────────────────────────────────────────
+
+  async tick(overrideNowMs?: number): Promise<{ jobsTriggered: number; quotaChecksRun: number }> {
+    if (this.ticking) return { jobsTriggered: 0, quotaChecksRun: 0 };
+    this.ticking = true;
+    let jobsTriggered = 0;
+    let quotaChecksRun = 0;
+
+    try {
+      const nowMs = overrideNowMs ?? this.nowFn();
+      const bots = new BotRegistry(this.options.customHome).listBots();
+
+      for (const bot of bots) {
+        const store = this.options.sessionStore.getStore(bot.id);
+        const jobs = store.listCronJobs({ enabledOnly: true });
+
+        for (const job of jobs) {
+          if (this.runningJobs.has(`${bot.id}:${job.id}`)) continue;
+
+          // Backfill nextRunAt if missing
+          if (job.nextRunAt === null) {
+            try {
+              const next = getNextRunAt(job.schedule, nowMs, job.timezone);
+              store.updateCronJob(job.id, { nextRunAt: next });
+            } catch (err) {
+              this.log(
+                `[cron:${bot.id}:${job.id}] invalid schedule "${job.schedule}": ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+            continue;
+          }
+
+          if (job.nextRunAt <= nowMs) {
+            // Advance nextRunAt immediately before launching execution to prevent duplicate triggers
+            const next = getNextRunAt(job.schedule, nowMs, job.timezone);
+            const updatedJob = store.updateCronJob(job.id, { nextRunAt: next }) ?? {
+              ...job,
+              nextRunAt: next,
+            };
+            jobsTriggered += 1;
+            await this.executeJob(bot.id, updatedJob, { manual: false });
+          }
+        }
+
+        // Periodic quota alert check per bot
+        if (bot.quotaAlert.enabled) {
+          const intervalMs = bot.quotaAlert.checkIntervalMinutes * 60_000;
+          const lastChecked = this.lastQuotaCheckAt.get(bot.id) ?? 0;
+          if (lastChecked === 0 || nowMs - lastChecked >= intervalMs) {
+            this.lastQuotaCheckAt.set(bot.id, nowMs);
+            quotaChecksRun += 1;
+            try {
+              await this.checkQuotaAlertsForBot(bot.id, { now: new Date(nowMs) });
+            } catch (err) {
+              this.log(
+                `[quota-alert:${bot.id}] check error: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+        }
+      }
+    } finally {
+      this.ticking = false;
+    }
+
+    return { jobsTriggered, quotaChecksRun };
+  }
+
+  // ── Internal Execution & Delivery ────────────────────────────────────────
+
+  private async executeJob(
+    botId: string,
+    job: CronJobRecord,
+    opts: { manual: boolean },
+  ): Promise<CronRunOutcome> {
+    const runKey = `${botId}:${job.id}`;
+    if (this.runningJobs.has(runKey)) {
+      throw new Error(`定时任务 ${job.id} 正在执行中，请稍后再试。`);
+    }
+    this.runningJobs.add(runKey);
+
+    const startedAt = this.nowFn();
+    const store = this.options.sessionStore.getStore(botId);
+
+    try {
+      let summary = '';
+      let delivered = false;
+      const target: DeliveryTarget = {
+        channelId: job.channelId,
+        channelType: 'feishu',
+        chatId: job.chatId,
+        chatType: job.chatType,
+        chatKey: job.threadId
+          ? `${job.channelId}:${job.chatType}:${job.chatId}:${job.threadId}`
+          : `${job.channelId}:${job.chatType}:${job.chatId}`,
+        threadId: job.threadId ?? undefined,
+      };
+      const delivery = this.resolveNotificationDelivery(botId, target);
+
+      if (job.jobType === 'usage_report') {
+        const usage = await this.loadUsage(botId);
+        summary = truncateSummary(formatUsageMarkdown(usage));
+        if (delivery) {
+          if (delivery.adapter.sendUsageCard) {
+            await delivery.adapter.sendUsageCard(delivery.target, usage);
+          } else {
+            await delivery.adapter.sendStatusCard(
+              delivery.target,
+              `⏰ ${job.name}`,
+              summary,
+            );
+          }
+          delivered = true;
+        }
+      } else if (job.jobType === 'text') {
+        summary = truncateSummary(job.prompt);
+        if (delivery) {
+          await delivery.adapter.sendStatusCard(
+            delivery.target,
+            `⏰ 定时提醒 · ${job.name}`,
+            summary,
+          );
+          delivered = true;
+        }
+      } else {
+        // jobType === 'prompt'
+        const bot = new BotRegistry(this.options.customHome).getBot(botId);
+        const effectiveModel =
+          job.model && job.model.toLowerCase() !== 'auto'
+            ? job.model
+            : bot.runtime.defaultModel;
+
+        const output = await this.executePrompt(botId, job.prompt, effectiveModel);
+        summary = truncateSummary(output || '（任务已完成，无文本输出）');
+
+        if (delivery) {
+          const footer = `\n\n---\n_定时任务 \`${job.id}\` · \`${job.schedule}\`${effectiveModel ? ` · 模型 \`${effectiveModel}\`` : ''}_`;
+          await delivery.adapter.sendStatusCard(
+            delivery.target,
+            `⏰ ${job.name}`,
+            `${summary}${footer}`,
+          );
+          delivered = true;
+        }
+      }
+
+      const finishedAt = this.nowFn();
+      const nextRunAt = job.enabled
+        ? getNextRunAt(job.schedule, finishedAt, job.timezone)
+        : null;
+      const updated =
+        store.updateCronJob(job.id, {
+          lastRunAt: finishedAt,
+          lastStatus: 'ok',
+          lastError: null,
+          lastSummary: summary.slice(0, 400),
+          nextRunAt: opts.manual ? job.nextRunAt ?? nextRunAt : nextRunAt,
+        }) ?? job;
+      store.recordCronRun({
+        jobId: job.id,
+        startedAt,
+        finishedAt,
+        status: 'ok',
+        summary: summary.slice(0, 600),
+      });
+      this.options.onEvent?.({
+        type: 'cron_job_finished',
+        data: { botId, jobId: job.id, status: 'ok', delivered },
+      });
+      return { job: updated, status: 'ok', summary, delivered };
+    } catch (err) {
+      const errorMsg = err instanceof Error ? err.message : String(err);
+      const finishedAt = this.nowFn();
+      const updated =
+        store.updateCronJob(job.id, {
+          lastRunAt: finishedAt,
+          lastStatus: 'error',
+          lastError: errorMsg.slice(0, 500),
+        }) ?? job;
+      store.recordCronRun({
+        jobId: job.id,
+        startedAt,
+        finishedAt,
+        status: 'error',
+        error: errorMsg.slice(0, 500),
+      });
+      this.log(`[cron:${botId}:${job.id}] failed: ${errorMsg}`);
+      this.options.onEvent?.({
+        type: 'cron_job_finished',
+        data: { botId, jobId: job.id, status: 'error', error: errorMsg },
+      });
+      return { job: updated, status: 'error', error: errorMsg, delivered: false };
+    } finally {
+      this.runningJobs.delete(runKey);
+    }
+  }
+
+  private async executePrompt(
+    botId: string,
+    prompt: string,
+    model?: string,
+  ): Promise<string> {
+    if (this.options.runPrompt) {
+      return await this.options.runPrompt({
+        botId,
+        prompt,
+        model,
+        customHome: this.options.customHome,
+      });
+    }
+    const result = await runHeadlessStructured({
+      botId,
+      prompt,
+      model,
+      mode: 'plan',
+      timeoutMs: 180_000,
+      customHome: this.options.customHome,
+    });
+    if (result.status && result.status !== 'SUCCESS') {
+      throw new Error(result.error || result.response || `agy -p failed (${result.status})`);
+    }
+    return result.response?.trim() ?? '';
+  }
+
+  private async loadUsage(botId: string): Promise<AgyUsageResult> {
+    if (this.options.fetchUsage) {
+      return await this.options.fetchUsage(botId);
+    }
+    const workspaceDir = getBotPaths(botId, this.options.customHome).workspaceDir;
+    return await fetchAgyUsage({
+      customHome: this.options.customHome,
+      cwd: existsSync(workspaceDir) ? workspaceDir : undefined,
+    });
+  }
+
+  private resolveNotificationDelivery(
+    botId: string,
+    preferred?: DeliveryTarget,
+  ): { adapter: ChannelAdapter; target: DeliveryTarget } | null {
+    // 1. Explicit preferred channel + chat
+    if (preferred?.channelId && preferred?.chatId) {
+      const adapter = this.options.channelManager.get(preferred.channelId);
+      if (adapter && adapter.botId === botId) {
+        const chatType = preferred.chatType ?? 'p2p';
+        const chatKey =
+          preferred.chatKey ||
+          (preferred.threadId
+            ? `${adapter.channelId}:${chatType}:${preferred.chatId}:${preferred.threadId}`
+            : `${adapter.channelId}:${chatType}:${preferred.chatId}`);
+        return {
+          adapter,
+          target: {
+            channelId: adapter.channelId,
+            channelType: adapter.type,
+            chatId: preferred.chatId,
+            chatType,
+            chatKey,
+            threadId: preferred.threadId,
+          },
+        };
+      }
+    }
+
+    // 2. Fallback: find most recent session on a connected channel for this bot (prefer Feishu for proactive pushes)
+    const adapters = this.options.channelManager.listByBot(botId);
+    if (adapters.length === 0) return null;
+    const sortedAdapters = [...adapters].sort((a, b) => {
+      const score = (ad: ChannelAdapter) =>
+        (ad.getStatus().connected ? 10 : 0) + (ad.type === 'feishu' ? 5 : 0);
+      return score(b) - score(a);
+    });
+
+    const sessions = this.options.sessionStore.listSessions(botId, 30);
+    for (const adapter of sortedAdapters) {
+      const match = sessions.find((s) => s.channelId === adapter.channelId);
+      if (!match) continue;
+      const parsed = parseChatKey(match.chatKey);
+      if (!parsed) continue;
+      return {
+        adapter,
+        target: {
+          channelId: adapter.channelId,
+          channelType: adapter.type,
+          chatId: parsed.chatId,
+          chatType: parsed.chatType,
+          chatKey: match.chatKey,
+          threadId: parsed.threadId,
+        },
+      };
+    }
+
+    return null;
+  }
+}
+
+export function formatCronJobListMarkdown(jobs: CronJobRecord[], botName?: string): string {
+  if (jobs.length === 0) {
+    return [
+      '当前还没有配置定时任务。',
+      '',
+      '**快速示例**：',
+      '- `/cron add 0 9 * * * 每天早上汇总今天的重要事项`',
+      '- `/cron add 0 10 * * 1 --type=usage 每周一订阅额度播报`',
+      '- `/cron add 30 18 * * 1-5 --type=text 记得下班打卡和提交代码！`',
+    ].join('\n');
+  }
+
+  const lines: string[] = [];
+  if (botName) {
+    lines.push(`共 **${jobs.length}** 个定时任务：`);
+    lines.push('');
+  }
+  jobs.forEach((job, idx) => {
+    const statusIcon = job.enabled ? '🟢' : '⏸️';
+    const typeLabel =
+      job.jobType === 'usage_report' ? '额度播报' : job.jobType === 'text' ? '文本提醒' : 'AI 任务';
+    const tzLabel = job.timezone === 'auto' ? '系统时区' : job.timezone;
+    const nextStr = job.enabled
+      ? formatScheduledTime(job.nextRunAt, job.timezone)
+      : '已暂停';
+    const lastStr = job.lastRunAt
+      ? `${job.lastStatus === 'ok' ? '✅' : '❌'} ${formatScheduledTime(job.lastRunAt, job.timezone)}`
+      : '尚未执行';
+    lines.push(
+      `${idx + 1}. ${statusIcon} **${job.name}** (\`${job.id}\`) · [${typeLabel}]`,
+    );
+    lines.push(
+      `   表达式：\`${job.schedule}\` (${tzLabel}) ｜ 下次：${nextStr} ｜ 上次：${lastStr}`,
+    );
+    if (job.model) {
+      lines.push(`   指定模型：\`${job.model}\``);
+    }
+    if (job.lastError) {
+      lines.push(`   ⚠️ 最近报错：${job.lastError.slice(0, 140)}`);
+    }
+  });
+  return lines.join('\n');
+}
+
+export function formatQuotaAlertConfigMarkdown(config: QuotaAlertConfig): string {
+  const tzDisplay = normalizeTimeZone('auto');
+  void tzDisplay;
+  const targetStr =
+    config.targetChannelId && config.targetChatId
+      ? `\`${config.targetChannelId}\` → \`${config.targetChatId}\` (${config.targetChatType ?? 'p2p'})`
+      : '自动路由（优先已连接的飞书最近活跃会话）';
+  return [
+    `- **监控状态**：${config.enabled ? '🟢 已开启' : '⏸️ 未开启'}`,
+    `- **巡检频率**：每 **${config.checkIntervalMinutes}** 分钟`,
+    `- **监控窗口**：${config.monitorWindows.map((w) => (w === 'weekly' ? '每周额度 (`weekly`)' : '5 小时额度 (`5h`)')).join(' + ')}`,
+    `- **低额度预警线**：≤ **${config.lowThresholdPct}%**（严重预警 ≤ **${config.criticalThresholdPct}%**）`,
+    `- **周额重置前余量提醒**：${config.preResetHours > 0 ? `距离重置 ≤ **${config.preResetHours}** 小时且余量 ≥ **${config.preResetMinRemainingPct}%**` : '已关闭'}`,
+    `- **推送目标**：${targetStr}`,
+    '',
+    '**快捷操作**：',
+    '- `/quota on` / `/quota off` — 开启（并绑定当前会话）或关闭提醒',
+    '- `/quota check` — 立即检测一次',
+    '- `/quota set low=20 critical=10 prereset=24 minpct=30 interval=30 windows=weekly,5h`',
+  ].join('\n');
+}

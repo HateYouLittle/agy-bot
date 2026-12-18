@@ -51,6 +51,7 @@ export interface BotPaths {
   rulesManifestFile: string;
   inboxDir: string;
   outboxDir: string;
+  channelsDir: string;
 }
 
 export function getBotPaths(botId: string, customHome?: string): BotPaths {
@@ -78,6 +79,7 @@ export function getBotPaths(botId: string, customHome?: string): BotPaths {
     rulesManifestFile: join(agentsDir, 'rules.json'),
     inboxDir: join(workspaceDir, 'inbox'),
     outboxDir: join(workspaceDir, 'outbox'),
+    channelsDir: join(rootDir, 'channels'),
   };
 }
 

@@ -1,9 +1,10 @@
 import { BotRegistry } from '../bots/bot-registry.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
-import type { BotConfig } from '../config/schema.js';
+import type { BotConfig, ChannelBinding } from '../config/schema.js';
 import { initHomeStorage, loadGlobalConfig } from '../config/store.js';
 import { runBotOnboardWizard, triggerGatewayReload } from './onboard.js';
 import { isUserCancelledError, promptText } from './prompt-utils.js';
+import { runWeixinChannelBinding } from './weixin-bind.js';
 
 async function fetchGatewayStatus(customHome?: string): Promise<{
   running: boolean;
@@ -54,6 +55,10 @@ async function pickBot(bots: BotConfig[], title = '请选择 Bot'): Promise<BotC
   return bots[idx];
 }
 
+export function formatChannelIdentity(c: ChannelBinding): string {
+  return c.type === 'feishu' ? `appId=${c.appId}` : `accountId=${c.accountId}`;
+}
+
 async function manageBotChannels(customHome?: string): Promise<void> {
   const registry = new BotRegistry(customHome);
   const bot = await pickBot(registry.listBots(), '选择要管理渠道的 Bot');
@@ -64,13 +69,14 @@ async function manageBotChannels(customHome?: string): Promise<void> {
     console.log('  (无)');
   } else {
     bot.channels.forEach((c, i) => {
-      console.log(`  ${i + 1}. ${c.id} (${c.type}, appId=${c.appId}, enabled=${c.enabled})`);
+      console.log(`  ${i + 1}. ${c.id} (${c.type}, ${formatChannelIdentity(c)}, enabled=${c.enabled})`);
     });
   }
 
   console.log('\n操作选项：');
   console.log('  [1] 新增飞书渠道（扫码一键建应用 / 手动输入）');
-  console.log('  [2] 移除已有渠道');
+  console.log('  [2] 新增微信渠道（iLink ClawBot 终端扫码绑定）');
+  console.log('  [3] 移除已有渠道');
   console.log('  [0] 返回');
   const op = await promptText('请选择', '1');
 
@@ -79,7 +85,12 @@ async function manageBotChannels(customHome?: string): Promise<void> {
     return;
   }
 
-  if (op === '2' && bot.channels.length > 0) {
+  if (op === '2') {
+    await runWeixinChannelBinding({ botId: bot.id, customHome });
+    return;
+  }
+
+  if (op === '3' && bot.channels.length > 0) {
     const idxRaw = await promptText('输入要移除的渠道序号 (0 取消)', '0');
     const idx = Number(idxRaw) - 1;
     if (Number.isInteger(idx) && idx >= 0 && idx < bot.channels.length) {
@@ -220,6 +231,7 @@ export async function runInteractiveSetupMenu(customHome?: string): Promise<void
     console.log('  [3] 修改 Bot 默认配置（模型 / 思考深度 / 模式 / 审批策略）');
     console.log('  [4] 查看实时状态 & 热加载网关渠道');
     console.log('  [5] 管理公共资产池挂载（共享技能 / MCP）');
+    console.log('  [6] 给已有 Bot 绑定微信渠道（终端扫码绑定）');
     console.log('  [0] 退出 (或按 Esc / Ctrl+C)');
 
     const choice = await promptText('\n请输入编号', '1');
@@ -245,8 +257,13 @@ export async function runInteractiveSetupMenu(customHome?: string): Promise<void
         }
       } else if (choice === '5') {
         await manageSharedPoolMounts(customHome);
+      } else if (choice === '6') {
+        const bot = await pickBot(registry.listBots(), '选择要绑定微信渠道的 Bot');
+        if (bot) {
+          await runWeixinChannelBinding({ botId: bot.id, customHome });
+        }
       } else {
-        console.log('⚠️ 请输入 0-5 之间的编号。');
+        console.log('⚠️ 请输入 0-6 之间的编号。');
       }
     } catch (err) {
       if (isUserCancelledError(err)) {
