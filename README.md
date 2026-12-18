@@ -1,59 +1,132 @@
+<div align="center">
+
 # `agy-bot`
 
-基于 **Antigravity CLI (`agy`)** 构建的**多 Bot、多 IM 渠道、类 Hermes Agent 自进化**智能体网关平台。
+**Turn official Google Antigravity CLI (`agy`) into your 24/7 multi-bot, multi-IM, self-evolving AI team.**
 
-> 详细安装、飞书配置、后台常驻部署（`launchd` / `systemd`）、升级与排查见：[部署与运维指南](docs/DEPLOYMENT.md)
+Native `agy acp` · Isolated Multi-Bot Workspaces · Feishu Card 2.0 + Live CoT · Weixin Long-Polling · Hermes-Style Memory & Self-Evolution · Native Cron & Quota Alerts
 
-## 核心特性
+**English** | [简体中文](./README.zh-CN.md) | [Deployment Guide](./docs/DEPLOYMENT.md) | [Security & Permissions](./docs/SECURITY_AND_PERMISSIONS.md)
 
-1. **多 Bot 强隔离 + 可选公共资产池**
-   - 每个 Bot 拥有独立根目录 `~/.agy-bot/bots/<bot-id>/`，内置独立 `SOUL.md`、`USER.md`、`MEMORY.md`、`state.db`（SQLite + FTS5）、`.agents/skills/`、`.agents/rules/` 与独立工作区 `workspace/`。
-   - 默认**完全屏蔽宿主机 `~/.gemini/config/`**，避免跨 Bot 或与宿主机个人配置互相污染。
-   - 支持在 `~/.agy-bot/shared/` 维护公共技能、规则与 MCP 池，由各 Bot 通过白名单按需挂载。
+[![Node.js >=22.13](https://img.shields.io/badge/node.js-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-ESM-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-2. **统一语义核心 + 飞书原生体验（参考 `xmanrui/dsh-im`）**
-   - 出站 WebSocket 长连接（`@larksuiteoapi/node-sdk`），无需公网 IP 或反向代理。
-   - Card Schema 2.0 流式回复卡片：单写队列串行化、审批/提问中途自动换卡定格、28,000 字符 UTF-16 安全分段。
-   - 工具执行审批卡、Agent 提问卡、`/m` 交互式主菜单卡、原生 `/` 命令面板同步、`message_cot` 思考过程展示（失败自动优雅降级）。
-   - 支持私聊、群聊 `@机器人` 与话题隔离、图片及文件双向收发（严格遵循显式 `artifact_send` MCP 工具出站安全边界）。
+</div>
 
-3. **类 Hermes Agent 记忆与分层自进化**
-   - **在线层**：每个 Bot 自动挂载专属 `hermes-memory` stdio MCP Server（`memory_read/upsert/delete/search`、`session_search`、`skill_list`、`skill_propose_create/patch`、`rule_propose_update`、`artifact_send`）。
-   - **离线反思层**：复杂任务结束后或执行 `/evolve` 时，调用 `agy -p --output-format json --json-schema` 进行结构化反思，自动更新记忆并生成技能/规则提案。
-   - **分层治理 + Git 回滚**：记忆变更自动落盘并 Git 提交；技能/规则演化默认通过飞书审批卡片确认后写入 `.agents/`，支持 `/rollback` 一键回退。
+> **100% Official `agy` Interfaces · ToS-Friendly Design**
+> `agy-bot` strictly drives unmodified official Antigravity CLI commands (`agy acp`, `agy -p --output-format json`, `agy usage --json`), binds its local Control Plane strictly to `127.0.0.1`, performs zero OAuth token extraction, and never exposes an external model proxy.
 
-## 快速开始
+---
 
-```bash
-npm install
-npm run build
-ln -sf "$(pwd)/dist/bin/agy-bot.js" ~/.local/bin/agy-bot
+## Why `agy-bot`?
 
-# 1. 打开全流程交互式引导控制台（同 hermes gateway setup 体验）
-agy-bot setup          # 或直接运行 agy-bot / agy-bot gateway setup
+- **Multi-Bot Strong Isolation + Optional Shared Pool**
+  - Every bot gets an isolated home (`~/.agy-bot/bots/<bot-id>/`) with its own `SOUL.md`, `USER.md`, `MEMORY.md`, SQLite + FTS5 `state.db`, `.agents/skills/`, `.agents/rules/`, and `workspace/`.
+  - Shields host `~/.gemini/config/` by default (`shieldHostGeminiConfig: true`) while allowing explicit whitelisted mounting from `~/.agy-bot/shared/`.
+- **Deep Native IM Experience (No Public IP / Reverse Proxy Required)**
+  - **Feishu / Lark**: Outbound WebSocket long-connection (`@larksuiteoapi/node-sdk`), Card Schema 2.0 streaming cards with **in-place recovery on `300309 streaming mode is closed` (>10 min long turns)**, native `message_cot` live thinking/tool progress, interactive approval/question/menu/usage/cron/quota cards, `/` slash panel sync, Card 2.0 backfill, `merge_forward` expansion, and preflight authorization before any REST/media fetch.
+  - **Weixin (iLink ClawBot)**: Zero-dependency long-polling adapter, terminal QR onboarding (`agy-bot bot channel add-weixin`), owner allowlist, typing keepalive, smart chunking + `/more` pagination, and encrypted CDN media support.
+- **Hermes-Style Long-Term Memory, Self-Evolution & Skill Telemetry**
+  - Online `hermes-memory` stdio MCP server per bot (`memory_*`, `session_search`, `skill_list`, `skill_propose_*`, `rule_propose_update`, `artifact_send`).
+  - Configurable offline reflection (`evolution.reflectionModel`, adaptive output language), approval-first skill/rule proposals with Git snapshots & `/rollback`.
+  - Automatic **skill usage telemetry** + read-only `/skills audit` (`agy-bot skills audit <botId>`) to catch missing frontmatter, shadowed/broken mounts, oversized skills, and stale skills.
+- **Native Cron Scheduler & Proactive Quota Alerts (Zero Extra Dependencies)**
+  - Timezone-aware 5-field Cron scheduler (`prompt`, `text`, and `usage_report` jobs), lightweight shell **`--preflight`** gating (zero tokens spent when condition isn't met), **`[NO_ALERT]`** silent suppression, delivery retries, and **direct reply to cron/quota cards** to continue the conversation with full broadcast context.
+  - Built-in `/usage` dashboard + `/quota` background monitor for both **low/critical quota alerts** and **pre-reset weekly surplus reminders** (with per-reset-cycle deduplication).
+- **One-Command Diagnostics & Service Management**
+  - `agy-bot doctor` checks Node.js, `agy` CLI, `.env` `0600` permissions, bot configs, credentials, skill audits, gateway connectivity, and OS daemon state.
+  - `agy-bot service install|start|stop|restart|status|logs` manages `systemd --user` (Linux) and `launchd` (macOS).
 
-# 2. 直接进入新建 Bot + 飞书扫码绑定向导
-agy-bot new
+---
 
-# 3. 启动网关（后台运行可查看状态与零停机热加载）
-agy-bot start          # 等价于 agy-bot gateway start
-agy-bot status         # 等价于 agy-bot gateway status
-agy-bot reload         # 等价于 agy-bot gateway reload
+## Architecture
+
+```text
+Feishu (WS Card 2.0 + CoT) / Weixin (iLink Long-Poll)
+                        │
+                        ▼
+        ┌───────────────────────────────┐
+        │   agy-bot Gateway Daemon      │
+        │  • Preflight Auth & Router    │
+        │  • TurnCoordinator & Commands │
+        │  • Cron & Quota Monitor       │
+        │  • Control Plane API (127.0.0.1)
+        └───────────────┬───────────────┘
+                        │  JSON-RPC stdio (`agy acp`) + `agy -p` + `agy usage`
+                        ▼
+        ┌───────────────────────────────┐
+        │  Isolated Bot Runtime(s)      │
+        │  • ~/.agy-bot/bots/<bot-id>/  │
+        │  • hermes-memory stdio MCP    │
+        │  • SQLite FTS5 + Git History  │
+        └───────────────────────────────┘
 ```
 
-## 常用飞书斜杠命令
+---
 
-- `/m` / `/menu`：打开交互控制台菜单卡
-- `/new [标题]`：开启新会话
-- `/stop`：中止当前运行中的任务
-- `/steer <指令>`：在任务执行过程中注入补充引导
-- `/model` / `/effort` / `/permission`：查看或切换模型、推理等级、权限模式（自动持久化为 Bot 默认）
-- `/approval [smart|turbo|strict]`（快捷 `/turbo`、`/smart`）：切换工具审批策略
-- `/compact`：压缩总结当前会话并切换干净上下文
-- `/history [N]`：查看最近历史消息（仅私聊）
-- `/memory [关键词]`：查看或检索当前 Bot 专属长期记忆
-- `/skills`：查看私有与挂载技能列表
-- `/evolve`：手动触发后台反思与自进化
-- `/rollback [序号|SHA]`：查看演化历史或回滚快照
-- `/status` / `/help`：状态面板与命令帮助
-- `/usage`：查看当前 Antigravity 订阅额度与刷新时间
+## Quick Start
+
+### Prerequisites
+
+- **Node.js `>= 22.13.0`** (required for built-in `node:sqlite`)
+- **Google Antigravity CLI (`agy`)** installed and authenticated (`agy login`)
+
+### 1. Install
+
+```bash
+# One-line install from GitHub
+curl -fsSL https://raw.githubusercontent.com/HateYouLittle/agy-bot/main/install.sh | bash
+
+# Or install from a local clone
+git clone https://github.com/HateYouLittle/agy-bot.git
+cd agy-bot
+bash install.sh --local .
+```
+
+### 2. Interactive Setup & Health Check
+
+```bash
+agy-bot setup            # Create bot, bind Feishu (QR) or Weixin (QR), configure defaults
+agy-bot doctor           # Verify Node, agy CLI, .env permissions, bots & credentials
+agy-bot service install  # Install & start systemd (Linux) or launchd (macOS) background service
+```
+
+---
+
+## IM Slash Commands
+
+| Command | Description |
+| --- | --- |
+| `/m` or `/menu` | Open interactive control menu card |
+| `/new [title]` / `/stop` / `/steer <note>` | Session lifecycle, cancel active run, or inject live steering |
+| `/model` · `/effort` · `/permission` | View or switch model, reasoning effort, or execution mode (persisted as bot default) |
+| `/approval [smart\|turbo\|strict]` (`/turbo`, `/smart`) | Switch tool approval policy |
+| `/usage` | Show Antigravity quota dashboard card with in-place refresh |
+| `/cron [list\|add\|run\|pause\|resume\|del\|logs]` | Manage scheduled jobs (`--type=prompt\|text\|usage`, `--model`, `--preflight`, `--silent`, `--tz`) |
+| `/quota [status\|on\|off\|check\|set]` | Configure low-quota alerts & weekly pre-reset surplus reminders |
+| `/memory [query]` · `/skills [audit]` | Search long-term memory, view skill call stats, or run read-only skill audit |
+| `/evolve` · `/evo [list\|show\|approve\|reject]` · `/rollback` | Trigger reflection, review/apply proposals, or roll back via Git snapshots |
+| `/compact` · `/history [N]` · `/status` · `/help` | Context compaction, recent DM history, status panel, and help |
+
+---
+
+## CLI Reference
+
+```bash
+agy-bot setup | new | onboard              # Interactive onboarding & bot wizard
+agy-bot doctor [--json]                    # Full environment, security & gateway diagnostics
+agy-bot service install|start|stop|restart|status|logs
+agy-bot bot list|show|set|create|delete|mount
+agy-bot bot channel add|add-weixin|qr|remove
+agy-bot cron list|add|run|pause|resume|delete|logs <botId>
+agy-bot quota show|set|check <botId>
+agy-bot skills audit|stats <botId>
+agy-bot evolution list|run|approve|reject|rollback <botId>
+```
+
+---
+
+## License
+
+[MIT](./LICENSE) © 2026 Yida Wang (`HateYouLittle`). See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for third-party protocol notices.

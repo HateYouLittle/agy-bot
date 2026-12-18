@@ -1,8 +1,38 @@
 {
   "name": "agy-bot",
   "version": "0.1.0",
-  "description": "Multi-bot, multi-channel, self-evolving IM agent platform built on Antigravity CLI (agy)",
+  "description": "Multi-bot, multi-channel, self-evolving IM agent platform built on official Antigravity CLI (agy acp)",
+  "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HateYouLittle/agy-bot.git"
+  },
+  "homepage": "https://github.com/HateYouLittle/agy-bot#readme",
+  "bugs": {
+    "url": "https://github.com/HateYouLittle/agy-bot/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "agy",
+    "acp",
+    "feishu",
+    "lark",
+    "weixin",
+    "wechat",
+    "ai-agent",
+    "bot",
+    "mcp",
+    "cron"
+  ],
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md",
+    "THIRD_PARTY_NOTICES.md",
+    "docs"
+  ],
   "bin": {
     "agy-bot": "./dist/bin/agy-bot.js"
   },

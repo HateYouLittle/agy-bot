@@ -1,0 +1,109 @@
+<div align="center">
+
+# `agy-bot`
+
+**把官方 Google Antigravity CLI (`agy`) 变成你的 7×24 小时多 Bot、多 IM 自进化 AI 团队。**
+
+原生 `agy acp` · 多 Bot 强隔离 · 飞书 Card 2.0 + 实时 CoT · 微信免公网长轮询 · 类 Hermes 记忆与自进化 · 原生 Cron & 额度预警
+
+[English](./README.md) | **简体中文** | [部署与运维指南](./docs/DEPLOYMENT.md) | [安全与权限边界](./docs/SECURITY_AND_PERMISSIONS.md)
+
+[![Node.js >=22.13](https://img.shields.io/badge/node.js-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-ESM-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
+</div>
+
+> **100% 官方 `agy` 接口 · ToS 友好设计**
+> `agy-bot` 仅通过未修改的官方 Antigravity CLI 接口（`agy acp`、`agy -p --output-format json`、`agy usage --json`）运行，本地控制面默认仅监听 `127.0.0.1`，零 OAuth 凭证窃取、零二进制魔改、不暴露外部反代。
+
+---
+
+## 核心特性
+
+1. **多 Bot 强隔离 + 可选公共资产池**
+   - 每个 Bot 拥有独立根目录 `~/.agy-bot/bots/<bot-id>/`，内置独立 `SOUL.md`、`USER.md`、`MEMORY.md`、`state.db`（SQLite + FTS5）、`.agents/skills/`、`.agents/rules/` 与独立 `workspace/`。
+   - 默认屏蔽宿主机 `~/.gemini/config/`（`shieldHostGeminiConfig: true`），避免跨 Bot 或与宿主机个人配置互相污染；支持在 `~/.agy-bot/shared/` 维护公共技能/规则/MCP 池并按白名单挂载。
+
+2. **国内高频 IM 深度原生体验（免公网 IP / 免反代）**
+   - **飞书 / Lark**：出站 WebSocket 长连接、Card Schema 2.0 流式回复卡片、**超长回合（>10 分钟）`300309` 服务端关流自动原地 `PATCH` 续写不裂卡**、`message_cot` 实时思考/工具进度、交互式审批/提问/菜单/额度/Cron 卡片、`/` 斜杠命令面板自动同步、Card 2.0 内容回填、`merge_forward` 合并转发展开、以及**入站鉴权前置**（未授权消息零 API/媒体下载副作用）。
+   - **微信（iLink ClawBot）**：零额外依赖长轮询适配、终端扫码一键绑定（`agy-bot bot channel add-weixin`）、Owner 白名单、Typing 保活、长文本分段 + `/more` 续发、AES 加密 CDN 媒体双向收发。
+
+3. **类 Hermes 长期记忆、分层自进化与技能体检**
+   - **在线层**：每个 Bot 自动挂载专属 `hermes-memory` stdio MCP（`memory_*`、`session_search`、`skill_list`、`skill_propose_*`、`rule_propose_update`、`artifact_send`）。
+   - **离线反思层**：支持独立低配额反思模型（`evolution.reflectionModel`）与三层自适应语言策略；技能/规则提案经交互卡片审批后生效，全量 Git 快照支持 `/rollback` 一键回退。
+   - **技能调用遥测 + `/skills audit`**：自动记录各技能触发频次与最近使用时间，提供只读体检快速揪出缺 frontmatter、悬空挂载、命名覆盖、体积过大或长期僵死的技能。
+
+4. **原生 Cron 定时任务 + 额度预警（零新增 npm 依赖）**
+   - 内置时区感知 5 段 Cron 调度器（支持 `prompt` / `text` / `usage_report` 三类任务）、轻量 shell **`--preflight`** 预检过滤（条件不满足零 token 静默跳过）、**`[NO_ALERT]`** 静默抑制、推送失败重试，以及**在飞书直接引用回复定时卡片无缝延续上下文**。
+   - 内置 `/usage` 额度面板与 `/quota` 后台巡检，同时覆盖 **低额度/严重低额度预警** 与 **周额重置前余量提醒**（按重置周期自动去重不刷屏）。
+
+5. **一键体检与后台服务运维**
+   - `agy-bot doctor` 一键体检 Node 版本、`agy` CLI、`.env` `0600` 权限、所有 Bot 配置与凭据解析、技能健康度、网关连接与系统服务状态。
+   - `agy-bot service install|start|stop|restart|status|logs` 一键管理 Linux `systemd --user` 与 macOS `launchd` 常驻服务。
+
+---
+
+## 快速开始
+
+### 前置条件
+
+- **Node.js `>= 22.13.0`**（内置 `node:sqlite`）
+- 本机已安装并完成登录的 **Google Antigravity CLI (`agy`)**（`agy login`）
+
+### 1. 一键安装
+
+```bash
+# 从 GitHub 一键安装到 ~/.agy-bot/app 并链接 ~/.local/bin/agy-bot
+curl -fsSL https://raw.githubusercontent.com/HateYouLittle/agy-bot/main/install.sh | bash
+
+# 或从本地源码安装
+git clone https://github.com/HateYouLittle/agy-bot.git
+cd agy-bot
+bash install.sh --local .
+```
+
+### 2. 引导配置、体检与后台常驻
+
+```bash
+agy-bot setup            # 交互式创建 Bot、扫码绑定飞书或微信、配置默认参数
+agy-bot doctor           # 一键自检运行环境、凭据、权限与网关健康状态
+agy-bot service install  # 安装并启动 systemd (Linux) / launchd (macOS) 常驻服务
+```
+
+---
+
+## 常用 IM 斜杠命令
+
+- **对话与控制**：`/m`（交互主菜单）、`/new [标题]`、`/stop`、`/steer <指令>`、`/compact`、`/history [N]`
+- **模型与权限**：`/model`、`/effort`、`/permission`、`/approval [smart|turbo|strict]`（快捷 `/turbo`、`/smart`）
+- **定时任务**：
+  - `/cron` 或 `/cron list` — 打开定时任务卡片面板
+  - `/cron add 0 9 * * 1-5 --model=gemini-4-hydrogen-medium --preflight="git status -s | grep -q ." 检查未提交改动`
+  - `/cron add 0 10 * * 1 --type=usage 每周一订阅额度播报`
+  - `/cron run|pause|resume|del|logs <ID或序号>`
+- **额度与提醒**：
+  - `/usage` — 查看 Antigravity 订阅额度卡片（支持原地刷新）
+  - `/quota on` / `/quota off` / `/quota check` / `/quota set low=20 critical=10 prereset=24 minpct=30`
+- **记忆与自进化**：`/memory [关键词]`、`/skills`、`/skills audit`、`/evolve`、`/evo [list|show|approve|reject]`、`/rollback [序号|SHA]`、`/status`、`/help`
+
+---
+
+## 宿主机 CLI 常用命令
+
+```bash
+agy-bot doctor [--json]
+agy-bot service install|uninstall|start|stop|restart|status|logs
+agy-bot bot list|show|set|create|delete|mount
+agy-bot bot channel add|add-weixin|qr|remove
+agy-bot cron list|add|run|pause|resume|delete|logs <botId>
+agy-bot quota show|set|check <botId>
+agy-bot skills audit|stats <botId>
+agy-bot evolution list|run|approve|reject|rollback <botId>
+```
+
+---
+
+## 开源协议
+
+[MIT](./LICENSE) © 2026 Yida Wang (`HateYouLittle`)。第三方协议声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
