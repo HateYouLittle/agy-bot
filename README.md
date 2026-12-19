@@ -4,7 +4,7 @@
 
 **Turn official Google Antigravity CLI (`agy`) into your 24/7 multi-bot, multi-IM, self-evolving AI team.**
 
-Native `agy acp` · Isolated Multi-Bot Workspaces · Feishu Card 2.0 + Live CoT · Weixin Long-Polling · Hermes-Style Memory & Self-Evolution · Native Cron & Quota Alerts
+Native `agy acp` · Isolated Multi-Bot Workspaces · Feishu Card 2.0 + Live CoT · Weixin & Telegram Long-Polling · Local Web Console · External Webhooks · Shared-Brain `acp-proxy` · Hermes-Style Memory & Self-Evolution · Native Cron & Quota Alerts
 
 **English** | [简体中文](./README.zh-CN.md) | [Deployment Guide](./docs/DEPLOYMENT.md) | [Security & Permissions](./docs/SECURITY_AND_PERMISSIONS.md) | [Contributing](./CONTRIBUTING.md)
 
@@ -52,6 +52,11 @@ Native `agy acp` · Isolated Multi-Bot Workspaces · Feishu Card 2.0 + Live CoT 
 - **Deep Native IM Experience (No Public IP / Reverse Proxy Required)**
   - **Feishu / Lark**: Outbound WebSocket long-connection (`@larksuiteoapi/node-sdk`), Card Schema 2.0 streaming cards with **in-place recovery on `300309 streaming mode is closed` (>10 min long turns)**, native `message_cot` live thinking/tool progress, interactive approval/question/menu/usage/cron/quota cards, `/` slash panel sync, Card 2.0 backfill, `merge_forward` expansion, and preflight authorization before any REST/media fetch.
   - **Weixin (iLink ClawBot)**: Zero-dependency long-polling adapter, terminal QR onboarding (`agy-bot bot channel add-weixin`), owner allowlist, typing keepalive, smart chunking + `/more` pagination, and encrypted CDN media support.
+  - **Telegram (Bot API)**: Zero-dependency long-polling adapter (`agy-bot bot channel add-telegram`), preflight authorization before `getFile` media download, streaming edit-in-place with typing indicator, 64-byte-safe inline keyboards (approvals, menus, usage, cron, quota, proposals), and native multipart photo/document upload.
+- **Built-in Local Web Console, Webhooks & Shared-Brain `acp-proxy`**
+  - **Web Console (`http://127.0.0.1:18790/`)**: Zero-bundler single-file dashboard mounted on the Control Plane with live SSE event feed, multi-pool quota bars, `SOUL.md`/`USER.md`/`MEMORY.md` editor (auto Git snapshots), Cron/Quota manager, Evolution approval & Git rollback, and Webhook manager.
+  - **External Webhooks (`POST /api/v1/hooks/:botId/:hookId`)**: Per-hook secret (`Bearer` / `X-Webhook-Secret`) and GitHub HMAC-SHA256 (`X-Hub-Signature-256`) verification, template rendering, optional AI summarization with `[NO_ALERT]` suppression, and automatic IM card delivery (supports direct reply continuation).
+  - **Shared-Brain Stdio ACP Proxy (`agy-bot acp-proxy <botId>`)**: Exposes a bot's isolated workspace, `SOUL.md`/`USER.md`/`MEMORY.md`, skills, and `hermes-memory` MCP over standard stdio ACP so desktop/IDE ACP clients share the exact same brain with your IM bots.
 - **Hermes-Style Long-Term Memory, Self-Evolution & Skill Telemetry**
   - Online `hermes-memory` stdio MCP server per bot (`memory_*`, `session_search`, `skill_list`, `skill_propose_*`, `rule_propose_update`, `artifact_send`).
   - Configurable offline reflection (`evolution.reflectionModel`, adaptive output language), approval-first skill/rule proposals with Git snapshots & `/rollback`.
@@ -68,17 +73,17 @@ Native `agy acp` · Isolated Multi-Bot Workspaces · Feishu Card 2.0 + Live CoT 
 ## Architecture
 
 ```text
-Feishu (WS Card 2.0 + CoT) / Weixin (iLink Long-Poll)
+Feishu (WS Card 2.0 + CoT) / Weixin (iLink) / Telegram (Long-Poll) / Webhooks / Web Console
                         │
                         ▼
         ┌───────────────────────────────┐
         │   agy-bot Gateway Daemon      │
         │  • Preflight Auth & Router    │
         │  • TurnCoordinator & Commands │
-        │  • Cron & Quota Monitor       │
-        │  • Control Plane API (127.0.0.1)
+        │  • Cron, Quota & Webhooks     │
+        │  • Control Plane & Web UI     │
         └───────────────┬───────────────┘
-                        │  JSON-RPC stdio (`agy acp`) + `agy -p` + `agy usage`
+                        │  JSON-RPC stdio (`agy acp` / `agy-bot acp-proxy`) + `agy -p` + `agy usage`
                         ▼
         ┌───────────────────────────────┐
         │  Isolated Bot Runtime(s)      │
@@ -143,7 +148,9 @@ agy-bot setup | new | onboard              # Interactive onboarding & bot wizard
 agy-bot doctor [--json]                    # Full environment, security & gateway diagnostics
 agy-bot service install|start|stop|restart|status|logs
 agy-bot bot list|show|set|create|delete|mount
-agy-bot bot channel add|add-weixin|qr|remove
+agy-bot bot channel add|add-weixin|add-telegram|qr|remove
+agy-bot hook list|add|delete|test <botId>
+agy-bot acp-proxy <botId> [--cwd <dir>]
 agy-bot cron list|add|run|pause|resume|delete|logs <botId>
 agy-bot quota show|set|check <botId>
 agy-bot skills audit|stats <botId>

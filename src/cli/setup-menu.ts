@@ -56,7 +56,9 @@ async function pickBot(bots: BotConfig[], title = '请选择 Bot'): Promise<BotC
 }
 
 export function formatChannelIdentity(c: ChannelBinding): string {
-  return c.type === 'feishu' ? `appId=${c.appId}` : `accountId=${c.accountId}`;
+  if (c.type === 'feishu') return `appId=${c.appId}`;
+  if (c.type === 'telegram') return `api=${c.apiBaseUrl}`;
+  return `accountId=${c.accountId}`;
 }
 
 async function manageBotChannels(customHome?: string): Promise<void> {

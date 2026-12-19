@@ -104,11 +104,24 @@ export interface BroadcastMessageRecord {
   messageId: string;
   channelId: string;
   chatId: string;
-  kind: 'cron' | 'quota_alert';
+  kind: 'cron' | 'quota_alert' | 'webhook';
   sourceId: string | null;
   title: string;
   summary: string;
   metaJson: string | null;
+  createdAt: number;
+}
+
+export interface WebhookRunRecord {
+  id: number;
+  hookId: string;
+  event: string;
+  source: string;
+  subject: string;
+  status: 'ok' | 'suppressed' | 'error';
+  delivered: boolean;
+  summary: string | null;
+  error: string | null;
   createdAt: number;
 }
 
@@ -280,6 +293,20 @@ export class BotSqliteStore {
         value TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS webhook_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        hook_id TEXT NOT NULL,
+        event TEXT NOT NULL,
+        source TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        status TEXT NOT NULL,
+        delivered INTEGER NOT NULL DEFAULT 0,
+        summary TEXT,
+        error TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_webhook_runs_created ON webhook_runs(created_at DESC);
     `);
     this.ensureColumn('cron_jobs', 'preflight_cmd', 'TEXT');
     this.ensureColumn('cron_jobs', 'silent_token', 'TEXT');
@@ -994,7 +1021,7 @@ export class BotSqliteStore {
     messageId: string;
     channelId: string;
     chatId: string;
-    kind: 'cron' | 'quota_alert';
+    kind: 'cron' | 'quota_alert' | 'webhook';
     sourceId?: string | null;
     title: string;
     summary: string;
@@ -1046,7 +1073,12 @@ export class BotSqliteStore {
       messageId: String(row.message_id),
       channelId: String(row.channel_id),
       chatId: String(row.chat_id),
-      kind: row.kind === 'quota_alert' ? 'quota_alert' : 'cron',
+      kind:
+        row.kind === 'quota_alert'
+          ? 'quota_alert'
+          : row.kind === 'webhook'
+            ? 'webhook'
+            : 'cron',
       sourceId: row.source_id ? String(row.source_id) : null,
       title: String(row.title),
       summary: String(row.summary),
@@ -1103,5 +1135,64 @@ export class BotSqliteStore {
            updated_at = excluded.updated_at`,
       )
       .run(key, value, Date.now());
+  }
+
+  // ── Webhook Run History ──────────────────────────────────────────────────
+
+  recordWebhookRun(input: Omit<WebhookRunRecord, 'id' | 'createdAt'> & { createdAt?: number }): WebhookRunRecord {
+    const createdAt = input.createdAt ?? Date.now();
+    const res = this.db
+      .prepare(
+        `INSERT INTO webhook_runs (hook_id, event, source, subject, status, delivered, summary, error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.hookId,
+        input.event,
+        input.source,
+        input.subject,
+        input.status,
+        input.delivered ? 1 : 0,
+        input.summary ?? null,
+        input.error ?? null,
+        createdAt,
+      );
+    return {
+      id: Number(res.lastInsertRowid),
+      hookId: input.hookId,
+      event: input.event,
+      source: input.source,
+      subject: input.subject,
+      status: input.status,
+      delivered: input.delivered,
+      summary: input.summary ?? null,
+      error: input.error ?? null,
+      createdAt,
+    };
+  }
+
+  listWebhookRuns(hookId?: string, limit = 30): WebhookRunRecord[] {
+    const rows = (
+      hookId
+        ? this.db
+            .prepare('SELECT * FROM webhook_runs WHERE hook_id = ? ORDER BY id DESC LIMIT ?')
+            .all(hookId, limit)
+        : this.db
+            .prepare('SELECT * FROM webhook_runs ORDER BY id DESC LIMIT ?')
+            .all(limit)
+    ) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: Number(row.id),
+      hookId: String(row.hook_id),
+      event: String(row.event),
+      source: String(row.source),
+      subject: String(row.subject),
+      status:
+        row.status === 'suppressed' ? 'suppressed' : row.status === 'error' ? 'error' : 'ok',
+      delivered: Number(row.delivered) === 1,
+      summary: row.summary ? String(row.summary) : null,
+      error: row.error ? String(row.error) : null,
+      createdAt: Number(row.created_at),
+    }));
   }
 }

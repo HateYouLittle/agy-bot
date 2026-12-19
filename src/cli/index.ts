@@ -1,14 +1,17 @@
+import { randomBytes } from 'node:crypto';
 import { Command } from 'commander';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
 import { auditBotSkills, formatSkillAuditMarkdown } from '../bots/skill-auditor.js';
 import { detectAgyBinary, getBotPaths, getHomePaths } from '../config/paths.js';
-import { initHomeStorage, loadGlobalConfig } from '../config/store.js';
+import { resolveSecretValue, WebhookEndpointSchema } from '../config/schema.js';
+import { initHomeStorage, loadGlobalConfig, upsertHomeEnvSecret } from '../config/store.js';
 import { EvolutionEngine } from '../evolution/evolution-engine.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
 import { AgyBotGateway } from '../gateway/daemon.js';
 import { BotSqliteStore, type CronJobType } from '../memory/sqlite-store.js';
+import { runBotAcpProxy } from '../runtime/acp-proxy.js';
 import { formatScheduledTime } from '../scheduler/cron-expr.js';
 import {
   formatQuotaAlertConfigMarkdown,
@@ -291,6 +294,49 @@ export function buildCli(): Command {
         progress: opts.progress,
         maxChunks,
       });
+    });
+
+  channelCmd
+    .command('add-telegram <botId>')
+    .description('Attach a Telegram Bot API channel (zero-dependency long polling) to a bot')
+    .option('--id <channelId>', 'Channel binding id (defaults to telegram-<botId>-<n>)')
+    .requiredOption('--token <botToken>', 'Telegram BotFather token or env:VAR_NAME')
+    .option('--api-base-url <url>', 'Custom Telegram Bot API base URL', 'https://api.telegram.org')
+    .option('--dm-policy <policy>', 'allowlist or open', 'allowlist')
+    .option('--allow-user <userId...>', 'Allowed Telegram numeric user IDs for DM')
+    .option('--group-policy <policy>', 'mention, allowlist or disabled', 'mention')
+    .option('--allow-group <chatId...>', 'Allowed Telegram numeric group chat IDs')
+    .action((botId: string, opts) => {
+      const registry = new BotRegistry(homeOf());
+      const bot = registry.getBot(botId);
+      const nextIdx = bot.channels.filter((c) => c.type === 'telegram').length + 1;
+      const channelId = opts.id ?? `telegram-${botId}-${nextIdx}`;
+      let botTokenRef = String(opts.token).trim();
+      if (!botTokenRef.startsWith('env:')) {
+        const envKey = `TELEGRAM_BOT_TOKEN_${botId}_${channelId}`
+          .toUpperCase()
+          .replace(/[^A-Z0-9_]/g, '_');
+        botTokenRef = upsertHomeEnvSecret(envKey, botTokenRef, homeOf());
+      }
+      const updated = registry.addChannel(botId, {
+        id: channelId,
+        type: 'telegram',
+        enabled: true,
+        botToken: botTokenRef,
+        apiBaseUrl: opts.apiBaseUrl,
+        access: {
+          dmPolicy: opts.dmPolicy,
+          allowedUsers: opts.allowUser ?? [],
+          groupPolicy: opts.groupPolicy,
+          allowedGroups: opts.allowGroup ?? [],
+        },
+        ux: {
+          streamEditIntervalMs: 700,
+          maxChars: 4000,
+          showProgress: true,
+        },
+      });
+      console.log(`Attached Telegram channel "${channelId}" to bot "${updated.id}" (token stored as ${botTokenRef}).`);
     });
 
   channelCmd
@@ -883,6 +929,136 @@ export function buildCli(): Command {
         customHome: homeOf(),
       }),
     );
+
+  const hookCmd = program
+    .command('hook')
+    .description('Manage external webhook triggers (/api/v1/hooks/:botId/:hookId)');
+
+  hookCmd
+    .command('list <botId>')
+    .description('List configured webhooks for a bot')
+    .action((botId: string) => {
+      const bot = new BotRegistry(homeOf()).getBot(botId);
+      const cfg = loadGlobalConfig(homeOf());
+      const base = `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}`;
+      if (bot.webhooks.length === 0) {
+        console.log('No webhooks configured.');
+        return;
+      }
+      for (const h of bot.webhooks) {
+        const secretView = h.secret.startsWith('env:') ? h.secret : '***';
+        console.log(
+          `${h.enabled ? '🟢' : '⏸️'} ${h.id} (${h.name}) | action=${h.action} | auth=${h.authMode} | secret=${secretView}\n   POST ${base}/api/v1/hooks/${botId}/${h.id}`,
+        );
+      }
+    });
+
+  hookCmd
+    .command('add <botId> <hookId>')
+    .description('Create a webhook endpoint on a bot (auto-generates secret in 0600 .env if omitted)')
+    .option('--name <name>', 'Display name')
+    .option('--auth <mode>', 'bearer, github-hmac, or either', 'either')
+    .option('--action <action>', 'prompt or text', 'prompt')
+    .option('--model <model>', 'Optional model override for prompt action')
+    .option('--template <text>', 'Prompt/text template with {{event}}, {{source}}, {{subject}}, {{payload}}')
+    .option('--secret <secret>', 'Explicit secret or env:VAR_NAME (auto-generated if omitted)')
+    .option('--channel <channelId>', 'Explicit target channel ID')
+    .option('--chat <chatId>', 'Explicit target chat ID')
+    .option('--chat-type <type>', 'p2p or group')
+    .action((botId: string, hookId: string, opts) => {
+      let secretInput = typeof opts.secret === 'string' ? opts.secret.trim() : '';
+      let generatedSecret: string | null = null;
+      if (!secretInput) {
+        generatedSecret = randomBytes(24).toString('hex');
+        secretInput = generatedSecret;
+      }
+      let secretRef = secretInput;
+      if (!secretRef.startsWith('env:')) {
+        const envKey = `WEBHOOK_SECRET_${botId}_${hookId}`
+          .toUpperCase()
+          .replace(/[^A-Z0-9_]/g, '_');
+        secretRef = upsertHomeEnvSecret(envKey, secretInput, homeOf());
+      }
+      const endpoint = WebhookEndpointSchema.parse({
+        id: hookId,
+        name: opts.name ?? hookId,
+        authMode: opts.auth,
+        action: opts.action,
+        model: opts.model,
+        ...(opts.template ? { promptTemplate: opts.template } : {}),
+        secret: secretRef,
+        targetChannelId: opts.channel,
+        targetChatId: opts.chat,
+        targetChatType: opts.chatType,
+      });
+      new BotRegistry(homeOf()).addWebhook(botId, endpoint);
+      const cfg = loadGlobalConfig(homeOf());
+      console.log(`Created webhook "${hookId}" on bot "${botId}" (secret stored as ${secretRef}).`);
+      console.log(`Endpoint: POST http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/hooks/${botId}/${hookId}`);
+      if (generatedSecret) {
+        console.log(`Generated secret (save once): ${generatedSecret}`);
+      }
+    });
+
+  hookCmd
+    .command('delete <botId> <hookId>')
+    .description('Delete a webhook endpoint from a bot')
+    .action((botId: string, hookId: string) => {
+      new BotRegistry(homeOf()).removeWebhook(botId, hookId);
+      console.log(`Deleted webhook "${hookId}" from bot "${botId}".`);
+    });
+
+  hookCmd
+    .command('test <botId> <hookId>')
+    .description('Send a signed test payload to the running local Control Plane webhook endpoint')
+    .option('--event <event>', 'Event name', 'test.ping')
+    .option('--subject <subject>', 'Subject/title', 'Webhook connectivity test')
+    .option('--body <text>', 'Payload body text', 'Hello from agy-bot hook test!')
+    .action(async (botId: string, hookId: string, opts) => {
+      const bot = new BotRegistry(homeOf()).getBot(botId);
+      const hook = bot.webhooks.find((w) => w.id === hookId);
+      if (!hook) {
+        throw new Error(`Webhook "${hookId}" not found on bot "${botId}"`);
+      }
+      const secret = resolveSecretValue(hook.secret);
+      const cfg = loadGlobalConfig(homeOf());
+      const url = `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/hooks/${botId}/${hookId}`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-webhook-secret': secret,
+        },
+        body: JSON.stringify({
+          event: opts.event,
+          source: 'agy-bot-cli',
+          subject: opts.subject,
+          body: opts.body,
+        }),
+      });
+      const text = await resp.text();
+      console.log(`HTTP ${resp.status}:`, text);
+      if (!resp.ok) process.exitCode = 1;
+    });
+
+  program
+    .command('acp-proxy <botId>')
+    .description(
+      'Run a shared-brain stdio ACP proxy for desktop/IDE clients using a bot\'s isolated SOUL/USER/MEMORY, skills, and hermes-memory MCP',
+    )
+    .option('--cwd <dir>', 'Override working directory (defaults to the bot isolated workspace)')
+    .option('--no-system-prompt', 'Skip injecting SOUL/USER/MEMORY system prompt into session/new')
+    .action(async (botId: string, opts) => {
+      const exitCode = await runBotAcpProxy({
+        botId,
+        customHome: homeOf(),
+        cwdOverride: opts.cwd,
+        injectSystemPrompt: opts.systemPrompt !== false,
+      });
+      if (exitCode !== 0) {
+        process.exitCode = exitCode;
+      }
+    });
 
   return program;
 }

@@ -1,15 +1,26 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { BotRegistry } from '../bots/bot-registry.js';
+import { GitVersioner } from '../bots/git-versioner.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
 import { auditBotSkills } from '../bots/skill-auditor.js';
-import { ChannelBindingSchema, QuotaAlertConfigSchema } from '../config/schema.js';
-import { loadGlobalConfig } from '../config/store.js';
+import { WorkspaceSync } from '../bots/workspace-sync.js';
+import {
+  ChannelBindingSchema,
+  QuotaAlertConfigSchema,
+  WebhookEndpointSchema,
+  type BotConfig,
+} from '../config/schema.js';
+import { loadGlobalConfig, upsertHomeEnvSecret } from '../config/store.js';
 import type { EvolutionEngine } from '../evolution/evolution-engine.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
+import { WebhookHttpError, type WebhookService } from '../hooks/webhook-service.js';
 import type { CronJobType } from '../memory/sqlite-store.js';
+import { fetchAgyUsage, type AgyUsageResult } from '../runtime/usage-fetcher.js';
 import type { SchedulerService } from '../scheduler/cron-service.js';
 import type { ChannelManager } from '../semantic/channel-adapter.js';
 import type { SessionStore } from '../semantic/session-store.js';
+import { renderDashboardHtml } from './dashboard-html.js';
 
 export interface ControlServerOptions {
   customHome?: string;
@@ -17,28 +28,71 @@ export interface ControlServerOptions {
   channelManager: ChannelManager;
   evolutionEngine: EvolutionEngine;
   scheduler?: SchedulerService;
+  webhookService?: WebhookService;
+  fetchUsage?: () => Promise<AgyUsageResult>;
   onReloadChannels?: (botId?: string) => Promise<{ started: string[]; stopped: string[] }>;
 }
+
+const MAX_BODY_BYTES = 512 * 1024;
 
 function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
   res.writeHead(statusCode, { 'content-type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(data));
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+function safeTokenEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+async function readRawBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Buffer> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new WebhookHttpError(413, `Payload exceeds maximum size of ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req)).toString('utf8').trim();
   if (!raw) return {};
   return JSON.parse(raw) as Record<string, unknown>;
+}
+
+function redactSecretRef(value: string): string {
+  return value.startsWith('env:') ? value : '***';
+}
+
+function redactBotForApi(bot: BotConfig): BotConfig {
+  return {
+    ...bot,
+    channels: bot.channels.map((ch) => {
+      if (ch.type === 'feishu') {
+        return { ...ch, appSecret: redactSecretRef(ch.appSecret) };
+      }
+      return { ...ch, botToken: redactSecretRef(ch.botToken) };
+    }),
+    webhooks: bot.webhooks.map((w) => ({
+      ...w,
+      secret: redactSecretRef(w.secret),
+    })),
+  };
 }
 
 export class ControlPlaneServer {
   private server: Server | null = null;
   private readonly sseClients = new Set<ServerResponse>();
   private boundPort = 0;
+  private cachedUsage: { data: AgyUsageResult; fetchedAt: number } | null = null;
+  private inFlightUsage: Promise<AgyUsageResult> | null = null;
 
   constructor(private readonly options: ControlServerOptions) {}
 
@@ -64,6 +118,10 @@ export class ControlPlaneServer {
 
     this.server = createServer((req, res) => {
       void this.handleRequest(req, res, cfg.controlPlane.token).catch((err) => {
+        if (err instanceof WebhookHttpError) {
+          sendJson(res, err.statusCode, { error: err.message });
+          return;
+        }
         sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
       });
     });
@@ -91,6 +149,25 @@ export class ControlPlaneServer {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 
+  private async getUsage(forceRefresh: boolean): Promise<AgyUsageResult> {
+    const now = Date.now();
+    if (!forceRefresh && this.cachedUsage && now - this.cachedUsage.fetchedAt < 60_000) {
+      return this.cachedUsage.data;
+    }
+    if (!this.inFlightUsage) {
+      const fetcher = this.options.fetchUsage ?? (() => fetchAgyUsage({ customHome: this.options.customHome }));
+      this.inFlightUsage = fetcher()
+        .then((data) => {
+          this.cachedUsage = { data, fetchedAt: Date.now() };
+          return data;
+        })
+        .finally(() => {
+          this.inFlightUsage = null;
+        });
+    }
+    return await this.inFlightUsage;
+  }
+
   private async handleRequest(
     req: IncomingMessage,
     res: ServerResponse,
@@ -105,9 +182,40 @@ export class ControlPlaneServer {
       return;
     }
 
+    // Static lightweight Web Console HTML shell (contains no secrets; all API calls require Bearer token)
+    if ((path === '/' || path === '/ui') && method === 'GET') {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-frame-options': 'DENY',
+      });
+      res.end(renderDashboardHtml());
+      return;
+    }
+
+    // External webhook receiver: authenticated per-hook via Bearer / X-Webhook-Secret / GitHub HMAC-SHA256
+    const webhookMatch = /^\/api\/v1\/hooks\/([a-z0-9_-]+)\/([a-z0-9_-]+)$/.exec(path);
+    if (webhookMatch && method === 'POST') {
+      if (!this.options.webhookService) {
+        sendJson(res, 503, { error: 'Webhook service is not enabled' });
+        return;
+      }
+      const rawBody = await readRawBody(req);
+      const outcome = await this.options.webhookService.trigger(
+        webhookMatch[1],
+        webhookMatch[2],
+        rawBody,
+        req.headers,
+      );
+      sendJson(res, outcome.ok ? 200 : 500, outcome);
+      return;
+    }
+
     const authHeader = req.headers.authorization ?? '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (token !== expectedToken) {
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const queryToken = path === '/api/v1/events' ? (url.searchParams.get('token') ?? '').trim() : '';
+    const suppliedToken = bearerToken || queryToken;
+    if (!suppliedToken || !safeTokenEquals(suppliedToken, expectedToken)) {
       sendJson(res, 401, { error: 'Unauthorized' });
       return;
     }
@@ -125,6 +233,13 @@ export class ControlPlaneServer {
       res.write('event: ready\ndata: {"ok":true}\n\n');
       this.sseClients.add(res);
       req.on('close', () => this.sseClients.delete(res));
+      return;
+    }
+
+    if (path === '/api/v1/usage' && method === 'GET') {
+      const forceRefresh = url.searchParams.get('refresh') === '1';
+      const usage = await this.getUsage(forceRefresh);
+      sendJson(res, 200, { usage });
       return;
     }
 
@@ -153,7 +268,7 @@ export class ControlPlaneServer {
     }
 
     if (path === '/api/v1/bots' && method === 'GET') {
-      sendJson(res, 200, { bots: registry.listBots() });
+      sendJson(res, 200, { bots: registry.listBots().map(redactBotForApi) });
       return;
     }
 
@@ -164,7 +279,7 @@ export class ControlPlaneServer {
         name: typeof body.name === 'string' ? body.name : undefined,
         description: typeof body.description === 'string' ? body.description : undefined,
       });
-      sendJson(res, 201, { bot: created });
+      sendJson(res, 201, { bot: redactBotForApi(created) });
       return;
     }
 
@@ -174,7 +289,7 @@ export class ControlPlaneServer {
       const sub = botMatch[2] ?? '';
 
       if (!sub && method === 'GET') {
-        sendJson(res, 200, { bot: registry.getBot(botId) });
+        sendJson(res, 200, { bot: redactBotForApi(registry.getBot(botId)) });
         return;
       }
 
@@ -189,7 +304,7 @@ export class ControlPlaneServer {
           runtime: { ...bot.runtime, ...runtimePatch },
           evolution: { ...bot.evolution, ...evolutionPatch },
         }));
-        sendJson(res, 200, { bot: updated });
+        sendJson(res, 200, { bot: redactBotForApi(updated) });
         return;
       }
 
@@ -206,13 +321,51 @@ export class ControlPlaneServer {
         const reload = this.options.onReloadChannels
           ? await this.options.onReloadChannels(botId)
           : undefined;
-        sendJson(res, 201, { bot: updated, reload });
+        sendJson(res, 201, { bot: redactBotForApi(updated), reload });
+        return;
+      }
+
+      if (sub === 'identity' && method === 'GET') {
+        sendJson(res, 200, { identity: registry.readIdentityFiles(botId) });
+        return;
+      }
+
+      if (sub === 'identity' && method === 'PUT') {
+        const body = await readJsonBody(req);
+        const patch: Partial<{ soul: string; user: string; memory: string }> = {};
+        if (typeof body.soul === 'string') patch.soul = body.soul;
+        if (typeof body.user === 'string') patch.user = body.user;
+        if (typeof body.memory === 'string') patch.memory = body.memory;
+        const result = registry.writeIdentityFiles(
+          botId,
+          patch,
+          '[console] Update identity markdown files via Web Console',
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (sub === 'git-log' && method === 'GET') {
+        const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit') ?? 15) || 15));
+        const commits = new GitVersioner(botId, this.options.customHome).log(limit);
+        sendJson(res, 200, { commits });
+        return;
+      }
+
+      if (sub === 'rollback' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const ref = typeof body.ref === 'string' && body.ref.trim() ? body.ref.trim() : 1;
+        const result = new GitVersioner(botId, this.options.customHome).rollback(ref);
+        new WorkspaceSync(this.options.customHome).syncBotWorkspace(registry.getBot(botId));
+        sendJson(res, 200, result);
         return;
       }
 
       if (sub === 'memory' && method === 'GET') {
         const identity = registry.readIdentityFiles(botId);
-        const notes = this.options.sessionStore.getStore(botId).listMemoryNotes();
+        const q = (url.searchParams.get('q') ?? '').trim();
+        const store = this.options.sessionStore.getStore(botId);
+        const notes = q ? store.searchMemoryNotes(q) : store.listMemoryNotes();
         sendJson(res, 200, { identity, notes });
         return;
       }
@@ -233,6 +386,58 @@ export class ControlPlaneServer {
             ? pm.applyProposal(botId, pid, store)
             : pm.rejectProposal(botId, pid, store);
         sendJson(res, 200, { proposal: updated });
+        return;
+      }
+
+      if (sub === 'hooks' && method === 'GET') {
+        const bot = redactBotForApi(registry.getBot(botId));
+        sendJson(res, 200, { webhooks: bot.webhooks });
+        return;
+      }
+
+      if (sub === 'hooks' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const rawId = String(body.id ?? '').trim();
+        let secretInput = typeof body.secret === 'string' ? body.secret.trim() : '';
+        let generatedSecret: string | undefined;
+        if (!secretInput) {
+          generatedSecret = randomBytes(24).toString('hex');
+          secretInput = generatedSecret;
+        }
+        let secretRef = secretInput;
+        if (!secretRef.startsWith('env:')) {
+          const envKey = `WEBHOOK_SECRET_${botId}_${rawId}`
+            .toUpperCase()
+            .replace(/[^A-Z0-9_]/g, '_');
+          secretRef = upsertHomeEnvSecret(envKey, secretInput, this.options.customHome);
+        }
+        const endpoint = WebhookEndpointSchema.parse({
+          ...body,
+          id: rawId,
+          name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : rawId,
+          secret: secretRef,
+        });
+        const updated = registry.addWebhook(botId, endpoint);
+        sendJson(res, 201, {
+          webhook: { ...endpoint, secret: redactSecretRef(endpoint.secret) },
+          generatedSecret,
+          bot: redactBotForApi(updated),
+        });
+        return;
+      }
+
+      if (sub === 'hooks/runs' && method === 'GET') {
+        const hookId = (url.searchParams.get('hookId') ?? '').trim() || undefined;
+        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? 30) || 30));
+        const runs = this.options.sessionStore.getStore(botId).listWebhookRuns(hookId, limit);
+        sendJson(res, 200, { runs });
+        return;
+      }
+
+      const hookDelMatch = /^hooks\/([a-z0-9_-]+)$/.exec(sub);
+      if (hookDelMatch && method === 'DELETE') {
+        registry.removeWebhook(botId, hookDelMatch[1]);
+        sendJson(res, 200, { deleted: true, hookId: hookDelMatch[1] });
         return;
       }
 
@@ -273,6 +478,13 @@ export class ControlPlaneServer {
         const store = this.options.sessionStore.getStore(botId);
         const report = auditBotSkills(botId, store, { customHome: this.options.customHome });
         sendJson(res, 200, { report });
+        return;
+      }
+
+      const cronRunsMatch = /^cron\/([^/]+)\/runs$/.exec(sub);
+      if (cronRunsMatch && method === 'GET') {
+        const runs = this.options.sessionStore.getStore(botId).listCronRuns(cronRunsMatch[1], 20);
+        sendJson(res, 200, { runs });
         return;
       }
 

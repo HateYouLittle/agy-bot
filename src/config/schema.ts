@@ -79,9 +79,34 @@ export const WeixinChannelBindingSchema = z.object({
 });
 export type WeixinChannelBinding = z.infer<typeof WeixinChannelBindingSchema>;
 
+export const TelegramChannelBindingSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal('telegram'),
+  enabled: z.boolean().default(true),
+  botToken: z.string().min(1),
+  apiBaseUrl: z.string().url().default('https://api.telegram.org'),
+  access: z
+    .object({
+      dmPolicy: z.enum(['open', 'allowlist']).default('allowlist'),
+      allowedUsers: z.array(z.string()).default([]),
+      groupPolicy: z.enum(['mention', 'allowlist', 'disabled']).default('mention'),
+      allowedGroups: z.array(z.string()).default([]),
+    })
+    .default({}),
+  ux: z
+    .object({
+      streamEditIntervalMs: z.number().int().min(200).max(5000).default(700),
+      maxChars: z.number().int().min(500).max(4096).default(4000),
+      showProgress: z.boolean().default(true),
+    })
+    .default({}),
+});
+export type TelegramChannelBinding = z.infer<typeof TelegramChannelBindingSchema>;
+
 export const ChannelBindingSchema = z.discriminatedUnion('type', [
   FeishuChannelBindingSchema,
   WeixinChannelBindingSchema,
+  TelegramChannelBindingSchema,
 ]);
 export type ChannelBinding = z.infer<typeof ChannelBindingSchema>;
 
@@ -100,6 +125,34 @@ export const QuotaAlertConfigSchema = z.object({
   targetChatType: z.enum(['p2p', 'group']).optional(),
 });
 export type QuotaAlertConfig = z.infer<typeof QuotaAlertConfigSchema>;
+
+export const WebhookIdSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[a-z0-9][a-z0-9_-]*$/, 'hookId must match ^[a-z0-9][a-z0-9_-]*$');
+
+export const WebhookEndpointSchema = z.object({
+  id: WebhookIdSchema,
+  name: z.string().min(1),
+  enabled: z.boolean().default(true),
+  /** Raw secret or env:VAR_NAME */
+  secret: z.string().min(1),
+  authMode: z.enum(['bearer', 'github-hmac', 'either']).default('either'),
+  action: z.enum(['prompt', 'text']).default('prompt'),
+  promptTemplate: z
+    .string()
+    .default(
+      '收到外部 Webhook 事件（{{event}} / {{source}}）：\n\n标题：{{subject}}\n\n内容：\n{{payload}}\n\n请简洁归纳核心信息并给出建议；如果该事件属于无需打扰用户的噪音，请仅回复 [NO_ALERT]。',
+    ),
+  model: z.string().trim().min(1).optional(),
+  silentToken: z.string().optional(),
+  targetChannelId: z.string().min(1).optional(),
+  targetChatId: z.string().min(1).optional(),
+  targetChatType: z.enum(['p2p', 'group']).optional(),
+  maxPayloadChars: z.number().int().min(500).max(50000).default(8000),
+});
+export type WebhookEndpointConfig = z.infer<typeof WebhookEndpointSchema>;
 
 export const BotConfigSchema = z.object({
   id: BotIdSchema,
@@ -140,6 +193,7 @@ export const BotConfigSchema = z.object({
     })
     .default({}),
   quotaAlert: QuotaAlertConfigSchema.default({}),
+  webhooks: z.array(WebhookEndpointSchema).default([]),
   channels: z.array(ChannelBindingSchema).default([]),
 });
 export type BotConfig = z.infer<typeof BotConfigSchema>;

@@ -3,6 +3,7 @@ import { loadGlobalConfig, reloadHomeEnv } from '../config/store.js';
 import { ControlPlaneServer } from '../api/control-server.js';
 import { createChannelAdapter } from '../channels/factory.js';
 import { EvolutionEngine } from '../evolution/evolution-engine.js';
+import { WebhookService } from '../hooks/webhook-service.js';
 import { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
 import { SchedulerService } from '../scheduler/cron-service.js';
 import { ChannelManager } from '../semantic/channel-adapter.js';
@@ -20,6 +21,7 @@ export class AgyBotGateway {
   readonly runtimePool: BotRuntimePool;
   readonly evolutionEngine: EvolutionEngine;
   readonly scheduler: SchedulerService;
+  readonly webhookService: WebhookService;
   readonly turnCoordinator: TurnCoordinator;
   readonly controlServer: ControlPlaneServer;
   private readonly log: (msg: string) => void;
@@ -51,6 +53,13 @@ export class AgyBotGateway {
       onEvent: (evt) => this.controlServer?.emitEvent(evt),
       onLog: this.log,
     });
+    this.webhookService = new WebhookService({
+      customHome: options.customHome,
+      sessionStore: this.sessionStore,
+      channelManager: this.channelManager,
+      onEvent: (evt) => this.controlServer?.emitEvent(evt),
+      onLog: this.log,
+    });
     this.turnCoordinator = new TurnCoordinator({
       customHome: options.customHome,
       runtimePool: this.runtimePool,
@@ -68,6 +77,7 @@ export class AgyBotGateway {
       channelManager: this.channelManager,
       evolutionEngine: this.evolutionEngine,
       scheduler: this.scheduler,
+      webhookService: this.webhookService,
       onReloadChannels: (botId) => this.syncChannels(botId),
     });
   }

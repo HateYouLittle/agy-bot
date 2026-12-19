@@ -1,0 +1,252 @@
+import { createHmac } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ControlPlaneServer } from '../../src/api/control-server.js';
+import { BotRegistry } from '../../src/bots/bot-registry.js';
+import { initHomeStorage, loadGlobalConfig, writeJsonAtomic } from '../../src/config/store.js';
+import { getHomePaths } from '../../src/config/paths.js';
+import { EvolutionEngine } from '../../src/evolution/evolution-engine.js';
+import { WebhookService } from '../../src/hooks/webhook-service.js';
+import { ChannelManager, type ChannelAdapter } from '../../src/semantic/channel-adapter.js';
+import { SessionStore } from '../../src/semantic/session-store.js';
+
+const tempDirs: string[] = [];
+
+function createTempHome(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-bot-hooks-ui-'));
+  tempDirs.push(dir);
+  const cfg = initHomeStorage(dir);
+  cfg.controlPlane.port = 0;
+  cfg.controlPlane.token = 'test-control-plane-token-123456';
+  writeJsonAtomic(getHomePaths(dir).configFile, cfg);
+  return dir;
+}
+
+afterEach(() => {
+  for (const d of tempDirs.splice(0)) {
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+function createMockAdapter(botId: string, channelId: string, sentCards: Array<{ title: string; md: string }>): ChannelAdapter {
+  let seq = 100;
+  return {
+    channelId,
+    botId,
+    type: 'feishu',
+    async start() {},
+    async stop() {},
+    getStatus: () => ({ connected: true, state: 'connected' }),
+    async openStream() {
+      throw new Error('not used');
+    },
+    async sendText() {
+      return `msg_${++seq}`;
+    },
+    async sendApprovalCard() {
+      throw new Error('not used');
+    },
+    async updateApprovalCard() {},
+    async sendQuestionCard() {
+      throw new Error('not used');
+    },
+    async updateQuestionCard() {},
+    async sendEvolutionProposalCard() {
+      throw new Error('not used');
+    },
+    async updateEvolutionProposalCard() {},
+    async sendMenuCard() {},
+    async sendStatusCard(_target, title, md) {
+      sentCards.push({ title, md });
+      return `card_${++seq}`;
+    },
+    async sendArtifact() {},
+  };
+}
+
+describe('Webhooks & Web Console on ControlPlaneServer', () => {
+  it('serves Web Console HTML, protects APIs, supports SSE ?token=, identity PUT + Git snapshot, and webhooks', async () => {
+    const home = createTempHome();
+    const cfg = loadGlobalConfig(home);
+    const registry = new BotRegistry(home);
+    registry.createBot({ id: 'alpha', name: 'Alpha Bot' });
+
+    const sessionStore = new SessionStore(home);
+    sessionStore.saveSession('alpha', {
+      chatKey: 'feishu-alpha-1:p2p:oc_123',
+      channelId: 'feishu-alpha-1',
+      agySessionId: 'sess_1',
+      title: 'Main',
+      model: null,
+      effort: null,
+      mode: null,
+    });
+
+    const sentCards: Array<{ title: string; md: string }> = [];
+    const channelManager = new ChannelManager();
+    channelManager.register(createMockAdapter('alpha', 'feishu-alpha-1', sentCards));
+
+    const evolutionEngine = new EvolutionEngine({
+      customHome: home,
+      sessionStore,
+      channelManager,
+    });
+
+    let nextPromptReply = '告警摘要：磁盘使用率 92%';
+    const webhookService = new WebhookService({
+      customHome: home,
+      sessionStore,
+      channelManager,
+      runPrompt: async () => nextPromptReply,
+    });
+
+    const server = new ControlPlaneServer({
+      customHome: home,
+      sessionStore,
+      channelManager,
+      evolutionEngine,
+      webhookService,
+      fetchUsage: async () => ({
+        fetchedAt: Date.now(),
+        rawText: 'ok',
+        groups: [
+          {
+            group_name: 'Gemini Models',
+            buckets: [{ label: 'weekly', remaining_fraction: 0.45, reset_time: '2026-12-20T10:19:00+08:00' }],
+          },
+        ],
+      }),
+    });
+
+    await server.start();
+    const base = `http://127.0.0.1:${server.port}`;
+    const authHeaders = { authorization: `Bearer ${cfg.controlPlane.token}` };
+
+    try {
+      // 1. Web Console HTML serves without Bearer auth
+      const htmlResp = await fetch(`${base}/`);
+      expect(htmlResp.status).toBe(200);
+      const html = await htmlResp.text();
+      expect(html).toContain('agy-bot Console');
+
+      // 2. Unauthorized API request rejected
+      const unauth = await fetch(`${base}/api/v1/bots`);
+      expect(unauth.status).toBe(401);
+
+      // 3. Usage endpoint works
+      const usageResp = await fetch(`${base}/api/v1/usage`, { headers: authHeaders });
+      expect(usageResp.status).toBe(200);
+      const usageData = (await usageResp.json()) as { usage: { groups: Array<{ group_name: string }> } };
+      expect(usageData.usage.groups[0].group_name).toBe('Gemini Models');
+
+      // 4. Identity PUT writes SOUL.md and records Git snapshot
+      const idPut = await fetch(`${base}/api/v1/bots/alpha/identity`, {
+        method: 'PUT',
+        headers: { ...authHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({ soul: '# SOUL — Updated Alpha' }),
+      });
+      expect(idPut.status).toBe(200);
+      const idData = (await idPut.json()) as { identity: { soul: string }; commitSha: string | null };
+      expect(idData.identity.soul).toContain('Updated Alpha');
+      expect(idData.commitSha).toBeTruthy();
+
+      const gitResp = await fetch(`${base}/api/v1/bots/alpha/git-log`, { headers: authHeaders });
+      const gitData = (await gitResp.json()) as { commits: Array<{ message: string }> };
+      expect(gitData.commits[0].message).toContain('Web Console');
+
+      // 5. SSE accepts ?token= query parameter
+      const sseAbort = new AbortController();
+      const sseResp = await fetch(`${base}/api/v1/events?token=${encodeURIComponent(cfg.controlPlane.token)}`, {
+        signal: sseAbort.signal,
+      });
+      expect(sseResp.status).toBe(200);
+      const reader = sseResp.body!.getReader();
+      const firstChunk = await reader.read();
+      expect(new TextDecoder().decode(firstChunk.value)).toContain('event: ready');
+      sseAbort.abort();
+
+      // 6. Create webhook via API (auto-generates secret stored in 0600 .env)
+      const createHookResp = await fetch(`${base}/api/v1/bots/alpha/hooks`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: 'email-alert',
+          name: 'Email Alert',
+          authMode: 'either',
+          action: 'prompt',
+        }),
+      });
+      expect(createHookResp.status).toBe(201);
+      const createdHook = (await createHookResp.json()) as {
+        generatedSecret: string;
+        webhook: { secret: string };
+      };
+      expect(createdHook.generatedSecret).toMatch(/^[0-9a-f]{48}$/);
+      expect(createdHook.webhook.secret).toMatch(/^env:WEBHOOK_SECRET_/);
+
+      // 7. Reject invalid webhook secret with 401
+      const badHook = await fetch(`${base}/api/v1/hooks/alpha/email-alert`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-webhook-secret': 'wrong-secret' },
+        body: JSON.stringify({ subject: 'bad' }),
+      });
+      expect(badHook.status).toBe(401);
+
+      // 8. Accept valid GitHub HMAC-SHA256 signature and deliver card + broadcast_messages
+      const payloadStr = JSON.stringify({
+        event: 'alert.disk',
+        from: 'nas@wdshare.men',
+        subject: 'Disk full warning',
+        body: '/vol1 usage reached 92%',
+      });
+      const sig = `sha256=${createHmac('sha256', createdHook.generatedSecret).update(payloadStr).digest('hex')}`;
+      const goodHook = await fetch(`${base}/api/v1/hooks/alpha/email-alert`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-hub-signature-256': sig,
+        },
+        body: payloadStr,
+      });
+      expect(goodHook.status).toBe(200);
+      const goodData = (await goodHook.json()) as { status: string; delivered: boolean; messageId: string };
+      expect(goodData.status).toBe('ok');
+      expect(goodData.delivered).toBe(true);
+      expect(sentCards).toHaveLength(1);
+      expect(sentCards[0].md).toContain('磁盘使用率 92%');
+
+      const bc = sessionStore.getStore('alpha').getBroadcastMessage(goodData.messageId);
+      expect(bc?.kind).toBe('webhook');
+      expect(bc?.sourceId).toBe('email-alert');
+
+      // 9. Suppress [NO_ALERT] output without sending card
+      nextPromptReply = '[NO_ALERT]';
+      const quietHook = await fetch(`${base}/api/v1/hooks/alpha/email-alert`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${createdHook.generatedSecret}`,
+        },
+        body: JSON.stringify({ subject: 'Weekly newsletter', body: 'promo' }),
+      });
+      expect(quietHook.status).toBe(200);
+      const quietData = (await quietHook.json()) as { status: string; delivered: boolean };
+      expect(quietData.status).toBe('suppressed');
+      expect(quietData.delivered).toBe(false);
+      expect(sentCards).toHaveLength(1);
+
+      // 10. Verify hook runs history
+      const runsResp = await fetch(`${base}/api/v1/bots/alpha/hooks/runs`, { headers: authHeaders });
+      const runsData = (await runsResp.json()) as { runs: Array<{ status: string }> };
+      expect(runsData.runs).toHaveLength(2);
+      expect(runsData.runs[0].status).toBe('suppressed');
+      expect(runsData.runs[1].status).toBe('ok');
+    } finally {
+      await server.stop();
+      evolutionEngine.stop();
+      sessionStore.closeAll();
+    }
+  });
+});

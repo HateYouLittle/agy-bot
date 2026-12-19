@@ -1,6 +1,11 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { getBotPaths, getHomePaths } from '../config/paths.js';
-import { BotConfigSchema, type BotConfig, type ChannelBinding } from '../config/schema.js';
+import {
+  BotConfigSchema,
+  type BotConfig,
+  type ChannelBinding,
+  type WebhookEndpointConfig,
+} from '../config/schema.js';
 import { initHomeStorage, readJsonValidated, writeJsonAtomic, writeTextAtomic } from '../config/store.js';
 import { GitVersioner } from './git-versioner.js';
 import { WorkspaceSync } from './workspace-sync.js';
@@ -155,6 +160,25 @@ export class BotRegistry {
     }));
   }
 
+  addWebhook(botId: string, webhook: WebhookEndpointConfig): BotConfig {
+    return this.updateBot(botId, (bot) => {
+      if (bot.webhooks.some((w) => w.id === webhook.id)) {
+        throw new Error(`Webhook "${webhook.id}" already exists on bot "${botId}"`);
+      }
+      return { ...bot, webhooks: [...bot.webhooks, webhook] };
+    });
+  }
+
+  removeWebhook(botId: string, hookId: string): BotConfig {
+    return this.updateBot(botId, (bot) => {
+      const next = bot.webhooks.filter((w) => w.id !== hookId);
+      if (next.length === bot.webhooks.length) {
+        throw new Error(`Webhook "${hookId}" not found on bot "${botId}"`);
+      }
+      return { ...bot, webhooks: next };
+    });
+  }
+
   mountSharedAssets(
     botId: string,
     assets: { skills?: string[]; rules?: string[]; mcp?: string[] },
@@ -190,6 +214,30 @@ export class BotRegistry {
       soul: existsSync(paths.soulFile) ? readFileSync(paths.soulFile, 'utf8') : '',
       user: existsSync(paths.userFile) ? readFileSync(paths.userFile, 'utf8') : '',
       memory: existsSync(paths.memoryFile) ? readFileSync(paths.memoryFile, 'utf8') : '',
+    };
+  }
+
+  writeIdentityFiles(
+    botId: string,
+    patch: Partial<{ soul: string; user: string; memory: string }>,
+    commitMessage = '[identity] Update identity markdown files',
+  ): { identity: { soul: string; user: string; memory: string }; commitSha: string | null } {
+    // Verify bot exists
+    this.getBot(botId);
+    const paths = getBotPaths(botId, this.customHome);
+    if (typeof patch.soul === 'string') {
+      writeTextAtomic(paths.soulFile, patch.soul);
+    }
+    if (typeof patch.user === 'string') {
+      writeTextAtomic(paths.userFile, patch.user);
+    }
+    if (typeof patch.memory === 'string') {
+      writeTextAtomic(paths.memoryFile, patch.memory);
+    }
+    const commitSha = new GitVersioner(botId, this.customHome).snapshot(commitMessage);
+    return {
+      identity: this.readIdentityFiles(botId),
+      commitSha,
     };
   }
 }

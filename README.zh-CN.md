@@ -4,7 +4,7 @@
 
 **把官方 Google Antigravity CLI (`agy`) 变成你的 7×24 小时多 Bot、多 IM 自进化 AI 团队。**
 
-原生 `agy acp` · 多 Bot 强隔离 · 飞书 Card 2.0 + 实时 CoT · 微信免公网长轮询 · 类 Hermes 记忆与自进化 · 原生 Cron & 额度预警
+原生 `agy acp` · 多 Bot 强隔离 · 飞书 Card 2.0 + 实时 CoT · 微信/Telegram 免公网长轮询 · 轻量 Web 控制台 · 外部 Webhook · 共享大脑 `acp-proxy` · 类 Hermes 记忆与自进化 · 原生 Cron & 额度预警
 
 [English](./README.md) | **简体中文** | [部署与运维指南](./docs/DEPLOYMENT.md) | [安全与权限边界](./docs/SECURITY_AND_PERMISSIONS.md) | [贡献指南](./CONTRIBUTING.md)
 
@@ -50,9 +50,15 @@
    - 每个 Bot 拥有独立根目录 `~/.agy-bot/bots/<bot-id>/`，内置独立 `SOUL.md`、`USER.md`、`MEMORY.md`、`state.db`（SQLite + FTS5）、`.agents/skills/`、`.agents/rules/` 与独立 `workspace/`。
    - 默认屏蔽宿主机 `~/.gemini/config/`（`shieldHostGeminiConfig: true`），避免跨 Bot 或与宿主机个人配置互相污染；支持在 `~/.agy-bot/shared/` 维护公共技能/规则/MCP 池并按白名单挂载。
 
-2. **国内高频 IM 深度原生体验（免公网 IP / 免反代）**
+2. **多 IM 深度原生体验（免公网 IP / 免反代）**
    - **飞书 / Lark**：出站 WebSocket 长连接、Card Schema 2.0 流式回复卡片、**超长回合（>10 分钟）`300309` 服务端关流自动原地 `PATCH` 续写不裂卡**、`message_cot` 实时思考/工具进度、交互式审批/提问/菜单/额度/Cron 卡片、`/` 斜杠命令面板自动同步、Card 2.0 内容回填、`merge_forward` 合并转发展开、以及**入站鉴权前置**（未授权消息零 API/媒体下载副作用）。
    - **微信（iLink ClawBot）**：零额外依赖长轮询适配、终端扫码一键绑定（`agy-bot bot channel add-weixin`）、Owner 白名单、Typing 保活、长文本分段 + `/more` 续发、AES 加密 CDN 媒体双向收发。
+   - **Telegram（Bot API）**：零额外依赖长轮询适配（`agy-bot bot channel add-telegram`）、入站媒体下载前鉴权前置、流式原地编辑与输入状态保活、64 字节安全内联按钮（审批/菜单/额度/Cron/自进化提案）与多模态图片/文件双向收发。
+
+3. **内置轻量 Web 控制台、外部 Webhook 与共享大脑 `acp-proxy`**
+   - **本地 Web 控制台（`http://127.0.0.1:18790/`）**：零前端打包依赖，直接挂载于 Control Plane，支持 SSE 实时事件流、订阅额度监控、`SOUL.md`/`USER.md`/`MEMORY.md` 在线编辑（保存自动 Git 快照）、定时任务与额度预警管理、自进化审批/Git 回滚及 Webhook 配置。
+   - **外部 Webhook 触发器（`POST /api/v1/hooks/:botId/:hookId`）**：支持每 Hook 独立 `Bearer` / `X-Webhook-Secret` 与 GitHub `X-Hub-Signature-256` HMAC 校验、模板渲染、AI 摘要（支持 `[NO_ALERT]` 静默过滤）及自动推送至 IM 卡片（支持直接回复卡片延续上下文）。
+   - **共享大脑 Stdio ACP Proxy（`agy-bot acp-proxy <botId>`）**：将指定 Bot 的隔离工作区、`SOUL/USER/MEMORY`、技能与 `hermes-memory` MCP 通过标准 stdio ACP 暴露给桌面端或 IDE 客户端，实现桌面与飞书/微信/Telegram 共用同一颗大脑。
 
 3. **类 Hermes 长期记忆、分层自进化与技能体检**
    - **在线层**：每个 Bot 自动挂载专属 `hermes-memory` stdio MCP（`memory_*`、`session_search`、`skill_list`、`skill_propose_*`、`rule_propose_update`、`artifact_send`）。
@@ -120,7 +126,9 @@ agy-bot service install  # 安装并启动 systemd (Linux) / launchd (macOS) 常
 agy-bot doctor [--json]
 agy-bot service install|uninstall|start|stop|restart|status|logs
 agy-bot bot list|show|set|create|delete|mount
-agy-bot bot channel add|add-weixin|qr|remove
+agy-bot bot channel add|add-weixin|add-telegram|qr|remove
+agy-bot hook list|add|delete|test <botId>
+agy-bot acp-proxy <botId> [--cwd <dir>]
 agy-bot cron list|add|run|pause|resume|delete|logs <botId>
 agy-bot quota show|set|check <botId>
 agy-bot skills audit|stats <botId>
