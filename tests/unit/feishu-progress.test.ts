@@ -158,6 +158,108 @@ describe('FeishuProgressReporter native message_cot protocol', () => {
     expect(inferToolIcon('web_fetch')).toBe('search');
     expect(inferToolIcon('custom_mcp_action')).toBe('default');
   });
+
+  it.each(['nonzero-code', 'throw'] as const)(
+    'recovers after one transient PUT failure (%s) without permanently breaking',
+    async (mode) => {
+      const puts: Array<Array<{ event_type: string; content: string; timestamp: string }>> = [];
+      const logs: string[] = [];
+      let putAttempts = 0;
+      const client = {
+        async request(req: { method?: string; url?: string; data?: Record<string, unknown> }) {
+          if (req.method === 'POST') {
+            return { code: 0, data: { cot_id: 'cot-1', message_id: 'om-cot-1' } };
+          }
+          if (req.method === 'PUT') {
+            putAttempts += 1;
+            if (putAttempts === 1) {
+              if (mode === 'throw') throw new Error('transient network error');
+              return { code: 500, msg: 'temporary failure' };
+            }
+            puts.push(
+              (req.data?.events ?? []) as Array<{
+                event_type: string;
+                content: string;
+                timestamp: string;
+              }>,
+            );
+            return { code: 0 };
+          }
+          return { code: 0 };
+        },
+      };
+      const reporter = new FeishuProgressReporter(client, 'oc_chat', 'om_origin', true, {
+        flushIntervalMs: 0,
+        onLog: (msg) => logs.push(msg),
+      });
+
+      await reporter.push({ kind: 'thought', title: '思考中', detail: '先读取文件。' });
+      expect(reporter.hasOpened).toBe(true);
+      expect(reporter.isEnabled).toBe(true);
+      expect(logs.length).toBeGreaterThan(0);
+      expect(
+        logs.some((line) =>
+          mode === 'throw' ? line.includes('transient network error') : line.includes('500'),
+        ),
+      ).toBe(true);
+
+      await reporter.push({
+        kind: 'tool_start',
+        toolCallId: 'call_1',
+        title: 'read_file src/a.ts',
+        toolKind: 'read',
+        detail: '{"path":"src/a.ts"}',
+      });
+      await reporter.finish('completed');
+
+      const events = decodeEvents(puts);
+      expect(events.some((e) => e.type === 'REASONING_MESSAGE_CONTENT')).toBe(true);
+      expect(events.some((e) => e.type === 'TOOL_CALL_START')).toBe(true);
+      expect(events.at(-1)?.type).toBe('RUN_FINISHED');
+    },
+  );
+
+  it('throttles and merges consecutive thought deltas, then flushes all remaining events on finish', async () => {
+    const { client, puts } = createMockLarkClient();
+    const reporter = new FeishuProgressReporter(client, 'oc_chat', undefined, true, {
+      flushIntervalMs: 40,
+    });
+
+    await reporter.push({ kind: 'thought', detail: '第一段' });
+    await reporter.push({ kind: 'thought', detail: '第二段' });
+    await reporter.push({ kind: 'thought', detail: '第三段' });
+
+    // First PUT is RUN_STARTED from opening; throttled thought events are still pending.
+    expect(puts).toHaveLength(1);
+    expect(decodeEvents(puts).map((e) => e.type)).toEqual(['RUN_STARTED']);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(puts).toHaveLength(2);
+    const mergedEvents = decodeEvents(puts);
+    const contentEvents = mergedEvents.filter((e) => e.type === 'REASONING_MESSAGE_CONTENT');
+    expect(contentEvents).toHaveLength(1);
+    expect(contentEvents[0].content.delta).toBe('第一段第二段第三段');
+
+    await reporter.push({ kind: 'thought', detail: '第四段' });
+    await reporter.push({
+      kind: 'tool_start',
+      toolCallId: 'call_1',
+      title: 'read_file',
+      detail: '{}',
+    });
+    await reporter.finish('completed');
+
+    expect(puts).toHaveLength(3);
+    expect(puts[2].length).toBeGreaterThan(1);
+    const allEvents = decodeEvents(puts);
+    const deltas = allEvents
+      .filter((e) => e.type === 'REASONING_MESSAGE_CONTENT')
+      .map((e) => e.content.delta)
+      .join('');
+    expect(deltas).toBe('第一段第二段第三段第四段');
+    expect(allEvents.some((e) => e.type === 'TOOL_CALL_START')).toBe(true);
+    expect(allEvents.at(-1)?.type).toBe('RUN_FINISHED');
+  });
 });
 
 describe('TurnCoordinator tool input/output extraction', () => {
@@ -182,21 +284,34 @@ describe('TurnCoordinator tool input/output extraction', () => {
   });
 });
 
-function createStreamTimelineClient() {
+function createStreamTimelineClient(options?: { putFailures?: number }) {
   let cardSeq = 0;
   let msgSeq = 0;
+  let putAttempts = 0;
   const timeline: string[] = [];
+  const puts: Array<Array<{ event_type: string; content: string; timestamp: string }>> = [];
   const createdCards: Array<{ cardId: string; initialSummary: string; initialBody: string }> = [];
   const finishedSettings: Array<{ cardId: string; summary: string; streamingMode: boolean }> = [];
 
   const client = {
-    request: async (req: { method?: string; url?: string }) => {
+    request: async (req: { method?: string; url?: string; data?: Record<string, unknown> }) => {
       if (req.method === 'POST') {
         timeline.push('cot_create');
         return { code: 0, data: { cot_id: 'cot_1', message_id: 'om_cot_1' } };
       }
       if (req.method === 'PUT') {
         timeline.push('cot_write');
+        putAttempts += 1;
+        if (options?.putFailures !== undefined && putAttempts <= options.putFailures) {
+          return { code: 500, msg: 'put failed' };
+        }
+        puts.push(
+          (req.data?.events ?? []) as Array<{
+            event_type: string;
+            content: string;
+            timestamp: string;
+          }>,
+        );
         return { code: 0 };
       }
       return { code: 0 };
@@ -257,7 +372,7 @@ function createStreamTimelineClient() {
     },
   };
 
-  return { client: client as unknown as lark.Client, timeline, createdCards, finishedSettings };
+  return { client: client as unknown as lark.Client, timeline, puts, createdCards, finishedSettings };
 }
 
 describe('FeishuStreamSession ordering and summary', () => {
@@ -318,6 +433,58 @@ describe('FeishuStreamSession ordering and summary', () => {
     });
   });
 
+  it('does not create a transient answer card after CoT write failures trip the breaker', async () => {
+    const { client, timeline, puts, createdCards } = createStreamTimelineClient({
+      putFailures: 3,
+    });
+    const logs: string[] = [];
+    const progress = new FeishuProgressReporter(client, 'oc_chat', 'om_user', true, {
+      flushIntervalMs: 0,
+      onLog: (msg) => logs.push(msg),
+    });
+    const session = await FeishuStreamSession.create({
+      client,
+      target: {
+        channelId: 'feishu-1',
+        chatId: 'oc_chat',
+        chatKey: 'feishu:oc_chat',
+        replyToMessageId: 'om_user',
+      },
+      progress,
+      minUpdateIntervalMs: 0,
+    });
+
+    await session.pushProgress({
+      kind: 'tool_start',
+      toolCallId: 'c1',
+      title: 'read_file',
+      detail: '{"path":"SOUL.md"}',
+    });
+    await session.pushProgress({
+      kind: 'tool_end',
+      toolCallId: 'c1',
+      title: 'read_file',
+      detail: 'ok',
+    });
+
+    expect(progress.hasOpened).toBe(true);
+    expect(progress.isEnabled).toBe(false);
+    expect(logs.length).toBeGreaterThan(0);
+    expect(createdCards).toHaveLength(0);
+
+    await session.setContent('🔧 正在调用工具：`read_file`…', { transient: true });
+    expect(createdCards).toHaveLength(0);
+    expect(timeline.filter((entry) => entry.startsWith('card_create:'))).toHaveLength(0);
+
+    const res = await session.finish('最终回答');
+    expect(res.providerMessageIds).toEqual(['om_card_1']);
+    expect(createdCards).toHaveLength(1);
+    expect(createdCards[0].initialSummary).toBe('最终回答');
+
+    const events = decodeEvents(puts);
+    expect(events.at(-1)?.type).toBe('RUN_FINISHED');
+  });
+
   it('rotates an early preamble card below message_cot once live CoT opens', async () => {
     const { client, timeline, createdCards } = createStreamTimelineClient();
     const progress = new FeishuProgressReporter(client, 'oc_chat', 'om_user', true);
@@ -369,5 +536,36 @@ describe('FeishuStreamSession ordering and summary', () => {
     const res = await session.finish('审批已通过，操作完成。');
     expect(res.providerMessageIds).toEqual(['om_card_1']);
     expect(finishedSettings[0].summary).toBe('审批已通过，操作完成。');
+  });
+
+  it('does not drop a queued fire-and-forget tool_end when finish() is called immediately', async () => {
+    const { client, puts } = createMockLarkClient();
+    const reporter = new FeishuProgressReporter(client, 'oc_chat', 'om_user', true, {
+      flushIntervalMs: 250,
+    });
+
+    void reporter.push({
+      kind: 'tool_start',
+      toolCallId: 'c_race',
+      title: 'edit_file',
+      detail: '{"path":"a.ts"}',
+    });
+    void reporter.push({
+      kind: 'tool_end',
+      toolCallId: 'c_race',
+      title: 'edit_file',
+      detail: 'updated',
+    });
+    await reporter.finish('completed');
+
+    const events = decodeEvents(puts);
+    expect(events.map((e) => e.type)).toEqual([
+      'RUN_STARTED',
+      'TOOL_CALL_START',
+      'TOOL_CALL_ARGS',
+      'TOOL_CALL_END',
+      'TOOL_CALL_RESULT',
+      'RUN_FINISHED',
+    ]);
   });
 });

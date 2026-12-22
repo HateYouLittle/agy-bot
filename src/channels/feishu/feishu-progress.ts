@@ -5,6 +5,8 @@ import type { ProgressEvent } from '../../semantic/types.js';
 const COT_API = '/open-apis/im/v1/message_cot';
 const MAX_EVENT_CONTENT_CHARS = 4096;
 const MAX_TOOL_RESULT_CHARS = 1500;
+const DEFAULT_FLUSH_INTERVAL_MS = 250;
+const MAX_CONSECUTIVE_WRITE_FAILURES = 3;
 
 let lastTs = 0;
 
@@ -99,6 +101,7 @@ export class FeishuProgressReporter {
   private opening: Promise<void> | null = null;
   private chain: Promise<void> = Promise.resolve();
   private broken = false;
+  private finishing = false;
   private finished = false;
   private startedSent = false;
   private reasoningOpen = false;
@@ -106,22 +109,59 @@ export class FeishuProgressReporter {
   private readonly reasoningMessageId = `reasoning_${randomUUID().slice(0, 8)}`;
   private toolCounter = 0;
   private lastToolCallId: string | null = null;
+  private pendingEvents: Array<ReturnType<typeof cotEvent>> = [];
+  private flushTimer: NodeJS.Timeout | null = null;
+  private consecutiveWriteFailures = 0;
+  private readonly flushIntervalMs: number;
+  private readonly onLog?: (msg: string) => void;
 
   constructor(
     private readonly client: Pick<lark.Client, 'request'>,
     private readonly chatId: string,
     private readonly replyTo?: string,
     enabled = true,
+    options?: { flushIntervalMs?: number; onLog?: (msg: string) => void },
   ) {
+    this.flushIntervalMs = options?.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
+    this.onLog = options?.onLog;
     if (!enabled) this.broken = true;
   }
 
   get isEnabled(): boolean {
-    return !this.broken && !this.finished;
+    return !this.broken && !this.finishing && !this.finished;
   }
 
   get hasOpened(): boolean {
     return this.handle !== null;
+  }
+
+  private log(message: string): void {
+    try {
+      this.onLog?.(message);
+    } catch {
+      // logging must never disrupt progress reporting
+    }
+  }
+
+  private describeError(err: unknown): string {
+    if (err instanceof Error) return err.message || err.name;
+    if (err && typeof err === 'object') {
+      const obj = err as { code?: unknown; msg?: unknown; message?: unknown };
+      const parts: string[] = [];
+      if (obj.code !== undefined) parts.push(`code=${String(obj.code)}`);
+      if (typeof obj.msg === 'string' && obj.msg) {
+        parts.push(`msg=${obj.msg}`);
+      } else if (typeof obj.message === 'string' && obj.message) {
+        parts.push(`msg=${obj.message}`);
+      }
+      if (parts.length > 0) return parts.join(', ');
+      try {
+        return JSON.stringify(obj);
+      } catch {
+        return String(err);
+      }
+    }
+    return String(err);
   }
 
   private closeReasoningEvents(): Array<ReturnType<typeof cotEvent>> {
@@ -130,8 +170,73 @@ export class FeishuProgressReporter {
     return [cotEvent('REASONING_MESSAGE_END', { messageId: this.reasoningMessageId })];
   }
 
-  async push(event: ProgressEvent): Promise<void> {
+  private enqueueEvent(event: ReturnType<typeof cotEvent>): void {
+    const tail = this.pendingEvents[this.pendingEvents.length - 1];
+    if (
+      event.event_type === 'REASONING_MESSAGE_CONTENT' &&
+      tail?.event_type === 'REASONING_MESSAGE_CONTENT'
+    ) {
+      try {
+        const next = JSON.parse(event.content) as { messageId?: unknown; delta?: unknown };
+        const prev = JSON.parse(tail.content) as { messageId?: unknown; delta?: unknown };
+        if (
+          typeof next.messageId === 'string' &&
+          next.messageId === prev.messageId &&
+          typeof next.delta === 'string' &&
+          typeof prev.delta === 'string'
+        ) {
+          const merged = JSON.stringify({ ...prev, delta: prev.delta + next.delta });
+          if (merged.length <= MAX_EVENT_CONTENT_CHARS) {
+            tail.content = merged;
+            tail.timestamp = event.timestamp;
+            return;
+          }
+        }
+      } catch {
+        // Fall through and append as a separate event.
+      }
+    }
+    this.pendingEvents.push(event);
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushTimer || this.finishing || this.finished) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      this.chain = this.chain
+        .then(async () => {
+          if (this.broken || this.finishing || this.finished) return;
+          await this.flushPendingEvents();
+        })
+        .catch((err) => {
+          this.log(`Feishu message_cot flush failed: ${this.describeError(err)}`);
+        });
+    }, this.flushIntervalMs);
+  }
+
+  private clearFlushTimer(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
+  private async flushPendingEvents(): Promise<void> {
     if (this.broken || this.finished) return;
+    if (this.pendingEvents.length === 0) return;
+    const events = this.pendingEvents;
+    this.pendingEvents = [];
+    await this.writeEvents(events);
+  }
+
+  async push(event: ProgressEvent): Promise<void> {
+    if (this.broken || this.finishing || this.finished) return;
+    if (event.kind !== 'thought' && event.kind !== 'tool_start' && event.kind !== 'tool_end') {
+      return;
+    }
+    if (event.kind === 'thought' && !event.detail) {
+      return;
+    }
     this.chain = this.chain
       .then(async () => {
         if (this.broken || this.finished) return;
@@ -190,38 +295,51 @@ export class FeishuProgressReporter {
           );
         }
 
-        if (cotEvents.length > 0) {
-          await this.writeEvents(cotEvents);
+        for (const cotEvt of cotEvents) {
+          this.enqueueEvent(cotEvt);
+        }
+        if (this.pendingEvents.length === 0) return;
+
+        if (this.finishing) return;
+        if (this.flushIntervalMs <= 0) {
+          await this.flushPendingEvents();
+        } else {
+          this.scheduleFlush();
         }
       })
-      .catch(() => {
-        this.broken = true;
+      .catch((err) => {
+        this.log(`Feishu message_cot progress push failed: ${this.describeError(err)}`);
       });
     await this.chain;
   }
 
   async finish(outcome: 'completed' | 'error', errorMsg?: string): Promise<void> {
-    if (this.broken || this.finished) return;
-    this.finished = true;
+    if (this.finishing || this.finished) return;
+    this.finishing = true;
+    this.clearFlushTimer();
     await this.chain.catch(() => undefined);
-    if (!this.handle || this.broken) return;
+    this.clearFlushTimer();
+    this.finished = true;
+    if (!this.handle) return;
+    const events = [
+      ...this.pendingEvents,
+      ...this.closeReasoningEvents(),
+      outcome === 'completed'
+        ? cotEvent('RUN_FINISHED', {
+            threadId: this.chatId,
+            runId: this.runId,
+            status: 'done',
+          })
+        : cotEvent('RUN_ERROR', {
+            message: errorMsg || 'Turn failed',
+            code: 'TURN_FAILED',
+          }),
+    ];
+    this.pendingEvents = [];
     try {
-      const events = [
-        ...this.closeReasoningEvents(),
-        outcome === 'completed'
-          ? cotEvent('RUN_FINISHED', {
-              threadId: this.chatId,
-              runId: this.runId,
-              status: 'done',
-            })
-          : cotEvent('RUN_ERROR', {
-              message: errorMsg || 'Turn failed',
-              code: 'TURN_FAILED',
-            }),
-      ];
       await this.writeEvents(events);
-    } catch {
-      this.broken = true;
+    } catch (err) {
+      this.log(`Feishu message_cot finish write failed: ${this.describeError(err)}`);
     }
   }
 
@@ -240,8 +358,15 @@ export class FeishuProgressReporter {
               enable_badge: false,
               update_feed_rank: false,
             },
-          })) as { code?: number; data?: { cot_id?: string; message_id?: string } };
+          })) as {
+            code?: number;
+            msg?: string;
+            data?: { cot_id?: string; message_id?: string };
+          };
           if (resp?.code && resp.code !== 0) {
+            this.log(
+              `Feishu message_cot create failed (code=${resp.code}${resp.msg ? `, msg=${resp.msg}` : ''})`,
+            );
             this.broken = true;
             return;
           }
@@ -257,9 +382,11 @@ export class FeishuProgressReporter {
               ]);
             }
           } else {
+            this.log('Feishu message_cot create failed: response missing cot_id or message_id');
             this.broken = true;
           }
-        } catch {
+        } catch (err) {
+          this.log(`Feishu message_cot create failed: ${this.describeError(err)}`);
           this.broken = true;
         }
       })();
@@ -269,16 +396,34 @@ export class FeishuProgressReporter {
 
   private async writeEvents(events: Array<Record<string, unknown>>): Promise<void> {
     if (!this.handle) return;
-    const resp = (await this.client.request({
-      method: 'PUT',
-      url: COT_API,
-      data: {
-        events,
-        message_id: this.handle.messageId,
-        cot_id: this.handle.cotId,
-      },
-    })) as { code?: number };
-    if (resp?.code && resp.code !== 0) {
+    try {
+      const resp = (await this.client.request({
+        method: 'PUT',
+        url: COT_API,
+        data: {
+          events,
+          message_id: this.handle.messageId,
+          cot_id: this.handle.cotId,
+        },
+      })) as { code?: number; msg?: string };
+      if (resp?.code && resp.code !== 0) {
+        this.recordWriteFailure(
+          `code=${resp.code}${resp.msg ? `, msg=${resp.msg}` : ''}`,
+        );
+        return;
+      }
+      this.consecutiveWriteFailures = 0;
+    } catch (err) {
+      this.recordWriteFailure(this.describeError(err));
+    }
+  }
+
+  private recordWriteFailure(detail: string): void {
+    this.consecutiveWriteFailures += 1;
+    this.log(
+      `Feishu message_cot write failed (${this.consecutiveWriteFailures}/${MAX_CONSECUTIVE_WRITE_FAILURES}): ${detail}`,
+    );
+    if (this.consecutiveWriteFailures >= MAX_CONSECUTIVE_WRITE_FAILURES) {
       this.broken = true;
     }
   }

@@ -105,6 +105,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       target.chatId,
       target.replyToMessageId,
       this.binding.ux.enableLiveCot,
+      { onLog: this.onLog },
     );
     return await FeishuStreamSession.create({
       client: this.transport.client,

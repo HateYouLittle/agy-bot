@@ -305,7 +305,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     this.lastContent = content;
     this.lastContentIsTransient = transient;
 
-    if (transient && !this.activeCard && this.progress?.isEnabled) {
+    if (transient && !this.activeCard && (this.progress?.isEnabled || this.progress?.hasOpened)) {
       return;
     }
 
