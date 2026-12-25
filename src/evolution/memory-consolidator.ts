@@ -1,0 +1,576 @@
+import { join } from 'node:path';
+import { z } from 'zod';
+import { BotRegistry } from '../bots/bot-registry.js';
+import { GitVersioner } from '../bots/git-versioner.js';
+import { getBotPaths } from '../config/paths.js';
+import { ensureDir, writeTextAtomic } from '../config/store.js';
+import { syncBotMemoryMarkdown } from '../memory/markdown-sync.js';
+import type { BotSqliteStore, MemoryNoteRecord } from '../memory/sqlite-store.js';
+import { runHeadlessStructured } from '../runtime/headless-runner.js';
+
+export const MemoryCompactionOutputSchema = z.object({
+  summary: z.string().default(''),
+  upserts: z
+    .array(
+      z.object({
+        scope: z.enum(['memory', 'user']),
+        category: z.string().min(1).default('general'),
+        key: z.string().min(1),
+        content: z.string().min(1),
+        salience: z.number().min(0).max(1).default(0.75),
+      }),
+    )
+    .default([]),
+  deletes: z
+    .array(
+      z.object({
+        scope: z.enum(['memory', 'user']),
+        key: z.string().min(1),
+        reason: z.string().default(''),
+      }),
+    )
+    .default([]),
+});
+
+export type MemoryCompactionOutput = z.infer<typeof MemoryCompactionOutputSchema>;
+
+export const MEMORY_COMPACTION_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    summary: { type: 'string' },
+    upserts: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['memory', 'user'] },
+          category: { type: 'string' },
+          key: { type: 'string' },
+          content: { type: 'string' },
+          salience: { type: 'number' },
+        },
+        required: ['scope', 'category', 'key', 'content', 'salience'],
+      },
+    },
+    deletes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['memory', 'user'] },
+          key: { type: 'string' },
+          reason: { type: 'string' },
+        },
+        required: ['scope', 'key'],
+      },
+    },
+  },
+  required: ['summary', 'upserts', 'deletes'],
+};
+
+export interface MemoryHealthReport {
+  botId: string;
+  botName: string;
+  memoryCount: number;
+  userCount: number;
+  totalCount: number;
+  memoryMaxChars: number;
+  userMaxChars: number;
+  memoryRenderedChars: number;
+  userRenderedChars: number;
+  memoryTotalRawChars: number;
+  userTotalRawChars: number;
+  memoryOmittedCount: number;
+  userOmittedCount: number;
+  memoryUtilizationPct: number;
+  userUtilizationPct: number;
+  decayDays: number;
+  staleCandidates: Array<{
+    scope: 'memory' | 'user';
+    key: string;
+    category: string;
+    salience: number;
+    ageDays: number;
+  }>;
+  recommendCompact: boolean;
+  reasons: string[];
+}
+
+export interface MemoryCompactionResult {
+  botId: string;
+  dryRun: boolean;
+  summary: string;
+  beforeCount: number;
+  afterCount: number;
+  beforeMemoryChars: number;
+  afterMemoryChars: number;
+  beforeUserChars: number;
+  afterUserChars: number;
+  upsertedKeys: string[];
+  deletedKeys: Array<{ scope: 'memory' | 'user'; key: string; reason: string }>;
+  skippedDeletes: string[];
+  guardrailTriggered?: string;
+  backupPath?: string;
+  gitCommit?: string | null;
+}
+
+function estimateRenderedBudget(
+  notes: MemoryNoteRecord[],
+  maxChars: number,
+): { renderedChars: number; rawChars: number; omittedCount: number } {
+  if (notes.length === 0) {
+    return { renderedChars: 0, rawChars: 0, omittedCount: 0 };
+  }
+  const byCategory = new Map<string, MemoryNoteRecord[]>();
+  for (const n of notes) {
+    const arr = byCategory.get(n.category) ?? [];
+    arr.push(n);
+    byCategory.set(n.category, arr);
+  }
+
+  let rawChars = 12; // header overhead
+  let renderedChars = 12;
+  let included = 0;
+  let overflowed = false;
+
+  for (const [category, items] of byCategory) {
+    const catLen = `## ${category}\n`.length;
+    rawChars += catLen;
+    if (!overflowed && renderedChars + catLen + 2 <= maxChars) {
+      renderedChars += catLen;
+    } else {
+      overflowed = true;
+    }
+    for (const item of items) {
+      const lineLen = `- **${item.key}** *(salience: ${item.salience.toFixed(2)})*: ${item.content}\n`.length;
+      rawChars += lineLen;
+      if (!overflowed && renderedChars + lineLen + 2 <= maxChars) {
+        renderedChars += lineLen;
+        included += 1;
+      } else {
+        overflowed = true;
+      }
+    }
+    rawChars += 1;
+    if (!overflowed) renderedChars += 1;
+  }
+
+  return {
+    renderedChars,
+    rawChars,
+    omittedCount: Math.max(0, notes.length - included),
+  };
+}
+
+export function analyzeMemoryHealth(
+  botId: string,
+  store: BotSqliteStore,
+  options?: { customHome?: string; nowMs?: number },
+): MemoryHealthReport {
+  const bot = new BotRegistry(options?.customHome).getBot(botId);
+  const now = options?.nowMs ?? Date.now();
+  const memoryMaxChars = bot.evolution.memoryMaxChars;
+  const userMaxChars = Math.max(2000, Math.floor(memoryMaxChars * 0.6));
+  const decayDays = bot.evolution.memoryDecayDays ?? 30;
+  const thresholdPct = bot.evolution.memoryAutoCompactThresholdPct ?? 85;
+
+  const memoryNotes = store.listMemoryNotes('memory');
+  const userNotes = store.listMemoryNotes('user');
+
+  const memEst = estimateRenderedBudget(memoryNotes, memoryMaxChars);
+  const userEst = estimateRenderedBudget(userNotes, userMaxChars);
+
+  const memoryUtilizationPct = Math.min(999, Math.round((memEst.rawChars / memoryMaxChars) * 100));
+  const userUtilizationPct = Math.min(999, Math.round((userEst.rawChars / userMaxChars) * 100));
+
+  const staleCandidates = [...memoryNotes, ...userNotes]
+    .map((n) => ({
+      scope: n.scope,
+      key: n.key,
+      category: n.category,
+      salience: n.salience,
+      ageDays: Math.max(0, Math.floor((now - n.updatedAt) / 86_400_000)),
+    }))
+    .filter((n) => n.ageDays >= decayDays && n.salience < 0.75)
+    .sort((a, b) => a.salience - b.salience || b.ageDays - a.ageDays);
+
+  const reasons: string[] = [];
+  if (memEst.omittedCount > 0) {
+    reasons.push(`MEMORY.md 已有 ${memEst.omittedCount} 条低权重记忆因超出 ${memoryMaxChars} 字符上限被截断隐藏`);
+  }
+  if (userEst.omittedCount > 0) {
+    reasons.push(`USER.md 已有 ${userEst.omittedCount} 条画像记忆超出上限被截断`);
+  }
+  if (memoryUtilizationPct >= thresholdPct && memEst.omittedCount === 0) {
+    reasons.push(`MEMORY.md 容量占用已达 ${memoryUtilizationPct}%（阈值 ${thresholdPct}%）`);
+  }
+  if (staleCandidates.length >= 3) {
+    reasons.push(`存在 ${staleCandidates.length} 条超过 ${decayDays} 天未更新的低权重旧记忆`);
+  }
+
+  return {
+    botId,
+    botName: bot.name,
+    memoryCount: memoryNotes.length,
+    userCount: userNotes.length,
+    totalCount: memoryNotes.length + userNotes.length,
+    memoryMaxChars,
+    userMaxChars,
+    memoryRenderedChars: memEst.renderedChars,
+    userRenderedChars: userEst.renderedChars,
+    memoryTotalRawChars: memEst.rawChars,
+    userTotalRawChars: userEst.rawChars,
+    memoryOmittedCount: memEst.omittedCount,
+    userOmittedCount: userEst.omittedCount,
+    memoryUtilizationPct,
+    userUtilizationPct,
+    decayDays,
+    staleCandidates,
+    recommendCompact: reasons.length > 0,
+    reasons,
+  };
+}
+
+export function formatMemoryHealthMarkdown(report: MemoryHealthReport): string {
+  const lines = [
+    `**Bot**: ${report.botName} (\`${report.botId}\`) · 共 **${report.totalCount}** 条长期记忆`,
+    '',
+    `- **MEMORY.md**：${report.memoryCount} 条 · 原始体积 \`${report.memoryTotalRawChars} / ${report.memoryMaxChars}\` 字符（**${report.memoryUtilizationPct}%**）${report.memoryOmittedCount > 0 ? ` · ⚠️ **${report.memoryOmittedCount} 条被截断隐藏**` : ''}`,
+    `- **USER.md**：${report.userCount} 条 · 原始体积 \`${report.userTotalRawChars} / ${report.userMaxChars}\` 字符（**${report.userUtilizationPct}%**）${report.userOmittedCount > 0 ? ` · ⚠️ **${report.userOmittedCount} 条被截断隐藏**` : ''}`,
+    `- **过期衰减候选**（≥ ${report.decayDays} 天且权重 < 0.75）：${report.staleCandidates.length} 条`,
+  ];
+
+  if (report.reasons.length > 0) {
+    lines.push('', '**建议动作**：');
+    for (const r of report.reasons) {
+      lines.push(`- ${r}`);
+    }
+    lines.push('', '_发送 `/memory compact`（或 `/memory compact --dry-run` 预演）执行去重合并与瘦身。_');
+  } else {
+    lines.push('', '✅ 当前长期记忆健康紧凑，暂无需整理。');
+  }
+
+  return lines.join('\n');
+}
+
+export function buildMemoryCompactionPrompt(params: {
+  botId: string;
+  botName: string;
+  language?: string;
+  memoryMaxChars: number;
+  userMaxChars: number;
+  decayDays: number;
+  notes: MemoryNoteRecord[];
+  nowMs?: number;
+}): string {
+  const now = params.nowMs ?? Date.now();
+  const langRule =
+    params.language && params.language.toLowerCase() !== 'auto'
+      ? `Write "summary", "reason", and merged "content" in ${params.language}.`
+      : 'Match the dominant language already used in the notes (respecting any preferred_language note in scope=user). Keep keys, categories, file paths, commands, and identifiers in ASCII/original form.';
+
+  const notesDump = params.notes
+    .map((n) => {
+      const ageDays = Math.max(0, Math.floor((now - n.updatedAt) / 86_400_000));
+      return [
+        `[${n.scope}/${n.category}] key="${n.key}" salience=${n.salience.toFixed(2)} access=${n.accessCount} age=${ageDays}d`,
+        `  ${n.content}`,
+      ].join('\n');
+    })
+    .join('\n\n');
+
+  return `You are the long-term memory consolidation & governance engine for bot "${params.botName}" (${params.botId}).
+Your job is to deduplicate, merge overlapping/superseded entries, tighten verbose prose, and remove obsolete notes so MEMORY.md fits comfortably within ${params.memoryMaxChars} characters (target <= ${Math.floor(params.memoryMaxChars * 0.65)} chars) and USER.md fits within ${params.userMaxChars} characters — WITHOUT losing any durable facts, credentials references, repo paths, user preferences, or critical lessons.
+
+Strict Rules:
+1. MERGE OVERLAPPING ENTRIES: When multiple notes describe progressive milestones of the same project/feature (e.g., an older "not yet committed" note superseded by a newer committed/released note), merge all still-valid facts into ONE authoritative note (reusing the best existing key) and list the superseded duplicate keys in "deletes".
+2. RESOLVE CONFLICTS IN FAVOR OF NEWER/MORE SPECIFIC FACTS: Never keep contradictory claims (e.g. "uncommitted" alongside a newer commit SHA that already shipped it).
+3. PRESERVE HIGH-VALUE DURABLE DETAILS: Keep exact repo paths, URLs, service names, verification commands, user preferences, schedules, identities, and active constraints. Tighten redundant wording instead of dropping critical specifics.
+4. DECAY STALE ONE-OFFS: Notes older than ${params.decayDays} days with low salience (<0.70) describing transient one-off debugging sessions can be deleted or downgraded if their durable lesson is already captured elsewhere.
+5. CONSERVATIVE WITH scope="user": Only touch "user" notes if there are clear duplicates or contradictions; preserve preferences, identity, and workflow context carefully.
+6. ONLY EMIT CHANGES: Notes that are already clean and non-redundant do NOT need to be repeated in "upserts". Only emit keys you are updating/merging in "upserts" and keys you are removing in "deletes". Never put the same (scope, key) in both "upserts" and "deletes".
+7. ${langRule}
+
+Current SQLite Memory Store (${params.notes.length} notes total):
+${notesDump}`;
+}
+
+export function formatMemoryCompactionMarkdown(res: MemoryCompactionResult): string {
+  const modeLabel = res.dryRun ? '（预演 Dry-Run，未写入）' : '';
+  const lines = [
+    `**记忆整理${modeLabel}**: ${res.summary || '已完成分析'}`,
+    `- **条目数**: ${res.beforeCount} → **${res.afterCount}** 条`,
+    `- **MEMORY.md 体积**: ${res.beforeMemoryChars} → **${res.afterMemoryChars}** 字符`,
+    `- **USER.md 体积**: ${res.beforeUserChars} → **${res.afterUserChars}** 字符`,
+    `- **合并/精简更新**: ${res.upsertedKeys.length} 条${res.upsertedKeys.length > 0 ? `（${res.upsertedKeys.slice(0, 8).map((k) => `\`${k}\``).join('、')}${res.upsertedKeys.length > 8 ? '…' : ''}）` : ''}`,
+    `- **清理冗余/过时**: ${res.deletedKeys.length} 条${res.deletedKeys.length > 0 ? `（${res.deletedKeys.slice(0, 8).map((d) => `\`${d.key}\``).join('、')}${res.deletedKeys.length > 8 ? '…' : ''}）` : ''}`,
+  ];
+  if (res.skippedDeletes.length > 0) {
+    lines.push(`- **安全跳过删除**: ${res.skippedDeletes.length} 条`);
+  }
+  if (res.guardrailTriggered) {
+    lines.push(`- ⚠️ **安全护栏**: ${res.guardrailTriggered}`);
+  }
+  if (!res.dryRun && res.gitCommit) {
+    lines.push(`- **Git 快照**: \`${res.gitCommit.slice(0, 7)}\`（可随时 \`/rollback\` 恢复）`);
+  }
+  return lines.join('\n');
+}
+
+export async function compactBotMemory(
+  botId: string,
+  store: BotSqliteStore,
+  options?: {
+    customHome?: string;
+    dryRun?: boolean;
+    force?: boolean;
+    model?: string;
+    nowMs?: number;
+    runHeadless?: typeof runHeadlessStructured;
+  },
+): Promise<MemoryCompactionResult> {
+  const bot = new BotRegistry(options?.customHome).getBot(botId);
+  const allNotes = store.listMemoryNotes();
+  const beforeHealth = analyzeMemoryHealth(botId, store, {
+    customHome: options?.customHome,
+    nowMs: options?.nowMs,
+  });
+
+  if (allNotes.length < 2) {
+    return {
+      botId,
+      dryRun: Boolean(options?.dryRun),
+      summary: '记忆条目过少，无需合并整理。',
+      beforeCount: allNotes.length,
+      afterCount: allNotes.length,
+      beforeMemoryChars: beforeHealth.memoryTotalRawChars,
+      afterMemoryChars: beforeHealth.memoryTotalRawChars,
+      beforeUserChars: beforeHealth.userTotalRawChars,
+      afterUserChars: beforeHealth.userTotalRawChars,
+      upsertedKeys: [],
+      deletedKeys: [],
+      skippedDeletes: [],
+    };
+  }
+
+  const configuredReflection = bot.evolution.reflectionModel?.trim();
+  const resolvedModel =
+    options?.model?.trim() ||
+    (configuredReflection && configuredReflection.toLowerCase() !== 'auto'
+      ? configuredReflection
+      : bot.runtime.defaultModel?.trim()) ||
+    undefined;
+
+  const prompt = buildMemoryCompactionPrompt({
+    botId: bot.id,
+    botName: bot.name,
+    language: bot.evolution.language,
+    memoryMaxChars: beforeHealth.memoryMaxChars,
+    userMaxChars: beforeHealth.userMaxChars,
+    decayDays: beforeHealth.decayDays,
+    notes: allNotes,
+    nowMs: options?.nowMs,
+  });
+
+  const runner = options?.runHeadless ?? runHeadlessStructured;
+  const raw = await runner<unknown>({
+    botId,
+    prompt,
+    jsonSchema: MEMORY_COMPACTION_JSON_SCHEMA,
+    model: resolvedModel,
+    customHome: options?.customHome,
+  });
+
+  const parsed = MemoryCompactionOutputSchema.parse(raw.structured_output ?? {});
+
+  // Build lookup sets and resolve any self-conflicting (scope, key) entries in favor of upsert
+  const existingKeys = new Set(allNotes.map((n) => `${n.scope}:${n.key}`));
+  const upsertSet = new Set<string>();
+  const validUpserts: MemoryCompactionOutput['upserts'] = [];
+  for (const u of parsed.upserts) {
+    const key = u.key.trim();
+    const content = u.content.trim();
+    if (!key || !content) continue;
+    const composite = `${u.scope}:${key}`;
+    if (upsertSet.has(composite)) continue;
+    upsertSet.add(composite);
+    validUpserts.push({ ...u, key, content, category: u.category.trim() || 'general' });
+  }
+
+  const validDeletes: Array<{ scope: 'memory' | 'user'; key: string; reason: string }> = [];
+  const skippedDeletes: string[] = [];
+  const seenDeletes = new Set<string>();
+  for (const d of parsed.deletes) {
+    const key = d.key.trim();
+    const composite = `${d.scope}:${key}`;
+    if (!key || seenDeletes.has(composite)) continue;
+    seenDeletes.add(composite);
+    if (upsertSet.has(composite) || !existingKeys.has(composite)) {
+      skippedDeletes.push(composite);
+      continue;
+    }
+    validDeletes.push({ scope: d.scope, key, reason: d.reason.trim() });
+  }
+
+  // Safety guardrail: prevent accidental mass wipe unless explicitly forced
+  const newKeysCreated = validUpserts.filter((u) => !existingKeys.has(`${u.scope}:${u.key}`)).length;
+  const netAfterCount = allNotes.length - validDeletes.length + newKeysCreated;
+  const maxAllowedNetDrop = Math.max(2, Math.floor(allNotes.length * 0.65));
+  const netDrop = allNotes.length - netAfterCount;
+  if (!options?.force && allNotes.length >= 5 && netDrop > maxAllowedNetDrop) {
+    return {
+      botId,
+      dryRun: Boolean(options?.dryRun),
+      summary: parsed.summary || '整理方案触发安全护栏，已中止写入。',
+      beforeCount: allNotes.length,
+      afterCount: allNotes.length,
+      beforeMemoryChars: beforeHealth.memoryTotalRawChars,
+      afterMemoryChars: beforeHealth.memoryTotalRawChars,
+      beforeUserChars: beforeHealth.userTotalRawChars,
+      afterUserChars: beforeHealth.userTotalRawChars,
+      upsertedKeys: validUpserts.map((u) => u.key),
+      deletedKeys: validDeletes,
+      skippedDeletes,
+      guardrailTriggered: `拟净删减 ${netDrop}/${allNotes.length} 条（超过 65% 安全上限），已拦截。如确认需要大幅清理请加 --force。`,
+    };
+  }
+
+  if (options?.dryRun) {
+    // Simulate projected note sizes without mutating SQLite
+    const simulated = new Map<string, MemoryNoteRecord>();
+    for (const n of allNotes) {
+      simulated.set(`${n.scope}:${n.key}`, n);
+    }
+    for (const d of validDeletes) {
+      simulated.delete(`${d.scope}:${d.key}`);
+    }
+    const now = options?.nowMs ?? Date.now();
+    for (const u of validUpserts) {
+      const prev = simulated.get(`${u.scope}:${u.key}`);
+      simulated.set(`${u.scope}:${u.key}`, {
+        id: prev?.id ?? 'dry-run',
+        scope: u.scope,
+        category: u.category,
+        key: u.key,
+        content: u.content,
+        salience: u.salience,
+        accessCount: (prev?.accessCount ?? 0) + 1,
+        sourceSessionId: prev?.sourceSessionId ?? null,
+        createdAt: prev?.createdAt ?? now,
+        updatedAt: now,
+      });
+    }
+    const simList = Array.from(simulated.values());
+    const simMem = estimateRenderedBudget(
+      simList.filter((n) => n.scope === 'memory').sort((a, b) => b.salience - a.salience),
+      beforeHealth.memoryMaxChars,
+    );
+    const simUser = estimateRenderedBudget(
+      simList.filter((n) => n.scope === 'user').sort((a, b) => b.salience - a.salience),
+      beforeHealth.userMaxChars,
+    );
+    return {
+      botId,
+      dryRun: true,
+      summary: parsed.summary || '预演完成（未修改记忆库）。',
+      beforeCount: allNotes.length,
+      afterCount: simList.length,
+      beforeMemoryChars: beforeHealth.memoryTotalRawChars,
+      afterMemoryChars: simMem.rawChars,
+      beforeUserChars: beforeHealth.userTotalRawChars,
+      afterUserChars: simUser.rawChars,
+      upsertedKeys: validUpserts.map((u) => u.key),
+      deletedKeys: validDeletes,
+      skippedDeletes,
+    };
+  }
+
+  // No-op check
+  if (validUpserts.length === 0 && validDeletes.length === 0) {
+    return {
+      botId,
+      dryRun: false,
+      summary: parsed.summary || '长期记忆已足够紧凑，无需变更。',
+      beforeCount: allNotes.length,
+      afterCount: allNotes.length,
+      beforeMemoryChars: beforeHealth.memoryTotalRawChars,
+      afterMemoryChars: beforeHealth.memoryTotalRawChars,
+      beforeUserChars: beforeHealth.userTotalRawChars,
+      afterUserChars: beforeHealth.userTotalRawChars,
+      upsertedKeys: [],
+      deletedKeys: [],
+      skippedDeletes,
+    };
+  }
+
+  // Persist JSON backup of pre-compaction SQLite notes before applying mutations
+  const paths = getBotPaths(botId, options?.customHome);
+  const snapshotsDir = join(paths.evolutionDir, 'memory-snapshots');
+  ensureDir(snapshotsDir);
+  const tsStamp = new Date(options?.nowMs ?? Date.now()).toISOString().replace(/[:.]/g, '-');
+  const backupPath = join(snapshotsDir, `pre-compact-${tsStamp}.json`);
+  writeTextAtomic(
+    backupPath,
+    JSON.stringify(
+      {
+        botId,
+        createdAt: new Date(options?.nowMs ?? Date.now()).toISOString(),
+        noteCount: allNotes.length,
+        notes: allNotes,
+      },
+      null,
+      2,
+    ),
+  );
+
+  // Pre-compaction Git snapshot
+  const git = new GitVersioner(botId, options?.customHome);
+  git.snapshot('[memory] Pre-compaction snapshot');
+
+  // Apply upserts first, then deletes (strictly scoped)
+  for (const u of validUpserts) {
+    store.upsertMemoryNote({
+      scope: u.scope,
+      category: u.category,
+      key: u.key,
+      content: u.content,
+      salience: u.salience,
+    });
+  }
+  const appliedDeletes: Array<{ scope: 'memory' | 'user'; key: string; reason: string }> = [];
+  for (const d of validDeletes) {
+    if (store.deleteMemoryNote(d.key, d.scope)) {
+      appliedDeletes.push(d);
+    }
+  }
+
+  syncBotMemoryMarkdown(botId, store, {
+    customHome: options?.customHome,
+    commitGit: false,
+  });
+  const gitCommit = git.snapshot(
+    `[memory] Compact memory (${validUpserts.length} merged, ${appliedDeletes.length} pruned)`,
+  );
+
+  const afterHealth = analyzeMemoryHealth(botId, store, {
+    customHome: options?.customHome,
+    nowMs: options?.nowMs,
+  });
+
+  return {
+    botId,
+    dryRun: false,
+    summary: parsed.summary || '已完成长期记忆去重合并与瘦身。',
+    beforeCount: allNotes.length,
+    afterCount: afterHealth.totalCount,
+    beforeMemoryChars: beforeHealth.memoryTotalRawChars,
+    afterMemoryChars: afterHealth.memoryTotalRawChars,
+    beforeUserChars: beforeHealth.userTotalRawChars,
+    afterUserChars: afterHealth.userTotalRawChars,
+    upsertedKeys: validUpserts.map((u) => u.key),
+    deletedKeys: appliedDeletes,
+    skippedDeletes,
+    backupPath,
+    gitCommit,
+  };
+}

@@ -14,6 +14,14 @@ export interface InboundPreflightInput {
   hasParentId?: boolean;
 }
 
+function isMentionFreeGroup(binding: ChannelBinding, chatId: string): boolean {
+  return (
+    binding.type === 'feishu' &&
+    Array.isArray(binding.access.mentionFreeGroups) &&
+    binding.access.mentionFreeGroups.includes(chatId)
+  );
+}
+
 /**
  * Lightweight preflight authorization check before performing expensive inbound REST lookups
  * (merge_forward expansion, Card 2.0 backfill, quote fetch, or media downloads).
@@ -55,7 +63,7 @@ export function evaluateInboundPreflightAccess(
     }
   }
 
-  if (!input.mentionsBot && !input.hasParentId) {
+  if (!input.mentionsBot && !input.hasParentId && !isMentionFreeGroup(binding, input.chatId)) {
     return { allowed: false, reason: 'Group message does not mention or reply to bot' };
   }
 
@@ -99,8 +107,8 @@ export function evaluateChannelAccess(
     }
   }
 
-  // In groups, respond when mentioned or replying directly to bot
-  if (!message.mentionsBot && !message.isReplyToBot) {
+  // In groups, respond when mentioned, replying directly to bot, or in a mention-exempt group
+  if (!message.mentionsBot && !message.isReplyToBot && !isMentionFreeGroup(binding, message.chatId)) {
     return { allowed: false, reason: 'Group message does not mention or reply to bot' };
   }
 

@@ -63,13 +63,19 @@ export interface ProgressEvent {
   isError?: boolean;
 }
 
+export interface StreamFinishMeta {
+  durationMs?: number;
+  toolCallCount?: number;
+  model?: string;
+}
+
 export interface ChannelStreamHandle {
   readonly messageId: string;
   setContent(content: string, opts?: { transient?: boolean; final?: boolean }): Promise<void>;
   pushProgress?(event: ProgressEvent): Promise<void>;
   rotate(): Promise<void>;
   interactionPresented(): void;
-  finish(finalContent: string): Promise<{ providerMessageIds: string[] }>;
+  finish(finalContent: string, meta?: StreamFinishMeta): Promise<{ providerMessageIds: string[] }>;
   abort(reason?: string): Promise<void>;
 }
 

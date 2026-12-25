@@ -40,6 +40,7 @@ export const FeishuChannelBindingSchema = z.object({
       allowedUsers: z.array(z.string()).default([]),
       groupPolicy: z.enum(['mention', 'allowlist', 'disabled']).default('mention'),
       allowedGroups: z.array(z.string()).default([]),
+      mentionFreeGroups: z.array(z.string()).optional(),
     })
     .default({}),
   ux: z
@@ -47,6 +48,10 @@ export const FeishuChannelBindingSchema = z.object({
       enableLiveCot: z.boolean().default(true),
       enableSlashPanelSync: z.boolean().default(true),
       showToolDetails: z.boolean().default(true),
+      showStopButton: z.boolean().optional(),
+      showFooterStats: z.boolean().optional(),
+      completionNotify: z.boolean().optional(),
+      completionNotifyMinSeconds: z.number().int().min(0).max(86400).optional(),
     })
     .default({}),
 });
@@ -197,6 +202,8 @@ export const BotConfigSchema = z.object({
       complexTurnToolThreshold: z.number().int().min(1).default(3),
       consolidationIntervalMinutes: z.number().int().nonnegative().default(0),
       memoryMaxChars: z.number().int().min(1000).default(12000),
+      memoryDecayDays: z.number().int().min(1).max(3650).default(30),
+      memoryAutoCompactThresholdPct: z.number().int().min(50).max(100).default(85),
     })
     .default({}),
   quotaAlert: QuotaAlertConfigSchema.default({}),

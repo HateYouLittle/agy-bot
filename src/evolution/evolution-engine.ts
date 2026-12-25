@@ -12,6 +12,12 @@ import type { CardActionEvent, DeliveryTarget, EvolutionProposalView } from '../
 import type { TurnCompletedHookPayload } from '../semantic/turn-coordinator.js';
 import { ProposalManager } from './proposal-manager.js';
 import {
+  analyzeMemoryHealth,
+  compactBotMemory,
+  formatMemoryCompactionMarkdown,
+  type MemoryCompactionResult,
+} from './memory-consolidator.js';
+import {
   REFLECTION_JSON_SCHEMA,
   ReflectionOutputSchema,
   type ReflectionOutput,
@@ -185,11 +191,59 @@ export class EvolutionEngine {
       const intervalMin = bot.evolution.consolidationIntervalMinutes;
       if (intervalMin > 0) {
         const timer = setInterval(() => {
-          void this.runReflection(bot.id).catch(() => undefined);
+          void (async () => {
+            await this.runReflection(bot.id).catch(() => undefined);
+            const store = this.options.sessionStore.getStore(bot.id);
+            const health = analyzeMemoryHealth(bot.id, store, {
+              customHome: this.options.customHome,
+            });
+            if (health.recommendCompact) {
+              await this.compactMemory(bot.id).catch(() => undefined);
+            }
+          })();
         }, intervalMin * 60_000);
         timer.unref();
         this.timers.push(timer);
       }
+    }
+  }
+
+  async compactMemory(
+    botId: string,
+    opts?: { dryRun?: boolean; force?: boolean; model?: string },
+  ): Promise<{ result: MemoryCompactionResult; markdown: string }> {
+    if (this.inFlight.has(botId)) {
+      throw new Error('该 Bot 已有反思或记忆整理任务正在后台运行中，请稍候。');
+    }
+    this.inFlight.add(botId);
+    try {
+      const store = this.options.sessionStore.getStore(botId);
+      const result = await compactBotMemory(botId, store, {
+        customHome: this.options.customHome,
+        dryRun: opts?.dryRun,
+        force: opts?.force,
+        model: opts?.model,
+        runHeadless: this.options.runHeadless,
+      });
+      if (!result.dryRun && (result.upsertedKeys.length > 0 || result.deletedKeys.length > 0)) {
+        this.options.onEvent?.({
+          type: 'memory_compacted',
+          data: {
+            botId,
+            beforeCount: result.beforeCount,
+            afterCount: result.afterCount,
+            beforeMemoryChars: result.beforeMemoryChars,
+            afterMemoryChars: result.afterMemoryChars,
+            gitCommit: result.gitCommit ?? null,
+          },
+        });
+      }
+      return {
+        result,
+        markdown: formatMemoryCompactionMarkdown(result),
+      };
+    } finally {
+      this.inFlight.delete(botId);
     }
   }
 
@@ -309,7 +363,7 @@ export class EvolutionEngine {
     if (bot.evolution.memoryAutoUpdate) {
       for (const op of output.memory_ops) {
         if (op.op === 'delete') {
-          if (store.deleteMemoryNote(op.key)) memApplied += 1;
+          if (store.deleteMemoryNote(op.key, 'memory')) memApplied += 1;
         } else if (op.content.trim()) {
           store.upsertMemoryNote({
             scope: 'memory',
@@ -323,7 +377,7 @@ export class EvolutionEngine {
       }
       for (const op of output.user_profile_ops) {
         if (op.op === 'delete') {
-          if (store.deleteMemoryNote(op.key)) memApplied += 1;
+          if (store.deleteMemoryNote(op.key, 'user')) memApplied += 1;
         } else if (op.content.trim()) {
           store.upsertMemoryNote({
             scope: 'user',

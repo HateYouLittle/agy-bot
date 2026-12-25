@@ -566,10 +566,14 @@ export class BotSqliteStore {
     );
   }
 
-  deleteMemoryNote(idOrKey: string): boolean {
-    const res = this.db
-      .prepare('DELETE FROM memory_notes WHERE id = ? OR key = ?')
-      .run(idOrKey, idOrKey);
+  deleteMemoryNote(idOrKey: string, scope?: 'memory' | 'user'): boolean {
+    const res = scope
+      ? this.db
+          .prepare('DELETE FROM memory_notes WHERE scope = ? AND (id = ? OR key = ?)')
+          .run(scope, idOrKey, idOrKey)
+      : this.db
+          .prepare('DELETE FROM memory_notes WHERE id = ? OR key = ?')
+          .run(idOrKey, idOrKey);
     return Number(res.changes) > 0;
   }
 

@@ -13,6 +13,7 @@ import {
 } from '../config/schema.js';
 import { loadGlobalConfig, upsertHomeEnvSecret } from '../config/store.js';
 import type { EvolutionEngine } from '../evolution/evolution-engine.js';
+import { analyzeMemoryHealth } from '../evolution/memory-consolidator.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
 import { WebhookHttpError, type WebhookService } from '../hooks/webhook-service.js';
 import type { CronJobType } from '../memory/sqlite-store.js';
@@ -366,7 +367,29 @@ export class ControlPlaneServer {
         const q = (url.searchParams.get('q') ?? '').trim();
         const store = this.options.sessionStore.getStore(botId);
         const notes = q ? store.searchMemoryNotes(q) : store.listMemoryNotes();
-        sendJson(res, 200, { identity, notes });
+        const health = analyzeMemoryHealth(botId, store, { customHome: this.options.customHome });
+        sendJson(res, 200, { identity, notes, health });
+        return;
+      }
+
+      if (sub === 'memory/stats' && method === 'GET') {
+        const store = this.options.sessionStore.getStore(botId);
+        const health = analyzeMemoryHealth(botId, store, { customHome: this.options.customHome });
+        sendJson(res, 200, { health });
+        return;
+      }
+
+      if (sub === 'memory/compact' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const dryRun = Boolean(body.dryRun);
+        const force = Boolean(body.force);
+        const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+        const outcome = await this.options.evolutionEngine.compactMemory(botId, {
+          dryRun,
+          force,
+          model,
+        });
+        sendJson(res, 200, outcome);
         return;
       }
 

@@ -68,6 +68,7 @@ export class AgyBotGateway {
       scheduler: this.scheduler,
       onTurnCompleted: (payload) => this.evolutionEngine.handleTurnCompleted(payload),
       onEvolveRequested: (botId, target) => this.evolutionEngine.runReflection(botId, target),
+      onMemoryCompactRequested: (botId, opts) => this.evolutionEngine.compactMemory(botId, opts),
       onEvolutionCardAction: (adapter, action) =>
         this.evolutionEngine.handleEvolutionCardAction(adapter, action),
     });

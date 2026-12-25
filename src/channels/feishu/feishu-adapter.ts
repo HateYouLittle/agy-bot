@@ -53,6 +53,8 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   readonly type = 'feishu';
   private readonly transport: FeishuTransport;
   private readonly inboxDir: string;
+  private readonly reactionIds = new Map<string, string>();
+  private static readonly MAX_TRACKED_REACTIONS = 512;
 
   constructor(
     botId: string,
@@ -112,6 +114,10 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       target,
       options,
       progress,
+      showStopButton: this.binding.ux.showStopButton ?? true,
+      showFooterStats: this.binding.ux.showFooterStats ?? true,
+      completionNotify: this.binding.ux.completionNotify ?? false,
+      completionNotifyMinSeconds: this.binding.ux.completionNotifyMinSeconds ?? 30,
     });
   }
 
@@ -257,9 +263,29 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   }
 
   async addReaction(messageId: string, emojiType: string): Promise<void> {
-    await this.transport.client.im.v1.messageReaction.create({
+    const resp = await this.transport.client.im.v1.messageReaction.create({
       path: { message_id: messageId },
       data: { reaction_type: { emoji_type: emojiType } },
+    });
+    const reactionId = resp?.data?.reaction_id;
+    if (reactionId) {
+      const key = `${messageId}:${emojiType}`;
+      this.reactionIds.delete(key);
+      this.reactionIds.set(key, reactionId);
+      if (this.reactionIds.size > FeishuChannelAdapter.MAX_TRACKED_REACTIONS) {
+        const oldestKey = this.reactionIds.keys().next().value;
+        if (oldestKey) this.reactionIds.delete(oldestKey);
+      }
+    }
+  }
+
+  async removeReaction(messageId: string, emojiType: string): Promise<void> {
+    const key = `${messageId}:${emojiType}`;
+    const reactionId = this.reactionIds.get(key);
+    if (!reactionId) return;
+    this.reactionIds.delete(key);
+    await this.transport.client.im.v1.messageReaction.delete({
+      path: { message_id: messageId, reaction_id: reactionId },
     });
   }
 
@@ -369,11 +395,12 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       return null;
     }
 
-    // For group messages without an explicit @mention, verify parent sender BEFORE any
-    // merge_forward expansion, Card 2.0 backfill, or media downloads.
+    // For group messages without an explicit @mention (unless the group is mention-exempt),
+    // verify parent sender BEFORE any merge_forward expansion, Card 2.0 backfill, or media downloads.
+    const isMentionFree = Boolean(this.binding.access.mentionFreeGroups?.includes(chatId));
     let prefetchedParentItems: Awaited<ReturnType<typeof this.fetchMessageItems>> | undefined;
     let isReplyToBot = false;
-    if (chatType === 'group' && !parsed.mentionsBot && parentId) {
+    if (chatType === 'group' && !parsed.mentionsBot && !isMentionFree && parentId) {
       try {
         prefetchedParentItems = await this.fetchMessageItems(parentId);
         const parentItem =

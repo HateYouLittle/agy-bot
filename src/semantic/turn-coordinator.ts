@@ -3,6 +3,7 @@ import { BotRegistry } from '../bots/bot-registry.js';
 import { detectSkillNamesFromToolEvent } from '../bots/skill-auditor.js';
 import { ensureIsolatedDirPermissions } from '../bots/workspace-sync.js';
 import { getBotPaths } from '../config/paths.js';
+import type { MemoryCompactionResult } from '../evolution/memory-consolidator.js';
 import type { BroadcastMessageRecord } from '../memory/sqlite-store.js';
 import type { AcpClient } from '../runtime/acp-client.js';
 import type {
@@ -278,6 +279,10 @@ export interface TurnCoordinatorOptions {
   dispatcher?: BusyTurnDispatcher;
   onTurnCompleted?: (payload: TurnCompletedHookPayload) => void;
   onEvolveRequested?: (botId: string, target: DeliveryTarget) => Promise<string>;
+  onMemoryCompactRequested?: (
+    botId: string,
+    opts?: { dryRun?: boolean; force?: boolean },
+  ) => Promise<{ result: MemoryCompactionResult; markdown: string }>;
   onEvolutionCardAction?: (
     adapter: ChannelAdapter,
     action: CardActionEvent,
@@ -310,6 +315,7 @@ export class TurnCoordinator {
       scheduler: options.scheduler,
       onCompactRequested: (botId, target) => this.compactSession(botId, target),
       onEvolveRequested: options.onEvolveRequested,
+      onMemoryCompactRequested: options.onMemoryCompactRequested,
     });
   }
 
@@ -360,6 +366,26 @@ export class TurnCoordinator {
     action: CardActionEvent,
   ): Promise<Record<string, unknown> | void> {
     const kind = String(action.value.kind ?? '');
+
+    if (kind === 'stream_stop') {
+      const target = this.resolveCardActionTarget(adapter, action);
+      const rawChatKey =
+        typeof action.value.chatKey === 'string' ? action.value.chatKey.trim() : '';
+      const validScopedKey =
+        rawChatKey.startsWith(`${adapter.channelId}:`) &&
+        rawChatKey.includes(`:${action.chatId}`)
+          ? rawChatKey
+          : target.chatKey;
+      const active = this.dispatcher.cancelActiveTurn(validScopedKey);
+      if (!active) {
+        return { toast: { type: 'info', content: '当前没有正在运行的任务' } };
+      }
+      const client = this.options.runtimePool.getRunningClient(adapter.botId);
+      if (client && active.sessionId) {
+        void client.cancel(active.sessionId).catch(() => undefined);
+      }
+      return { toast: { type: 'info', content: '🛑 已发送停止信号' } };
+    }
 
     if (kind === 'evolution') {
       if (this.options.onEvolutionCardAction) {
@@ -696,6 +722,7 @@ export class TurnCoordinator {
     message: InboundMessage,
     steerNotes: string[],
   ): Promise<void> {
+    const turnStartedAt = Date.now();
     const botId = adapter.botId;
     const target = message.target;
     const { sessionId } = await this.ensureAcpSession(botId, target);
@@ -882,7 +909,17 @@ export class TurnCoordinator {
       }
 
       const finalResponse = fullText.trim() || '（本轮执行完成，无文本输出）';
-      await stream.finish(finalResponse);
+      const liveOpts = this.commandRouter.getCachedConfigOptions(target.chatKey);
+      const sessInfo = this.options.sessionStore.getSession(botId, target.chatKey);
+      const activeModel =
+        readLiveConfigValue(liveOpts, 'model') ??
+        sessInfo?.model ??
+        new BotRegistry(this.options.customHome).getBot(botId).runtime.defaultModel;
+      await stream.finish(finalResponse, {
+        durationMs: Date.now() - turnStartedAt,
+        toolCallCount: sessionCtx.toolCallCount,
+        model: activeModel,
+      });
 
       // Persist conversation transcript in SQLite FTS5
       const store = this.options.sessionStore.getStore(botId);
@@ -930,6 +967,9 @@ export class TurnCoordinator {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       void client.cancel(sessionId).catch(() => undefined);
+      if (adapter.addReaction && message.messageId) {
+        void adapter.addReaction(message.messageId, 'CrossMark').catch(() => undefined);
+      }
       await stream.abort(msg);
       await adapter.sendText(target, `❌ 执行出错：${msg}`);
     } finally {

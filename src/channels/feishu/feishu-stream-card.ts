@@ -3,28 +3,45 @@ import type {
   ChannelStreamHandle,
   DeliveryTarget,
   ProgressEvent,
+  StreamFinishMeta,
   StreamOptions,
 } from '../../semantic/types.js';
 import type { FeishuProgressReporter } from './feishu-progress.js';
 
 export const STREAM_ELEMENT_ID = 'stream_md';
+export const STOP_BAR_ELEMENT_ID = 'stop_bar';
+export const STOP_BTN_ELEMENT_ID = 'stop_btn';
+export const FOOTER_ELEMENT_ID = 'footer_stats';
 export const MAX_STREAM_CHARS = 28_000;
+export const MAX_STREAM_BYTES = 26_000;
 const CARD_OPERATION_TIMEOUT_MS = 15_000;
+const COMPLETION_NOTIFY_TIMEOUT_MS = 8_000;
 export const ERR_STREAM_TIMEOUT_CLOSED = 200850;
 export const ERR_CARD_STREAMING_CLOSED = 300309;
 export const ERR_SEQUENCE_CONFLICT = 300317;
+export const ERR_RATE_LIMITED = 99991400;
 
-export function extractFeishuErrorInfo(input: unknown): { code?: number; msg: string } {
+export function extractFeishuErrorInfo(input: unknown): {
+  code?: number;
+  httpStatus?: number;
+  msg: string;
+} {
   if (!input || typeof input !== 'object') {
     return { msg: String(input ?? '') };
   }
   const obj = input as Record<string, unknown>;
-  const respData =
+  const response =
     obj.response && typeof obj.response === 'object'
-      ? ((obj.response as Record<string, unknown>).data as Record<string, unknown> | undefined)
+      ? (obj.response as Record<string, unknown>)
+      : undefined;
+  const respData =
+    response?.data && typeof response.data === 'object'
+      ? (response.data as Record<string, unknown>)
       : undefined;
   const rawCode = obj.code ?? respData?.code;
   const code = typeof rawCode === 'number' ? rawCode : Number(rawCode);
+  const rawStatus = obj.status ?? response?.status;
+  const httpStatus = typeof rawStatus === 'number' ? rawStatus : Number(rawStatus);
   const rawMsg =
     (typeof obj.msg === 'string' && obj.msg) ||
     (typeof respData?.msg === 'string' && respData.msg) ||
@@ -32,6 +49,7 @@ export function extractFeishuErrorInfo(input: unknown): { code?: number; msg: st
     '';
   return {
     code: Number.isFinite(code) ? code : undefined,
+    httpStatus: Number.isFinite(httpStatus) ? httpStatus : undefined,
     msg: rawMsg,
   };
 }
@@ -42,31 +60,68 @@ export function isStreamingModeClosedError(input: unknown): boolean {
   return msg.toLowerCase().includes('streaming mode is closed');
 }
 
+export function isTransientCardKitError(input: unknown): boolean {
+  const { code, httpStatus, msg } = extractFeishuErrorInfo(input);
+  if (httpStatus === 429 || (httpStatus !== undefined && httpStatus >= 500 && httpStatus <= 599)) {
+    return true;
+  }
+  if (code === ERR_RATE_LIMITED || code === 99991403 || code === 230020) {
+    return true;
+  }
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests') ||
+    lower.includes('temporarily unavailable')
+  );
+}
+
 function isSequenceConflictError(input: unknown): boolean {
   const { code } = extractFeishuErrorInfo(input);
   return code === ERR_SEQUENCE_CONFLICT;
 }
 
-export function streamTextPrefix(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  let end = maxChars;
-  // Keep UTF-16 surrogate pair intact when boundary lands inside an emoji
-  const before = text.charCodeAt(end - 1);
-  const after = text.charCodeAt(end);
-  if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) {
-    end -= 1;
+/**
+ * Slices text safely within a UTF-8 byte budget (and char budget) without splitting
+ * UTF-16 surrogate pairs — critical for CJK replies against Feishu CardKit's ~30 KB JSON limit.
+ */
+export function streamTextPrefix(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  if (maxBytes <= 0) return '';
+
+  // Binary search the largest UTF-16 code-unit index whose UTF-8 byte length fits maxBytes
+  let low = 0;
+  let high = Math.min(text.length, maxBytes);
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  let end = low;
+  if (end > 0 && end < text.length) {
+    const before = text.charCodeAt(end - 1);
+    const after = text.charCodeAt(end);
+    if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) {
+      end -= 1;
+    }
   }
   return text.slice(0, end);
 }
 
-export function splitStreamContent(text: string, maxChars = MAX_STREAM_CHARS): string[] {
+export function splitStreamContent(text: string, maxBytes = MAX_STREAM_BYTES): string[] {
   if (!text) return ['…'];
   const chunks: string[] = [];
   let remaining = text;
-  while (remaining.length > maxChars) {
-    const prefix = streamTextPrefix(remaining, maxChars);
+  while (Buffer.byteLength(remaining, 'utf8') > maxBytes) {
+    const prefix = streamTextPrefix(remaining, maxBytes);
     let end = prefix.lastIndexOf('\n') + 1;
-    if (end < maxChars * 0.6) end = prefix.length;
+    if (end < prefix.length * 0.6) end = prefix.length;
+    if (end <= 0) end = Math.max(1, prefix.length);
     chunks.push(remaining.slice(0, end));
     remaining = remaining.slice(end);
   }
@@ -75,9 +130,37 @@ export function splitStreamContent(text: string, maxChars = MAX_STREAM_CHARS): s
 }
 
 export function streamPreview(text: string): string {
-  if (text.length <= MAX_STREAM_CHARS) return text;
+  if (Buffer.byteLength(text, 'utf8') <= MAX_STREAM_BYTES) return text;
   const notice = '\n\n内容较长，生成完成后将分段发送完整回答。';
-  return streamTextPrefix(text, MAX_STREAM_CHARS - notice.length) + notice;
+  const budget = MAX_STREAM_BYTES - Buffer.byteLength(notice, 'utf8');
+  return streamTextPrefix(text, budget) + notice;
+}
+
+export function formatTurnDuration(durationMs: number): string {
+  const safeMs = Math.max(0, Math.round(durationMs));
+  if (safeMs < 1000) return `${safeMs}ms`;
+  const totalSec = safeMs / 1000;
+  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = Math.round(totalSec % 60);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+export function formatRuntimeFooter(meta?: StreamFinishMeta): string | null {
+  if (!meta) return null;
+  const parts: string[] = [];
+  if (typeof meta.durationMs === 'number' && Number.isFinite(meta.durationMs) && meta.durationMs > 0) {
+    parts.push(`⏱ ${formatTurnDuration(meta.durationMs)}`);
+  }
+  if (typeof meta.toolCallCount === 'number' && meta.toolCallCount > 0) {
+    parts.push(`🔧 ${meta.toolCallCount} 次工具`);
+  }
+  if (meta.model && meta.model.trim()) {
+    parts.push(`🤖 ${meta.model.trim()}`);
+  }
+  if (parts.length === 0) return null;
+  // Feishu Card 2.0 markdown treats `<digit` as an HTML tag; sanitize defensively.
+  return parts.join(' · ').replace(/<(?=\d)/g, '≤');
 }
 
 export function summaryOf(text: string): string {
@@ -95,10 +178,60 @@ export function summaryOf(text: string): string {
   return clean.length > 60 ? `${clean.slice(0, 57)}…` : clean;
 }
 
-function buildStreamingCardJson(initialText: string) {
+function buildStopButtonBar(target: DeliveryTarget) {
+  return {
+    tag: 'column_set',
+    element_id: STOP_BAR_ELEMENT_ID,
+    horizontal_spacing: '8px',
+    columns: [
+      {
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        horizontal_align: 'right',
+        vertical_align: 'center',
+        elements: [
+          {
+            tag: 'button',
+            element_id: STOP_BTN_ELEMENT_ID,
+            text: { tag: 'plain_text', content: '■ 停止' },
+            type: 'default',
+            size: 'tiny',
+            behaviors: [
+              {
+                type: 'callback',
+                value: {
+                  kind: 'stream_stop',
+                  chatKey: target.chatKey,
+                  chatId: target.chatId,
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function buildStreamingCardJson(
+  initialText: string,
+  opts?: { showStopButton?: boolean; target?: DeliveryTarget },
+) {
+  const elements: unknown[] = [
+    {
+      tag: 'markdown',
+      element_id: STREAM_ELEMENT_ID,
+      content: initialText,
+    },
+  ];
+  if (opts?.showStopButton && opts.target?.chatKey) {
+    elements.push(buildStopButtonBar(opts.target));
+  }
   return {
     schema: '2.0',
     config: {
+      width_mode: 'fill',
       update_multi: true,
       streaming_mode: true,
       summary: { content: summaryOf(initialText) || '正在生成…' },
@@ -109,13 +242,7 @@ function buildStreamingCardJson(initialText: string) {
       },
     },
     body: {
-      elements: [
-        {
-          tag: 'markdown',
-          element_id: STREAM_ELEMENT_ID,
-          content: initialText,
-        },
-      ],
+      elements,
     },
   };
 }
@@ -168,6 +295,7 @@ interface CardInstance {
   content: string;
   sequence: number;
   streamingClosedByServer: boolean;
+  hasStopButton: boolean;
 }
 
 export interface FeishuStreamDeps {
@@ -176,6 +304,11 @@ export interface FeishuStreamDeps {
   options?: StreamOptions;
   progress?: FeishuProgressReporter;
   minUpdateIntervalMs?: number;
+  showStopButton?: boolean;
+  showFooterStats?: boolean;
+  completionNotify?: boolean;
+  completionNotifyMinSeconds?: number;
+  transientRetryBaseDelayMs?: number;
 }
 
 export class FeishuStreamSession implements ChannelStreamHandle {
@@ -185,6 +318,12 @@ export class FeishuStreamSession implements ChannelStreamHandle {
   private readonly initialText: string;
   private readonly progress?: FeishuProgressReporter;
   private readonly minUpdateIntervalMs: number;
+  private readonly showStopButton: boolean;
+  private readonly showFooterStats: boolean;
+  private readonly completionNotify: boolean;
+  private readonly completionNotifyMinSeconds: number;
+  private readonly transientRetryBaseDelayMs: number;
+  private readonly startedAt = Date.now();
   private readonly cards: CardInstance[] = [];
   private activeCard: CardInstance | null = null;
   private rotating = false;
@@ -206,6 +345,11 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     this.signal = deps.options?.signal;
     this.progress = deps.progress;
     this.minUpdateIntervalMs = deps.minUpdateIntervalMs ?? 180;
+    this.showStopButton = deps.showStopButton ?? true;
+    this.showFooterStats = deps.showFooterStats ?? true;
+    this.completionNotify = deps.completionNotify ?? false;
+    this.completionNotifyMinSeconds = deps.completionNotifyMinSeconds ?? 30;
+    this.transientRetryBaseDelayMs = deps.transientRetryBaseDelayMs ?? 250;
     this.initialText = initialText;
     this.lastContent = initialText;
     this.activeView = initialText;
@@ -217,6 +361,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
 
   static async create(deps: FeishuStreamDeps): Promise<FeishuStreamSession> {
     const initialText = deps.options?.initialText?.trim() || '已连接 Antigravity，正在思考…';
+    const showStopButton = deps.showStopButton ?? true;
     // When native live CoT is enabled, defer creating the answer card until non-transient
     // answer text or finish() arrives so `message_cot` sits above the final reply in chat
     // and Feishu's chat list preview shows the final reply instead of "任务已完成".
@@ -227,6 +372,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
           deps.target,
           streamPreview(initialText),
           deps.options?.signal,
+          showStopButton,
         );
     return new FeishuStreamSession(deps, firstCard, initialText);
   }
@@ -254,12 +400,15 @@ export class FeishuStreamSession implements ChannelStreamHandle {
 
   private shownPrefixOf(text: string): string {
     const notice = '\n\n内容较长，生成完成后将分段发送完整回答。';
-    return text.length <= MAX_STREAM_CHARS
+    return Buffer.byteLength(text, 'utf8') <= MAX_STREAM_BYTES
       ? text
-      : streamTextPrefix(text, MAX_STREAM_CHARS - notice.length);
+      : streamTextPrefix(text, MAX_STREAM_BYTES - Buffer.byteLength(notice, 'utf8'));
   }
 
-  private async ensureActiveCard(initialContent?: string): Promise<CardInstance> {
+  private async ensureActiveCard(
+    initialContent?: string,
+    includeStopButton = this.showStopButton,
+  ): Promise<CardInstance> {
     if (this.activeCard && !this.rotating) return this.activeCard;
     const cardInitial = streamPreview(initialContent ?? this.initialText);
     const card = await FeishuStreamSession.createCard(
@@ -267,6 +416,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
       this.target,
       cardInitial,
       this.signal,
+      includeStopButton,
     );
     this.activeCard = card;
     this.activeView = initialContent ?? this.initialText;
@@ -396,11 +546,14 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     this.awaitingPresentation = false;
   }
 
-  async finish(finalContent: string): Promise<{ providerMessageIds: string[] }> {
+  async finish(
+    finalContent: string,
+    meta?: StreamFinishMeta,
+  ): Promise<{ providerMessageIds: string[] }> {
     this.clearFlushTimer();
     this.pendingSnapshot = null;
     await this.progress?.finish('completed');
-    return await this.enqueue(async () => {
+    const result = await this.enqueue(async () => {
       this.finished = true;
       this.awaitingPresentation = false;
       this.lastContent = finalContent || this.lastContent;
@@ -408,12 +561,15 @@ export class FeishuStreamSession implements ChannelStreamHandle {
 
       const finalView = this.applyFrozenDedup(this.lastContent) || this.lastContent;
       const chunks = splitStreamContent(finalView);
+      const footerText = this.showFooterStats ? formatRuntimeFooter(meta) : null;
+
       for (let i = 0; i < chunks.length; i += 1) {
         const chunk = chunks[i];
+        const isLastChunk = i === chunks.length - 1;
         let card: CardInstance;
         if (i === 0) {
           const isNewCard = !this.activeCard || this.rotating;
-          card = await this.ensureActiveCard(chunk);
+          card = await this.ensureActiveCard(chunk, false);
           if (!isNewCard) {
             await this.updateCardContent(card, chunk);
           }
@@ -423,16 +579,26 @@ export class FeishuStreamSession implements ChannelStreamHandle {
             this.target,
             chunk,
             this.signal,
+            false,
           );
           this.cards.push(card);
           await this.updateCardContent(card, chunk);
         }
-        await this.finishCard(card);
+        await this.finishCard(card, isLastChunk ? footerText : null);
       }
       return {
         providerMessageIds: this.cards.map((c) => c.messageId),
       };
     });
+
+    if (this.completionNotify) {
+      const elapsedMs = meta?.durationMs ?? Date.now() - this.startedAt;
+      if (elapsedMs >= this.completionNotifyMinSeconds * 1000) {
+        await this.sendCompletionNotify(elapsedMs);
+      }
+    }
+
+    return result;
   }
 
   async abort(reason?: string): Promise<void> {
@@ -448,7 +614,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
             : `${this.activeView}\n\n`;
         const abortText = `${prefix}⚠️ 任务已中止：${reason || '已取消'}`;
         const isNewCard = !this.activeCard || this.rotating;
-        const card = await this.ensureActiveCard(abortText);
+        const card = await this.ensureActiveCard(abortText, false);
         if (!isNewCard) {
           await this.updateCardContent(card, abortText);
         }
@@ -459,29 +625,45 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     });
   }
 
+  private async delayMs(ms: number): Promise<void> {
+    if (ms <= 0) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, ms));
+  }
+
   private async callCardKitWithSequenceRetry<T extends { code?: number; msg?: string }>(
     card: CardInstance,
     op: string,
     fn: (seq: number) => Promise<T>,
   ): Promise<T> {
-    let attempt = 0;
+    let seqRetries = 0;
+    let transientRetries = 0;
     while (true) {
       const seq = ++card.sequence;
       try {
         const resp = await withTimeout(fn(seq), CARD_OPERATION_TIMEOUT_MS, op, this.signal);
         if (resp?.code && resp.code !== 0) {
-          if (attempt === 0 && isSequenceConflictError(resp)) {
+          if (seqRetries === 0 && isSequenceConflictError(resp)) {
             card.sequence += 10;
-            attempt += 1;
+            seqRetries += 1;
+            continue;
+          }
+          if (transientRetries < 2 && isTransientCardKitError(resp)) {
+            transientRetries += 1;
+            await this.delayMs(this.transientRetryBaseDelayMs * transientRetries);
             continue;
           }
           return resp;
         }
         return resp;
       } catch (err) {
-        if (attempt === 0 && isSequenceConflictError(err)) {
+        if (seqRetries === 0 && isSequenceConflictError(err)) {
           card.sequence += 10;
-          attempt += 1;
+          seqRetries += 1;
+          continue;
+        }
+        if (transientRetries < 2 && isTransientCardKitError(err)) {
+          transientRetries += 1;
+          await this.delayMs(this.transientRetryBaseDelayMs * transientRetries);
           continue;
         }
         throw err;
@@ -588,7 +770,91 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     await this.patchCardElementContent(card, content);
   }
 
-  private async finishCard(card: CardInstance): Promise<void> {
+  private async removeStopButton(card: CardInstance): Promise<void> {
+    if (!card.hasStopButton) return;
+    const delFn = this.client.cardkit?.v1?.cardElement?.delete;
+    if (typeof delFn !== 'function') {
+      card.hasStopButton = false;
+      return;
+    }
+    try {
+      await this.callCardKitWithSequenceRetry(card, 'cardElement.delete(stop)', (seq) =>
+        delFn.call(this.client.cardkit.v1.cardElement, {
+          path: { card_id: card.cardId, element_id: STOP_BAR_ELEMENT_ID },
+          data: {
+            sequence: seq,
+            uuid: `del_stop_${card.cardId}_${seq}`,
+          },
+        }),
+      );
+    } catch {
+      // Non-fatal: removing the stop bar must never break card finalization
+    } finally {
+      card.hasStopButton = false;
+    }
+  }
+
+  private async appendFooterStats(card: CardInstance, footerText: string): Promise<void> {
+    const createFn = this.client.cardkit?.v1?.cardElement?.create;
+    if (typeof createFn !== 'function') return;
+    try {
+      await this.callCardKitWithSequenceRetry(card, 'cardElement.create(footer)', (seq) =>
+        createFn.call(this.client.cardkit.v1.cardElement, {
+          path: { card_id: card.cardId },
+          data: {
+            type: 'insert_after',
+            target_element_id: STREAM_ELEMENT_ID,
+            elements: JSON.stringify([
+              {
+                tag: 'markdown',
+                element_id: FOOTER_ELEMENT_ID,
+                content: `<font color='grey'>${footerText}</font>`,
+              },
+            ]),
+            sequence: seq,
+            uuid: `footer_${card.cardId}_${seq}`,
+          },
+        }),
+      );
+    } catch {
+      // Non-fatal: footer stats are decorative
+    }
+  }
+
+  private async sendCompletionNotify(elapsedMs: number): Promise<void> {
+    const text = `✅ 回复已完成（耗时 ${formatTurnDuration(elapsedMs)}）`;
+    try {
+      await withTimeout(
+        this.target.replyToMessageId
+          ? this.client.im.v1.message.reply({
+              path: { message_id: this.target.replyToMessageId },
+              data: {
+                msg_type: 'text',
+                content: JSON.stringify({ text }),
+                ...(this.target.replyInThread ? { reply_in_thread: true } : {}),
+              },
+            })
+          : this.client.im.v1.message.create({
+              params: { receive_id_type: 'chat_id' },
+              data: {
+                receive_id: this.target.chatId,
+                msg_type: 'text',
+                content: JSON.stringify({ text }),
+              },
+            }),
+        COMPLETION_NOTIFY_TIMEOUT_MS,
+        'completionNotify',
+      );
+    } catch {
+      // Non-fatal: completion push must never fail the turn
+    }
+  }
+
+  private async finishCard(card: CardInstance, footerText?: string | null): Promise<void> {
+    await this.removeStopButton(card);
+    if (footerText) {
+      await this.appendFooterStats(card, footerText);
+    }
     const configPayload = card.streamingClosedByServer
       ? { summary: { content: summaryOf(card.content) } }
       : {
@@ -627,12 +893,19 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     target: DeliveryTarget,
     initialContent: string,
     signal?: AbortSignal,
+    showStopButton = true,
   ): Promise<CardInstance> {
+    const includeStop = Boolean(showStopButton && target.chatKey);
     const createResp = await withTimeout(
       client.cardkit.v1.card.create({
         data: {
           type: 'card_json',
-          data: JSON.stringify(buildStreamingCardJson(initialContent)),
+          data: JSON.stringify(
+            buildStreamingCardJson(initialContent, {
+              showStopButton: includeStop,
+              target,
+            }),
+          ),
         },
       }),
       CARD_OPERATION_TIMEOUT_MS,
@@ -674,6 +947,13 @@ export class FeishuStreamSession implements ChannelStreamHandle {
       throw new Error('Feishu card.send returned no message_id');
     }
 
-    return { cardId, messageId, content: initialContent, sequence: 0, streamingClosedByServer: false };
+    return {
+      cardId,
+      messageId,
+      content: initialContent,
+      sequence: 0,
+      streamingClosedByServer: false,
+      hasStopButton: includeStop,
+    };
   }
 }

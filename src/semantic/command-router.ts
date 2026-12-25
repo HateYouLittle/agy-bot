@@ -5,6 +5,11 @@ import { auditBotSkills, formatSkillAuditMarkdown } from '../bots/skill-auditor.
 import { getBotPaths } from '../config/paths.js';
 import type { BotConfig, QuotaAlertConfig } from '../config/schema.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
+import {
+  analyzeMemoryHealth,
+  formatMemoryHealthMarkdown,
+  type MemoryCompactionResult,
+} from '../evolution/memory-consolidator.js';
 import type { CronJobType, EvolutionProposalRecord } from '../memory/sqlite-store.js';
 import type { AcpConfigOption } from '../runtime/acp-protocol.js';
 import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
@@ -33,6 +38,10 @@ export interface CommandDependencies {
   scheduler?: SchedulerService;
   onCompactRequested?: (botId: string, target: DeliveryTarget) => Promise<void>;
   onEvolveRequested?: (botId: string, target: DeliveryTarget) => Promise<string>;
+  onMemoryCompactRequested?: (
+    botId: string,
+    opts?: { dryRun?: boolean; force?: boolean },
+  ) => Promise<{ result: MemoryCompactionResult; markdown: string }>;
   fetchUsage?: (botId: string) => Promise<AgyUsageResult>;
 }
 
@@ -447,13 +456,57 @@ export class CommandRouter {
 
       case 'memory': {
         const store = this.deps.sessionStore.getStore(botId);
-        const notes = parsed.args
-          ? store.searchMemoryNotes(parsed.args, 10)
+        const trimmedArgs = parsed.args.trim();
+        const lowerArgs = trimmedArgs.toLowerCase();
+
+        if (lowerArgs === 'stats' || lowerArgs === 'health') {
+          const report = analyzeMemoryHealth(botId, store, { customHome: this.deps.customHome });
+          await adapter.sendStatusCard(
+            target,
+            `🧠 长期记忆健康度 · ${report.botName}`,
+            formatMemoryHealthMarkdown(report),
+          );
+          return true;
+        }
+
+        if (lowerArgs === 'compact' || lowerArgs.startsWith('compact ')) {
+          if (!this.deps.onMemoryCompactRequested) {
+            await adapter.sendText(target, 'ℹ️ 当前未启用记忆整理引擎。');
+            return true;
+          }
+          const tokens = lowerArgs.split(/\s+/).slice(1);
+          const dryRun = tokens.includes('--dry-run') || tokens.includes('dry-run');
+          const force = tokens.includes('--force') || tokens.includes('force');
+          await adapter.sendText(
+            target,
+            dryRun
+              ? '🧠 正在预演长期记忆去重合并（Dry-Run，不会修改数据）…'
+              : '🧠 正在执行长期记忆去重合并与瘦身，请稍候…',
+          );
+          try {
+            const { markdown } = await this.deps.onMemoryCompactRequested(botId, {
+              dryRun,
+              force,
+            });
+            await adapter.sendStatusCard(
+              target,
+              dryRun ? '长期记忆整理预演' : '长期记忆整理完成',
+              markdown,
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            await adapter.sendText(target, `❌ 记忆整理失败：${msg}`);
+          }
+          return true;
+        }
+
+        const notes = trimmedArgs
+          ? store.searchMemoryNotes(trimmedArgs, 10)
           : store.listMemoryNotes().slice(0, 12);
         if (notes.length === 0) {
           await adapter.sendText(
             target,
-            parsed.args ? `未找到匹配「${parsed.args}」的记忆条目。` : '当前 Bot 尚无长期记忆条目。',
+            trimmedArgs ? `未找到匹配「${trimmedArgs}」的记忆条目。` : '当前 Bot 尚无长期记忆条目。',
           );
           return true;
         }
@@ -463,10 +516,13 @@ export class CommandRouter {
               `- **[${n.scope}/${n.category}] ${n.key}** (权重 ${n.salience.toFixed(2)}): ${n.content}`,
           )
           .join('\n');
+        const footer = trimmedArgs
+          ? ''
+          : '\n\n_提示：发送 `/memory stats` 查看容量健康度，`/memory compact [--dry-run]` 执行去重合并与瘦身。_';
         await adapter.sendStatusCard(
           target,
-          parsed.args ? `记忆检索：${parsed.args}` : `长期记忆概览（共 ${notes.length} 条）`,
-          lines,
+          trimmedArgs ? `记忆检索：${trimmedArgs}` : `长期记忆概览（共 ${notes.length} 条）`,
+          `${lines}${footer}`,
         );
         return true;
       }
@@ -660,7 +716,7 @@ export class CommandRouter {
                 '- `/model [名称或序号]` / `/effort [等级]` / `/permission [模式]`',
                 '- `/approval [smart|turbo|strict]`（快捷 `/turbo`、`/smart`）',
                 '- `/steer <指令>`：运行中补充纠偏',
-                '- `/memory [关键词]` / `/skills [audit]` / `/evo [list|show|approve|reject]`',
+                '- `/memory [关键词|stats|compact]` / `/skills [audit]` / `/evo [list|show|approve|reject]`',
                 '- `/cron [list|add|run|pause|del]` / `/quota [status|on|off|set]`',
                 '- `/history [N]` / `/compact` / `/rollback [序号|SHA]`',
               ].join('\n')
@@ -683,7 +739,7 @@ export class CommandRouter {
                 '- `/usage`（短别名 `/u`）：查看当前 Antigravity 订阅额度与刷新时间',
                 '',
                 '**Hermes 记忆与自进化**',
-                '- `/memory [关键词]`：查看或检索当前 Bot 专属长期记忆',
+                '- `/memory [关键词|stats|compact [--dry-run]]`：检索长期记忆、查看容量健康度或执行去重合并瘦身',
                 '- `/skills [audit]`：查看 Bot 技能调用统计或执行只读健康体检',
                 '- `/evolve`：手动触发一次后台反思与技能/记忆提炼',
                 '- `/evo [list|show|approve|reject]`：查看、审阅、批准或拒绝待审的自进化提案',
