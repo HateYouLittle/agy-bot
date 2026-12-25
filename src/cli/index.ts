@@ -8,6 +8,12 @@ import { detectAgyBinary, getBotPaths, getHomePaths } from '../config/paths.js';
 import { resolveSecretValue, WebhookEndpointSchema } from '../config/schema.js';
 import { initHomeStorage, loadGlobalConfig, upsertHomeEnvSecret } from '../config/store.js';
 import { EvolutionEngine } from '../evolution/evolution-engine.js';
+import {
+  analyzeMemoryHealth,
+  compactBotMemory,
+  formatMemoryCompactionMarkdown,
+  formatMemoryHealthMarkdown,
+} from '../evolution/memory-consolidator.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
 import { AgyBotGateway } from '../gateway/daemon.js';
 import { BotSqliteStore, type CronJobType } from '../memory/sqlite-store.js';
@@ -35,7 +41,7 @@ export function buildCli(): Command {
   program
     .name('agy-bot')
     .description('Multi-bot, multi-channel, self-evolving IM agent platform built on agy CLI')
-    .version('0.1.0')
+    .version('0.2.0')
     .option('--home <dir>', 'Override AGY_BOT_HOME directory');
 
   const homeOf = () => program.opts<{ home?: string }>().home;
@@ -184,7 +190,16 @@ export function buildCli(): Command {
     .option('--governance <mode>', 'Skill evolution governance (approval|auto|manual)')
     .option('--evo-lang <lang>', 'Preferred language for evolution proposals & memory (auto|zh-CN|en|...)')
     .option('--evo-model <model>', 'Model ID for background evolution reflection (auto|<modelId>)')
+    .option('--consolidation-interval <minutes>', 'Periodic background reflection & memory consolidation interval in minutes (0 disables)')
     .action((id: string, opts) => {
+      let consolidationIntervalMinutes: number | undefined;
+      if (opts.consolidationInterval !== undefined) {
+        const parsed = Number(opts.consolidationInterval);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          throw new Error('--consolidation-interval must be a non-negative integer');
+        }
+        consolidationIntervalMinutes = parsed;
+      }
       const updated = new BotRegistry(homeOf()).updateBot(id, (bot) => ({
         ...bot,
         runtime: {
@@ -199,6 +214,7 @@ export function buildCli(): Command {
           ...(opts.governance !== undefined ? { skillGovernance: opts.governance } : {}),
           ...(opts.evoLang !== undefined ? { language: opts.evoLang } : {}),
           ...(opts.evoModel !== undefined ? { reflectionModel: opts.evoModel } : {}),
+          ...(consolidationIntervalMinutes !== undefined ? { consolidationIntervalMinutes } : {}),
         },
       }));
       console.log(`Updated defaults for "${id}":`, JSON.stringify({
@@ -833,6 +849,54 @@ export function buildCli(): Command {
       }
       if (!report.ok) {
         process.exitCode = 1;
+      }
+    });
+
+  const memoryCmd = program
+    .command('memory')
+    .description('Inspect and compact a bot’s long-term SQLite/Markdown memory store');
+
+  memoryCmd
+    .command('stats <botId>')
+    .description('Show memory capacity utilization, omitted notes, and stale decay candidates')
+    .option('--json', 'Output JSON report', false)
+    .action((botId: string, opts) => {
+      const store = BotSqliteStore.forBot(botId, homeOf());
+      try {
+        const report = analyzeMemoryHealth(botId, store, { customHome: homeOf() });
+        if (opts.json) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(formatMemoryHealthMarkdown(report));
+        }
+      } finally {
+        store.close();
+      }
+    });
+
+  memoryCmd
+    .command('compact <botId>')
+    .description('Deduplicate, merge overlapping notes, and prune obsolete entries with Git backup')
+    .option('--dry-run', 'Preview proposed merges/deletions without modifying storage', false)
+    .option('--force', 'Bypass the 65% net-drop safety guardrail', false)
+    .option('--model <model>', 'Override model used for memory consolidation')
+    .option('--json', 'Output structured JSON result', false)
+    .action(async (botId: string, opts) => {
+      const store = BotSqliteStore.forBot(botId, homeOf());
+      try {
+        const res = await compactBotMemory(botId, store, {
+          customHome: homeOf(),
+          dryRun: Boolean(opts.dryRun),
+          force: Boolean(opts.force),
+          model: opts.model,
+        });
+        if (opts.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(formatMemoryCompactionMarkdown(res));
+        }
+      } finally {
+        store.close();
       }
     });
 

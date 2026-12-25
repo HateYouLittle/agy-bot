@@ -6,8 +6,9 @@
 
 Native `agy acp` · Isolated Multi-Bot Workspaces · Feishu Card 2.0 + Live CoT · Weixin & Telegram Long-Polling · Local Web Console · External Webhooks · Shared-Brain `acp-proxy` · Hermes-Style Memory & Self-Evolution · Native Cron & Quota Alerts
 
-**English** | [简体中文](./README.zh-CN.md) | [Deployment Guide](./docs/DEPLOYMENT.md) | [Security & Permissions](./docs/SECURITY_AND_PERMISSIONS.md) | [Contributing](./CONTRIBUTING.md)
+**English** | [简体中文](./README.zh-CN.md) | [Changelog](./CHANGELOG.md) | [Deployment Guide](./docs/DEPLOYMENT.md) | [Security & Permissions](./docs/SECURITY_AND_PERMISSIONS.md) | [Contributing](./CONTRIBUTING.md)
 
+[![Release](https://img.shields.io/github/v/release/HateYouLittle/agy-bot)](https://github.com/HateYouLittle/agy-bot/releases)
 [![CI](https://github.com/HateYouLittle/agy-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/HateYouLittle/agy-bot/actions/workflows/ci.yml)
 [![Node.js >=22.13](https://img.shields.io/badge/node.js-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-ESM-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
@@ -50,16 +51,17 @@ Native `agy acp` · Isolated Multi-Bot Workspaces · Feishu Card 2.0 + Live CoT 
   - Every bot gets an isolated home (`~/.agy-bot/bots/<bot-id>/`) with its own `SOUL.md`, `USER.md`, `MEMORY.md`, SQLite + FTS5 `state.db`, `.agents/skills/`, `.agents/rules/`, and `workspace/`.
   - Shields host `~/.gemini/config/` by default (`shieldHostGeminiConfig: true`) while allowing explicit whitelisted mounting from `~/.agy-bot/shared/`.
 - **Deep Native IM Experience (No Public IP / Reverse Proxy Required)**
-  - **Feishu / Lark**: Outbound WebSocket long-connection (`@larksuiteoapi/node-sdk`), Card Schema 2.0 streaming cards with **in-place recovery on `300309 streaming mode is closed` (>10 min long turns)**, native `message_cot` live thinking/tool progress, interactive approval/question/menu/usage/cron/quota cards, `/` slash panel sync, Card 2.0 backfill, `merge_forward` expansion, and preflight authorization before any REST/media fetch.
-  - **Weixin (iLink ClawBot)**: Zero-dependency long-polling adapter, terminal QR onboarding (`agy-bot bot channel add-weixin`), owner allowlist, typing keepalive, smart chunking + `/more` pagination, and encrypted CDN media support.
+  - **Feishu / Lark**: Outbound WebSocket long-connection (`@larksuiteoapi/node-sdk`), Card Schema 2.0 streaming cards with **UTF-8 byte-safe 26 KB chunking**, **in-card `■ 停止` button**, **runtime footer stats (`⏱ / 🔧 / 🤖`)**, **transient 5xx/429 retry**, **in-place recovery on `300309 streaming mode is closed` (>10 min long turns)**, optional **post-card completion push (`completionNotify`)**, **per-group `@mention` exemption (`mentionFreeGroups`)**, clean `THINKING` / `CrossMark` reaction lifecycle, native `message_cot` live thinking/tool progress, interactive approval/question/menu/usage/cron/quota cards, `/` slash panel sync, Card 2.0 backfill, `merge_forward` expansion, and preflight authorization before any REST/media fetch.
+  - **Weixin (iLink ClawBot)**: Zero-dependency long-polling adapter, terminal QR onboarding (`agy-bot bot channel add-weixin`), owner allowlist, **native Markdown & horizontal-scroll table rendering** (`/wx mode native|plain`, `/wx table auto|native|card`) with bare-underscore italic protection, native table views for `/u` & `/m`, mobile short commands (`/m`, `/u`, `/s`, `/n`, `/x`, `/wx`, `继续`), atomic multi-bubble splitting, typing keepalive, encrypted CDN image/file/video bidirectional media, raw `voice_item` audio download, and quoted message media extraction.
   - **Telegram (Bot API)**: Zero-dependency long-polling adapter (`agy-bot bot channel add-telegram`), preflight authorization before `getFile` media download, streaming edit-in-place with typing indicator, 64-byte-safe inline keyboards (approvals, menus, usage, cron, quota, proposals), and native multipart photo/document upload.
 - **Built-in Local Web Console, Webhooks & Shared-Brain `acp-proxy`**
   - **Web Console (`http://127.0.0.1:18790/`)**: Zero-bundler single-file dashboard mounted on the Control Plane with live SSE event feed, multi-pool quota bars, `SOUL.md`/`USER.md`/`MEMORY.md` editor (auto Git snapshots), Cron/Quota manager, Evolution approval & Git rollback, and Webhook manager.
   - **External Webhooks (`POST /api/v1/hooks/:botId/:hookId`)**: Per-hook secret (`Bearer` / `X-Webhook-Secret`) and GitHub HMAC-SHA256 (`X-Hub-Signature-256`) verification, template rendering, optional AI summarization with `[NO_ALERT]` suppression, and automatic IM card delivery (supports direct reply continuation).
   - **Shared-Brain Stdio ACP Proxy (`agy-bot acp-proxy <botId>`)**: Exposes a bot's isolated workspace, `SOUL.md`/`USER.md`/`MEMORY.md`, skills, and `hermes-memory` MCP over standard stdio ACP so desktop/IDE ACP clients share the exact same brain with your IM bots.
-- **Hermes-Style Long-Term Memory, Self-Evolution & Skill Telemetry**
+- **Hermes-Style Long-Term Memory, Governance, Self-Evolution & Skill Telemetry**
   - Online `hermes-memory` stdio MCP server per bot (`memory_*`, `session_search`, `skill_list`, `skill_propose_*`, `rule_propose_update`, `artifact_send`).
-  - Configurable offline reflection (`evolution.reflectionModel`, adaptive output language), approval-first skill/rule proposals with Git snapshots & `/rollback`.
+  - **Memory Governance (`/memory stats` & `/memory compact [--dry-run]`)**: Capacity utilization & truncation diagnostics, stale-note decay tracking, LLM-backed deduplication/conflict merging with scope-isolated deletion, 65% net-drop safety guardrail, pre-compaction JSON backups + Git snapshots, and optional background auto-consolidation.
+  - Configurable offline reflection (`evolution.reflectionModel`, adaptive output language), three-layer anti-duplication, approval-first skill/rule proposals with Git snapshots & `/rollback`.
   - Automatic **skill usage telemetry** + read-only `/skills audit` (`agy-bot skills audit <botId>`) to catch missing frontmatter, shadowed/broken mounts, oversized skills, and stale skills.
 - **Native Cron Scheduler & Proactive Quota Alerts (Zero Extra Dependencies)**
   - Timezone-aware 5-field Cron scheduler (`prompt`, `text`, and `usage_report` jobs), lightweight shell **`--preflight`** gating (zero tokens spent when condition isn't met), **`[NO_ALERT]`** silent suppression, delivery retries, and **direct reply to cron/quota cards** to continue the conversation with full broadcast context.
@@ -135,7 +137,8 @@ agy-bot service install  # Install & start systemd (Linux) or launchd (macOS) ba
 | `/usage` | Show Antigravity quota dashboard card with in-place refresh |
 | `/cron [list\|add\|run\|pause\|resume\|del\|logs]` | Manage scheduled jobs (`--type=prompt\|text\|usage`, `--model`, `--preflight`, `--silent`, `--tz`) |
 | `/quota [status\|on\|off\|check\|set]` | Configure low-quota alerts & weekly pre-reset surplus reminders |
-| `/memory [query]` · `/skills [audit]` | Search long-term memory, view skill call stats, or run read-only skill audit |
+| `/memory [query\|stats\|compact]` · `/skills [audit]` | Search memory, inspect budget health, compact/dedup notes, view skill stats, or audit skills |
+| `/wx [mode\|table\|links\|split]` · `/more` (`继续`) | Configure Weixin native Markdown/table/bubble UX or continue long replies |
 | `/evolve` · `/evo [list\|show\|approve\|reject]` · `/rollback` | Trigger reflection, review/apply proposals, or roll back via Git snapshots |
 | `/compact` · `/history [N]` · `/status` · `/help` | Context compaction, recent DM history, status panel, and help |
 
@@ -153,6 +156,7 @@ agy-bot hook list|add|delete|test <botId>
 agy-bot acp-proxy <botId> [--cwd <dir>]
 agy-bot cron list|add|run|pause|resume|delete|logs <botId>
 agy-bot quota show|set|check <botId>
+agy-bot memory stats|compact <botId> [--dry-run] [--force]
 agy-bot skills audit|stats <botId>
 agy-bot evolution list|run|approve|reject|rollback <botId>
 ```
