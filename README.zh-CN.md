@@ -8,6 +8,7 @@
 
 [English](./README.md) | **简体中文** | [更新日志](./CHANGELOG.md) | [部署与运维指南](./docs/DEPLOYMENT.md) | [安全与权限边界](./docs/SECURITY_AND_PERMISSIONS.md) | [贡献指南](./CONTRIBUTING.md)
 
+[![npm](https://img.shields.io/npm/v/agy-bot)](https://www.npmjs.com/package/agy-bot)
 [![Release](https://img.shields.io/github/v/release/HateYouLittle/agy-bot)](https://github.com/HateYouLittle/agy-bot/releases)
 [![CI](https://github.com/HateYouLittle/agy-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/HateYouLittle/agy-bot/actions/workflows/ci.yml)
 [![Node.js >=22.13](https://img.shields.io/badge/node.js-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -87,7 +88,10 @@
 ### 1. 一键安装
 
 ```bash
-# 从 GitHub 一键安装到 ~/.agy-bot/app 并链接 ~/.local/bin/agy-bot
+# 通过 npm 全局安装（推荐）
+npm i -g agy-bot
+
+# 或从 GitHub 一键脚本安装到 ~/.agy-bot/app 并链接 ~/.local/bin/agy-bot
 curl -fsSL https://raw.githubusercontent.com/HateYouLittle/agy-bot/main/install.sh | bash
 
 # 或从本地源码安装

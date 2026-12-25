@@ -6,7 +6,7 @@
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/HateYouLittle/agy-bot.git"
+    "url": "git+https://github.com/HateYouLittle/agy-bot.git"
   },
   "homepage": "https://github.com/HateYouLittle/agy-bot#readme",
   "bugs": {
@@ -35,7 +35,7 @@
     "docs"
   ],
   "bin": {
-    "agy-bot": "./dist/bin/agy-bot.js"
+    "agy-bot": "dist/bin/agy-bot.js"
   },
   "scripts": {
     "build": "tsc && chmod +x dist/bin/agy-bot.js",

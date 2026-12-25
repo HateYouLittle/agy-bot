@@ -8,6 +8,7 @@ Native `agy acp` · Isolated Multi-Bot Workspaces · Feishu Card 2.0 + Live CoT 
 
 **English** | [简体中文](./README.zh-CN.md) | [Changelog](./CHANGELOG.md) | [Deployment Guide](./docs/DEPLOYMENT.md) | [Security & Permissions](./docs/SECURITY_AND_PERMISSIONS.md) | [Contributing](./CONTRIBUTING.md)
 
+[![npm](https://img.shields.io/npm/v/agy-bot)](https://www.npmjs.com/package/agy-bot)
 [![Release](https://img.shields.io/github/v/release/HateYouLittle/agy-bot)](https://github.com/HateYouLittle/agy-bot/releases)
 [![CI](https://github.com/HateYouLittle/agy-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/HateYouLittle/agy-bot/actions/workflows/ci.yml)
 [![Node.js >=22.13](https://img.shields.io/badge/node.js-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -107,7 +108,10 @@ Feishu (WS Card 2.0 + CoT) / Weixin (iLink) / Telegram (Long-Poll) / Webhooks / 
 ### 1. Install
 
 ```bash
-# One-line install from GitHub
+# Install globally via npm (recommended)
+npm i -g agy-bot
+
+# Or one-line install from GitHub
 curl -fsSL https://raw.githubusercontent.com/HateYouLittle/agy-bot/main/install.sh | bash
 
 # Or install from a local clone
