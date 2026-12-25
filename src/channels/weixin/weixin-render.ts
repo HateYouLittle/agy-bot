@@ -1,6 +1,24 @@
 import { DEFAULT_WEIXIN_MAX_MESSAGE_CHARS } from './weixin-api.js';
 
 export const WEIXIN_PAGINATION_TTL_MS = 30 * 60_000;
+export const DEFAULT_WEIXIN_TARGET_BUBBLE_CHARS = 550;
+
+export type WeixinLinkMode = 'footnote' | 'inline' | 'strip-local';
+export type WeixinBubbleSplitMode = 'auto' | 'off';
+
+export interface RenderWeixinMarkdownOptions {
+  /** How to render links: extract external URLs to footnotes, keep inline, or only strip local links. */
+  linkMode?: WeixinLinkMode;
+  /** Insert a zero-width space before common code/file extensions so Weixin stops highlighting filenames as blue URLs. */
+  preventFalseLinks?: boolean;
+}
+
+const LOCAL_LINK_PROTOCOLS = /^(?:file|vscode|cursor|sidecar|conversation):\/\//i;
+const WEB_LINK_PROTOCOLS = /^https?:\/\//i;
+
+// Common file extensions that Weixin mobile mistakenly auto-links as domains (e.g. state.json, gateway.out.log, src/foo.ts).
+const FALSE_LINK_FILENAME_RE =
+  /(^|[^\w@:\\.-])([A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z0-9_-]{1,32})*)\.(ts|tsx|js|jsx|mjs|cjs|json|log|md|mdx|py|sh|zsh|bash|yaml|yml|toml|ini|conf|cfg|env|lock|txt|csv|xml|html|htm|css|scss|less|sql|db|sqlite|go|rs|java|kt|swift|rb|php|c|cc|cpp|h|hpp|vue|svelte|service|socket|timer|map|bak|tmp)(?=$|[^A-Za-z0-9_/-])/g;
 
 function isTableSeparator(line: string): boolean {
   return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line);
@@ -17,85 +35,302 @@ function splitTableRow(line: string): string[] {
   return trimmed.split('|').map((cell) => cell.trim());
 }
 
-/** Render Markdown into readable plain text for the Weixin mobile client. */
-export function renderWeixinMarkdown(markdown: string): string {
+/** Extract compact line range from local file URLs such as `#L249` or `#L10-L20`. */
+function extractLocalLineRange(url: string): string | null {
+  const hashIdx = url.indexOf('#');
+  if (hashIdx < 0) return null;
+  const fragment = url.slice(hashIdx + 1);
+  const match = /^L?(\d+)(?:-L?(\d+))?$/i.exec(fragment);
+  if (!match) return null;
+  return match[2] ? `${match[1]}-${match[2]}` : match[1];
+}
+
+function formatLocalLinkLabel(label: string, url: string): string {
+  const cleanLabel = label.trim();
+  const lineRange = extractLocalLineRange(url);
+  if (!cleanLabel) {
+    const withoutHash = url.split('#')[0] ?? url;
+    const base = withoutHash.split('/').filter(Boolean).pop() ?? withoutHash;
+    return lineRange ? `${base}:${lineRange}` : base;
+  }
+  if (lineRange && !cleanLabel.includes(`:${lineRange}`) && !cleanLabel.includes(`#L${lineRange}`)) {
+    return `${cleanLabel}:${lineRange}`;
+  }
+  return cleanLabel;
+}
+
+/** Break false domain auto-linking on filenames while preserving real URLs and emails. */
+export function defangWeixinFalseLinks(text: string): string {
+  if (!text) return '';
+  // Split out real http(s) URLs and email addresses so they remain untouched and clickable.
+  const protectedTokens: string[] = [];
+  const masked = text.replace(
+    /https?:\/\/[^\s)）\]】>]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+    (match) => {
+      protectedTokens.push(match);
+      return `\u0000URL${protectedTokens.length - 1}\u0000`;
+    },
+  );
+  const defanged = masked.replace(
+    FALSE_LINK_FILENAME_RE,
+    (_m, prefix: string, stem: string, ext: string) =>
+      `${prefix}${stem.replace(/\./g, '\u200B.')}\u200B.${ext}`,
+  );
+  return defanged.replace(/\u0000URL(\d+)\u0000/g, (_m, idx: string) => protectedTokens[Number(idx)] ?? '');
+}
+
+function stripInlineFormatting(text: string): string {
+  let out = text;
+  // Bold and strikethrough
+  out = out.replace(/\*\*([^*\n]+?)\*\*/g, '$1');
+  out = out.replace(/__([^_\n]+?)__/g, '$1');
+  out = out.replace(/~~([^~\n]+?)~~/g, '$1');
+  // Italic: require non-identifier boundaries so DEFAULT_TIMEOUT_MS, snake_case, and a*b stay intact
+  out = out.replace(
+    /(^|[\s(（【「『《，。！？；：、])\*([^*\n]+?)\*(?=$|[\s)）】」』》，。！？；：、.,!?;:])/g,
+    '$1$2',
+  );
+  out = out.replace(
+    /(^|[\s(（【「『《，。！？；：、])_([^_\n]+?)_(?=$|[\s)）】」』》，。！？；：、.,!?;:])/g,
+    '$1$2',
+  );
+  return out;
+}
+
+function renderTableBlock(header: string[], rows: string[][]): string[] {
+  const rendered: string[] = [];
+  const isCompactTwoCol =
+    header.length === 2 &&
+    rows.every((cells) => (cells[0] ?? '').length <= 18 && (cells[1] ?? '').length <= 36);
+
+  if (isCompactTwoCol) {
+    for (const cells of rows) {
+      const left = cells[0] ?? '';
+      const right = cells[1] ?? '';
+      if (!left && !right) continue;
+      if (left && right) rendered.push(`• ${left}：${right}`);
+      else rendered.push(`• ${left || right}`);
+    }
+    return rendered;
+  }
+
+  for (let r = 0; r < rows.length; r += 1) {
+    const cells = rows[r];
+    const title = cells[0] ?? '';
+    const detailLines: string[] = [];
+    for (let c = 1; c < header.length; c += 1) {
+      const col = header[c] ?? '';
+      const val = cells[c] ?? '';
+      if (!col && !val) continue;
+      detailLines.push(col ? `  ${col}：${val}` : `  ${val}`);
+    }
+    if (title) {
+      rendered.push(`▸ ${title}`);
+    } else if (header[0]) {
+      rendered.push(`▸ ${header[0]}`);
+    }
+    rendered.push(...detailLines);
+    if (r < rows.length - 1) rendered.push('');
+  }
+  return rendered;
+}
+
+/** Render Markdown into clean, mobile-friendly plain text for the Weixin client. */
+export function renderWeixinMarkdown(
+  markdown: string,
+  options: RenderWeixinMarkdownOptions = {},
+): string {
   if (!markdown) return '';
+  const linkMode: WeixinLinkMode = options.linkMode ?? 'footnote';
+  const preventFalseLinks = options.preventFalseLinks !== false;
+
   const codeBlocks: string[] = [];
-  let text = String(markdown).replace(/```([^\n`]*)\n?([\s\S]*?)```/g, (_match, langRaw: string, code: string) => {
+  const inlineCodes: string[] = [];
+  const footnotes: string[] = [];
+  const footnoteIndexByUrl = new Map<string, number>();
+
+  const registerFootnote = (url: string): number => {
+    const existing = footnoteIndexByUrl.get(url);
+    if (existing !== undefined) return existing;
+    footnotes.push(url);
+    const num = footnotes.length;
+    footnoteIndexByUrl.set(url, num);
+    return num;
+  };
+
+  let text = String(markdown).replace(/\r\n?/g, '\n');
+
+  // 1. Protect fenced code blocks completely (never mutate code or inject zero-width spaces inside).
+  text = text.replace(/```([^\n`]*)\n?([\s\S]*?)```/g, (_match, langRaw: string, code: string) => {
     const lang = String(langRaw ?? '').trim();
     const label = lang ? `${lang} 代码` : '代码';
     const body = String(code ?? '').replace(/\n+$/, '');
-    codeBlocks.push(`【${label}】\n${body}\n────────`);
+    codeBlocks.push(`\n【${label}】\n${body}\n────────\n`);
     return `\u0000CODE${codeBlocks.length - 1}\u0000`;
   });
 
-  // Tables -> compact per-row bullet list
+  // 2. Protect inline code spans so underscores/asterisks inside `DEFAULT_TIMEOUT_MS` are untouched.
+  text = text.replace(/`([^`\n]+)`/g, (_match, inner: string) => {
+    inlineCodes.push(inner);
+    return `\u0000INLINE${inlineCodes.length - 1}\u0000`;
+  });
+
+  // 3. Convert Markdown tables into mobile-readable cards or compact pairs.
   const sourceLines = text.split('\n');
   const outLines: string[] = [];
   for (let i = 0; i < sourceLines.length; i += 1) {
     const line = sourceLines[i];
-    if (
-      isTableRow(line) &&
-      i + 1 < sourceLines.length &&
-      isTableSeparator(sourceLines[i + 1])
-    ) {
+    if (isTableRow(line) && i + 1 < sourceLines.length && isTableSeparator(sourceLines[i + 1])) {
       const header = splitTableRow(line);
+      const rows: string[][] = [];
       i += 2;
       while (i < sourceLines.length && isTableRow(sourceLines[i])) {
-        const cells = splitTableRow(sourceLines[i]);
-        const parts = header
-          .map((col, idx) => {
-            const value = cells[idx] ?? '';
-            if (!value && !col) return '';
-            return `${col}: ${value}`;
-          })
-          .filter(Boolean);
-        if (parts.length > 0) outLines.push(`• ${parts.join(' | ')}`);
+        rows.push(splitTableRow(sourceLines[i]));
         i += 1;
       }
       i -= 1;
+      const renderedTable = renderTableBlock(header, rows);
+      if (renderedTable.length > 0) {
+        if (outLines.length > 0 && outLines[outLines.length - 1] !== '') outLines.push('');
+        outLines.push(...renderedTable, '');
+      }
       continue;
     }
     outLines.push(line);
   }
   text = outLines.join('\n');
 
-  // Headings
-  text = text
-    .split('\n')
-    .map((line) => {
-      const match = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
-      if (!match) return line;
-      const level = match[1].length;
-      const title = match[2].trim();
-      return level <= 2 ? `\n【${title}】\n` : `【${title}】`;
-    })
-    .join('\n');
+  // 4. Process links & images BEFORE stripping inline formatting.
+  const renderLink = (rawLabel: string, rawUrl: string): string => {
+    const label = rawLabel.trim();
+    const url = rawUrl.trim();
+    if (!url) return label;
+    if (LOCAL_LINK_PROTOCOLS.test(url)) {
+      return formatLocalLinkLabel(label, url);
+    }
+    if (!label || label === url) return url;
+    if (linkMode === 'footnote' && WEB_LINK_PROTOCOLS.test(url)) {
+      const idx = registerFootnote(url);
+      return `${label} [${idx}]`;
+    }
+    return `${label} (${url})`;
+  };
 
-  // Quotes and lists
-  text = text.replace(/^(\s*)>\s?/gm, '$1｜ ');
-  text = text.replace(/^(\s*)[-*+]\s+/gm, '$1• ');
-
-  // Links and images
   text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, label: string, url: string) =>
-    label.trim() === url.trim() ? label : `${label} (${url})`,
+    renderLink(label, url),
   );
   text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, label: string, url: string) =>
-    label.trim() === url.trim() ? label : `${label} (${url})`,
+    renderLink(label, url),
+  );
+  // Also strip bare parenthesized local links like `foo.ts (file:///home/...)`.
+  text = text.replace(
+    /\s*\((?:file|vscode|cursor|sidecar|conversation):\/\/[^)\s]+\)/gi,
+    '',
   );
 
-  // Inline formatting
-  text = text.replace(/`([^`\n]+)`/g, '$1');
-  text = text.replace(/\*\*([^*\n]+)\*\*/g, '$1');
-  text = text.replace(/__([^_\n]+)__/g, '$1');
-  text = text.replace(/~~([^~\n]+)~~/g, '$1');
-  text = text.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1$2');
-  text = text.replace(/(^|[^_])_([^_\n]+)_(?!_)/g, '$1$2');
+  // 5. Block-level formatting: headings, standalone bold subheadings, horizontal rules, quotes, nested lists.
+  const blockLines = text.split('\n');
+  const formattedLines: string[] = [];
 
-  // Restore code blocks
+  for (let i = 0; i < blockLines.length; i += 1) {
+    const rawLine = blockLines[i];
+    const trimmed = rawLine.trim();
+
+    // Horizontal rules
+    if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
+      formattedLines.push('', '────────', '');
+      continue;
+    }
+
+    // Markdown headings
+    const headingMatch = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(rawLine);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const title = stripInlineFormatting(headingMatch[2].trim());
+      if (formattedLines.length > 0 && formattedLines[formattedLines.length - 1] !== '') {
+        formattedLines.push('');
+      }
+      formattedLines.push(level <= 2 ? `▎ ${title}` : `▸ ${title}`);
+      continue;
+    }
+
+    // Standalone bold line (commonly used as section heading, e.g. `**常用交互命令**`)
+    const standaloneBoldMatch = /^\*\*([^*\n]{1,60})\*\*[：:]?$/.exec(trimmed);
+    if (standaloneBoldMatch) {
+      const title = standaloneBoldMatch[1].trim();
+      if (formattedLines.length > 0 && formattedLines[formattedLines.length - 1] !== '') {
+        formattedLines.push('');
+      }
+      formattedLines.push(`▸ ${title}`);
+      continue;
+    }
+
+    // Blockquotes
+    const quoteMatch = /^(\s*)>\s?(.*)$/.exec(rawLine);
+    if (quoteMatch) {
+      formattedLines.push(`${quoteMatch[1]}｜ ${quoteMatch[2]}`);
+      continue;
+    }
+
+    // Unordered lists with clean indentation tiers
+    const ulMatch = /^(\s*)[-*+]\s+(.*)$/.exec(rawLine);
+    if (ulMatch) {
+      const indentLen = ulMatch[1].replace(/\t/g, '  ').length;
+      const body = ulMatch[2];
+      if (indentLen >= 4) {
+        formattedLines.push(`    ▪ ${body}`);
+      } else if (indentLen >= 2) {
+        formattedLines.push(`  ◦ ${body}`);
+      } else {
+        formattedLines.push(`• ${body}`);
+      }
+      continue;
+    }
+
+    // Top-level ordered list items: add breathing room before item if previous line was long or nested
+    const olMatch = /^(\d+)\.\s+(.*)$/.exec(rawLine);
+    if (olMatch) {
+      const prev = formattedLines[formattedLines.length - 1] ?? '';
+      const shouldSpace =
+        formattedLines.length > 0 &&
+        prev !== '' &&
+        !prev.startsWith('▎ ') &&
+        !prev.startsWith('▸ ') &&
+        (prev.startsWith('  ◦ ') || prev.startsWith('    ▪ ') || prev.length >= 60);
+      if (shouldSpace) formattedLines.push('');
+      formattedLines.push(`${olMatch[1]}. ${olMatch[2]}`);
+      continue;
+    }
+
+    formattedLines.push(rawLine);
+  }
+
+  text = formattedLines.join('\n');
+
+  // 6. Strip remaining inline emphasis safely (outside inline code & fenced blocks).
+  text = stripInlineFormatting(text);
+
+  // 7. Restore inline codes (still outside fenced blocks, so false-link defanging applies cleanly to filenames).
+  text = text.replace(/\u0000INLINE(\d+)\u0000/g, (_m, idx: string) => inlineCodes[Number(idx)] ?? '');
+
+  // 8. Defang false filename links outside fenced code blocks.
+  if (preventFalseLinks) {
+    text = defangWeixinFalseLinks(text);
+  }
+
+  // 9. Restore fenced code blocks verbatim.
   text = text.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx: string) => codeBlocks[Number(idx)] ?? '');
 
-  // Compress excessive blank lines
+  // 10. Append deduplicated external link footnotes when in footnote mode.
+  if (footnotes.length > 0) {
+    const footerLines = [
+      '📎 参考链接',
+      ...footnotes.map((url, idx) => `[${idx + 1}] ${url}`),
+    ];
+    text = `${text.trimEnd()}\n\n${footerLines.join('\n')}`;
+  }
+
+  // 11. Compress excessive blank lines.
   text = text.replace(/\n{3,}/g, '\n\n');
   return text.trim();
 }
@@ -123,12 +358,18 @@ export function splitWeixinText(
   let remaining = text;
   while (remaining.length > maxChars) {
     let splitAt = -1;
-    const newlineAt = remaining.lastIndexOf('\n', maxChars);
-    if (newlineAt >= minSoft && newlineAt > 0) {
-      splitAt = newlineAt;
+    const paraAt = remaining.lastIndexOf('\n\n', maxChars);
+    if (paraAt >= minSoft && paraAt > 0) {
+      splitAt = paraAt;
     }
     if (splitAt < 0) {
-      const terminators = ['\n\n', '。', '！', '？', '. '];
+      const newlineAt = remaining.lastIndexOf('\n', maxChars);
+      if (newlineAt >= minSoft && newlineAt > 0) {
+        splitAt = newlineAt;
+      }
+    }
+    if (splitAt < 0) {
+      const terminators = ['。', '！', '？', '. '];
       let bestEnd = -1;
       for (const term of terminators) {
         const idx = remaining.lastIndexOf(term, maxChars);
@@ -145,11 +386,136 @@ export function splitWeixinText(
       if (isHighSurrogate(prev) && isLowSurrogate(next)) splitAt -= 1;
     }
     if (splitAt <= 0) splitAt = Math.min(maxChars, remaining.length);
-    chunks.push(remaining.slice(0, splitAt));
+    chunks.push(remaining.slice(0, splitAt).trimEnd());
     remaining = remaining.slice(splitAt).replace(/^\n+/, '');
   }
   if (remaining) chunks.push(remaining);
-  return chunks;
+  return chunks.filter((chunk) => chunk.length > 0);
+}
+
+export interface SplitWeixinBubblesOptions {
+  maxChars?: number;
+  targetBubbleChars?: number;
+  maxBubbles?: number;
+  bubbleSplit?: WeixinBubbleSplitMode;
+}
+
+/**
+ * Split rendered text into short, readable mobile chat bubbles at natural section/paragraph
+ * boundaries without ever forcing unnecessary `/more` pagination when content fits in `maxBubbles`.
+ */
+export function splitWeixinBubbles(
+  text: string,
+  options: SplitWeixinBubblesOptions = {},
+): string[] {
+  if (typeof text !== 'string' || !text.trim()) return [];
+  const maxChars = options.maxChars ?? DEFAULT_WEIXIN_MAX_MESSAGE_CHARS;
+  const bubbleSplit = options.bubbleSplit ?? 'auto';
+  const targetChars = Math.min(
+    maxChars,
+    Math.max(250, options.targetBubbleChars ?? DEFAULT_WEIXIN_TARGET_BUBBLE_CHARS),
+  );
+  const maxBubbles = Math.max(1, Math.trunc(options.maxBubbles ?? 3));
+
+  if (bubbleSplit === 'off' || maxBubbles <= 1 || text.length <= targetChars) {
+    return splitWeixinText(text, maxChars);
+  }
+
+  // Build atomic blocks: never split inside rendered code blocks (`【...代码】...────────`).
+  const rawParagraphs = text.split(/\n{2,}/);
+  const blocks: string[] = [];
+  for (let i = 0; i < rawParagraphs.length; i += 1) {
+    let block = rawParagraphs[i].trim();
+    if (!block) continue;
+    // Keep code fence blocks together if they contain blank lines inside.
+    if (/^【[^】]*代码】\n/.test(block) && !block.endsWith('────────')) {
+      while (i + 1 < rawParagraphs.length && !block.endsWith('────────')) {
+        i += 1;
+        block = `${block}\n\n${rawParagraphs[i]}`;
+      }
+    }
+    blocks.push(block);
+  }
+
+  if (blocks.length <= 1) {
+    return splitWeixinText(text, maxChars);
+  }
+
+  const bubbles: string[] = [];
+  let current = '';
+
+  const pushCurrent = () => {
+    if (current.trim()) {
+      bubbles.push(...splitWeixinText(current.trim(), maxChars));
+      current = '';
+    }
+  };
+
+  for (const block of blocks) {
+    const isMajorSectionStart =
+      block.startsWith('▎ ') || block.startsWith('📎 参考链接');
+
+    if (!current) {
+      current = block;
+      continue;
+    }
+
+    const combinedLen = current.length + 2 + block.length;
+    if (combinedLen > maxChars) {
+      pushCurrent();
+      current = block;
+      continue;
+    }
+
+    // Prefer starting a fresh bubble on major section breaks once current bubble has substance.
+    if (isMajorSectionStart && current.length >= Math.floor(targetChars * 0.45)) {
+      pushCurrent();
+      current = block;
+      continue;
+    }
+
+    if (combinedLen > targetChars && current.length >= Math.floor(targetChars * 0.55)) {
+      pushCurrent();
+      current = block;
+      continue;
+    }
+
+    current = `${current}\n\n${block}`;
+  }
+  pushCurrent();
+
+  // Avoid leaving a tiny trailing orphan bubble (< 90 chars) unless it's the links footer.
+  while (bubbles.length > 1) {
+    const last = bubbles[bubbles.length - 1];
+    const prev = bubbles[bubbles.length - 2];
+    if (
+      last.length < 90 &&
+      !last.startsWith('📎 参考链接') &&
+      prev.length + 2 + last.length <= maxChars
+    ) {
+      bubbles.splice(bubbles.length - 2, 2, `${prev}\n\n${last}`);
+    } else {
+      break;
+    }
+  }
+
+  // Merge adjacent shortest pairs if semantic splitting produced more bubbles than `maxBubbles`,
+  // so multi-bubble formatting never forces `/more` pagination when the reply fits within maxChars.
+  while (bubbles.length > maxBubbles) {
+    let bestIdx = -1;
+    let bestLen = Infinity;
+    for (let i = 0; i < bubbles.length - 1; i += 1) {
+      const mergedLen = bubbles[i].length + 2 + bubbles[i + 1].length;
+      if (mergedLen <= maxChars && mergedLen < bestLen) {
+        bestLen = mergedLen;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) break;
+    bubbles.splice(bestIdx, 2, `${bubbles[bestIdx]}\n\n${bubbles[bestIdx + 1]}`);
+  }
+
+  return bubbles;
 }
 
 export class WeixinSendBudget {
@@ -276,6 +642,10 @@ export interface DeliverChunkedReplyOptions {
   text?: string;
   chunks?: string[];
   markdown?: boolean;
+  linkMode?: WeixinLinkMode;
+  preventFalseLinks?: boolean;
+  bubbleSplit?: WeixinBubbleSplitMode;
+  targetBubbleChars?: number;
   maxChars?: number;
   maxChunksPerTurn?: number;
   budget?: WeixinSendBudget;
@@ -334,6 +704,9 @@ export async function deliverChunkedReply(
   const isMore = options.continueFromQueue === true || options.isMore === true;
   const warn = options.onWarn ?? (() => {});
 
+  const remainingBudget = Math.max(0, budget.remaining(options.chatId));
+  const limit = Math.min(maxChunksPerTurn, remainingBudget);
+
   let chunks: string[];
   if (isMore) {
     const queued = pagination.get(options.chatId);
@@ -350,8 +723,19 @@ export async function deliverChunkedReply(
     chunks = options.chunks.filter((chunk) => typeof chunk === 'string' && chunk.length > 0);
   } else {
     const raw = options.text ?? '';
-    const rendered = options.markdown === false ? raw : renderWeixinMarkdown(raw);
-    chunks = splitWeixinText(rendered, maxChars).filter((chunk) => chunk.length > 0);
+    const rendered =
+      options.markdown === false
+        ? raw
+        : renderWeixinMarkdown(raw, {
+            linkMode: options.linkMode,
+            preventFalseLinks: options.preventFalseLinks,
+          });
+    chunks = splitWeixinBubbles(rendered, {
+      maxChars,
+      targetBubbleChars: options.targetBubbleChars,
+      maxBubbles: Math.max(1, limit || maxChunksPerTurn),
+      bubbleSplit: options.markdown === false ? 'off' : (options.bubbleSplit ?? 'auto'),
+    }).filter((chunk) => chunk.length > 0);
   }
 
   const total = chunks.length;
@@ -367,9 +751,6 @@ export async function deliverChunkedReply(
   // pending chunks. New long replies still intentionally replace the old queue.
   const hadQueuedBefore = !isMore && pagination.has(options.chatId);
   const preserveExistingQueue = !isMore && total === 1 && hadQueuedBefore;
-
-  const remainingBudget = Math.max(0, budget.remaining(options.chatId));
-  const limit = Math.min(maxChunksPerTurn, remainingBudget);
 
   if (limit <= 0) {
     if (preserveExistingQueue) pagination.append(options.chatId, chunks);
@@ -389,7 +770,10 @@ export async function deliverChunkedReply(
     result.remainingChunks = rest.length;
   };
 
-  const sendOne = async (text: string): Promise<'sent' | 'quota' | 'stop'> => {
+  const sendOne = async (
+    text: string,
+    failedFromIndex: number,
+  ): Promise<'sent' | 'quota' | 'stop'> => {
     if (budget.remaining(options.chatId) <= 0) return 'quota';
     try {
       const sendResult = await sender(text);
@@ -403,6 +787,10 @@ export async function deliverChunkedReply(
         warn('[weixin] send rejected with ret=-2; preserving unsent chunks for /more recovery');
         return 'stop';
       }
+      // Preserve unsent chunks on transient/timeout errors so the user can recover via /more
+      // without losing an already-generated model response.
+      storeRemaining(failedFromIndex);
+      warn('[weixin] send failed; preserved unsent chunks in /more queue for recovery');
       throw error;
     }
   };
@@ -410,7 +798,7 @@ export async function deliverChunkedReply(
   if (total <= limit) {
     for (let i = 0; i < total; i += 1) {
       const marker = isMore && i === total - 1 ? '\n\n（已全部发送完毕）' : '';
-      const status = await sendOne(`${chunks[i]}${marker}`);
+      const status = await sendOne(`${chunks[i]}${marker}`, i);
       if (status !== 'sent') {
         if (status === 'quota') result.quotaExhausted = true;
         storeRemaining(i);
@@ -423,8 +811,8 @@ export async function deliverChunkedReply(
   }
 
   if (limit === 1) {
-    const first = `${chunks[0]}\n\n[还有 ${total - 1} 段，发送 /more 继续]`;
-    const status = await sendOne(first);
+    const first = `${chunks[0]}\n\n[还有 ${total - 1} 段，回复「继续」或 /more 查看]`;
+    const status = await sendOne(first, 0);
     if (status !== 'sent') {
       if (status === 'quota') result.quotaExhausted = true;
       storeRemaining(0);
@@ -436,7 +824,7 @@ export async function deliverChunkedReply(
 
   const contentCount = limit - 1;
   for (let i = 0; i < contentCount; i += 1) {
-    const status = await sendOne(chunks[i]);
+    const status = await sendOne(chunks[i], i);
     if (status !== 'sent') {
       if (status === 'quota') result.quotaExhausted = true;
       storeRemaining(i);
@@ -444,8 +832,8 @@ export async function deliverChunkedReply(
     }
   }
 
-  const notice = `📄 回复较长，已发送第 1~${contentCount}/${total} 段，发送 /more 查看后续（剩余 ${total - contentCount} 段）。`;
-  const noticeStatus = await sendOne(notice);
+  const notice = `📄 回复较长，已发送第 1~${contentCount}/${total} 段，回复「继续」或 /more 查看后续（剩余 ${total - contentCount} 段）。`;
+  const noticeStatus = await sendOne(notice, contentCount);
   if (noticeStatus === 'quota') result.quotaExhausted = true;
   storeRemaining(contentCount);
   return result;

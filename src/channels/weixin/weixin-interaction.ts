@@ -4,6 +4,7 @@ import type {
   CardActionEvent,
   QuestionPrompt,
 } from '../../semantic/types.js';
+import { defangWeixinFalseLinks } from './weixin-render.js';
 
 export interface WeixinPendingApproval {
   kind: 'approval';
@@ -53,12 +54,14 @@ function approvalOptionLabel(option: AcpPermissionOption): string {
 }
 
 export function formatWeixinApprovalText(req: ApprovalPrompt): string {
+  const summary = defangWeixinFalseLinks(truncateText(req.inputSummary || '（无）', 300));
   const lines: string[] = [
     '⚠️ 需要工具执行审批',
-    `操作：${req.toolTitle}`,
-    `详情：${truncateText(req.inputSummary || '（无）', 300)}`,
     '',
-    '请回复序号或指令（发送 /stop 可中止任务）：',
+    `• 操作：${defangWeixinFalseLinks(req.toolTitle)}`,
+    `• 详情：${summary}`,
+    '',
+    '请回复序号或指令（/x 或 /stop 可中止）：',
   ];
   req.options.forEach((option, idx) => {
     lines.push(`${idx + 1}. ${approvalOptionLabel(option)}`);
@@ -68,11 +71,17 @@ export function formatWeixinApprovalText(req: ApprovalPrompt): string {
 }
 
 export function formatWeixinQuestionText(req: QuestionPrompt): string {
-  const lines: string[] = [`❓ ${req.title}`, req.prompt, '', '请回复序号或文字（回复 0/取消 可跳过）：'];
+  const lines: string[] = [
+    `❓ ${defangWeixinFalseLinks(req.title)}`,
+    '',
+    defangWeixinFalseLinks(req.prompt),
+    '',
+    '请回复序号或文字（回复 0/取消 可跳过）：',
+  ];
   if (req.options.length > 0) {
     req.options.forEach((option, idx) => {
-      const desc = option.description ? ` — ${option.description}` : '';
-      lines.push(`${idx + 1}. ${option.label}${desc}`);
+      const desc = option.description ? ` — ${defangWeixinFalseLinks(option.description)}` : '';
+      lines.push(`${idx + 1}. ${defangWeixinFalseLinks(option.label)}${desc}`);
     });
   }
   return lines.join('\n');

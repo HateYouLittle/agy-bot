@@ -74,6 +74,11 @@ export const WeixinChannelBindingSchema = z.object({
       maxChars: z.number().int().min(300).max(4000).default(1800),
       maxChunksPerTurn: z.number().int().min(1).max(8).default(3),
       sendBudget: z.number().int().min(2).max(10).default(8),
+      linkMode: z.enum(['footnote', 'inline', 'strip-local']).default('footnote'),
+      preventFalseLinks: z.boolean().default(true),
+      bubbleSplit: z.enum(['auto', 'off']).default('auto'),
+      targetBubbleChars: z.number().int().min(250).max(1800).default(550),
+      promptHint: z.boolean().default(true),
     })
     .default({}),
 });

@@ -18,6 +18,8 @@ const ILINK_APP_ID = 'bot';
 const ILINK_CLIENT_VERSION = (2 << 16) | (4 << 8) | 6;
 const ILINK_CLIENT_VERSION_STRING = String(ILINK_CLIENT_VERSION);
 const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_TEXT_SEND_TIMEOUT_MS = 25_000;
+const DEFAULT_TYPING_TIMEOUT_MS = 4_000;
 const DEFAULT_LONG_POLL_TIMEOUT_MS = 35_000;
 const WEIXIN_CDN_UPLOAD_RETRIES = 3;
 const WEIXIN_CDN_UPLOAD_IDLE_TIMEOUT_MS = 60_000;
@@ -1167,7 +1169,7 @@ export function createWeixinApi({
         endpoint: 'ilink/bot/sendtyping',
         token,
         signal,
-        timeoutMs: 10_000,
+        timeoutMs: DEFAULT_TYPING_TIMEOUT_MS,
         body: {
           ilink_user_id: recipient,
           typing_ticket: ticket,
@@ -1205,6 +1207,7 @@ export function createWeixinApi({
           baseUrl,
           endpoint: 'ilink/bot/sendmessage',
           token,
+          timeoutMs: DEFAULT_TEXT_SEND_TIMEOUT_MS,
           signal,
           body: {
             msg: {

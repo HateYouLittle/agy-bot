@@ -848,7 +848,8 @@ describe('CommandRouter /evo and /help', () => {
       );
       const help = fixture.statusCards.at(-1)!;
       expect(help.markdown).toContain('/evo [list|show|approve|reject]');
-      expect(help.markdown).toContain('- /more — 续发被分段截断的长回复');
+      expect(help.markdown).toContain('/more');
+      expect(help.markdown).toContain('/wx');
 
       await fixture.router.handleTextCommand(
         feishuAdapter,

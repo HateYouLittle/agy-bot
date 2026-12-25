@@ -187,11 +187,16 @@ export class WeixinStreamHandle implements ChannelStreamHandle {
     await this.sendTypingStatus(2);
   }
 
-  private async stopTyping(): Promise<void> {
+  private async stopTyping(opts?: { nonBlocking?: boolean }): Promise<void> {
     this.typingActive = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (opts?.nonBlocking) {
+      // Never block final reply delivery on a best-effort stopTyping network call.
+      void this.sendStopTypingOnce().catch(() => undefined);
+      return;
     }
     await this.sendStopTypingOnce();
   }
@@ -246,7 +251,7 @@ export class WeixinStreamHandle implements ChannelStreamHandle {
     this.finished = true;
     try {
       this.typingActive = false;
-      await this.stopTyping();
+      await this.stopTyping({ nonBlocking: true });
       if (this.signal && this.onSignalAbort) {
         this.signal.removeEventListener('abort', this.onSignalAbort);
       }
@@ -263,6 +268,10 @@ export class WeixinStreamHandle implements ChannelStreamHandle {
         chatId: this.target.chatId,
         text: content,
         markdown: true,
+        linkMode: this.ux.linkMode,
+        preventFalseLinks: this.ux.preventFalseLinks,
+        bubbleSplit: this.ux.bubbleSplit,
+        targetBubbleChars: this.ux.targetBubbleChars,
         maxChars: this.ux.maxChars,
         maxChunksPerTurn: this.ux.maxChunksPerTurn,
         budget: this.budget,

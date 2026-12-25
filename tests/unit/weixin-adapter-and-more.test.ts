@@ -196,16 +196,18 @@ describe('Weixin rendering, splitting, budget and pagination', () => {
       '结束',
     ].join('\n');
     const out = renderWeixinMarkdown(md);
-    expect(out).toContain('【标题】');
+    expect(out).toContain('▎ 标题');
     expect(out).toContain('粗体 与 斜体 与 删除线 与 inline');
     expect(out).not.toContain('**');
-    expect(out).toContain('链接 (https://example.test)');
+    expect(out).toContain('链接 [1]');
+    expect(out).toContain('📎 参考链接');
+    expect(out).toContain('[1] https://example.test');
     expect(out).toContain('｜ 引用内容');
     expect(out).toContain('• 项目一');
     expect(out).toContain('【ts 代码】');
     expect(out).toContain('const x = 1;');
     expect(out).toContain('────────');
-    expect(out).toContain('• 列1: 值1 | 列2: 值2');
+    expect(out).toContain('• 值1：值2');
     expect(out).not.toMatch(/\n{3,}/);
   });
 
@@ -480,7 +482,7 @@ describe('WeixinStreamHandle and access policy', () => {
     expect(mock.sendTextCalls[0].text).toContain('普通回复');
     expect(mock.sendTextCalls[0].text).toContain('🧬 有 1 条待审自进化提案，发送 /evo list 查看');
     expect(mock.sendTypingCalls.at(-1)?.status).toBe(2);
-    expect(adapter.sendUsageCard).toBeUndefined();
+    expect(typeof adapter.sendUsageCard).toBe('function');
     expect(adapter.addReaction).toBeUndefined();
     expect(adapter.removeReaction).toBeUndefined();
   });

@@ -45,10 +45,14 @@ const BYPASS_COMMANDS = new Set([
   'm',
   'menu',
   'stop',
+  'x',
   'steer',
   'status',
+  's',
   'usage',
+  'u',
   'help',
+  'h',
   'permission',
   'mode',
   'approval',
@@ -62,6 +66,8 @@ const BYPASS_COMMANDS = new Set([
   'rollback',
   'evo',
   'more',
+  'next',
+  'wx',
   'cron',
   'quota',
 ]);
@@ -316,7 +322,8 @@ export class CommandRouter {
         return true;
       }
 
-      case 'new': {
+      case 'new':
+      case 'n': {
         if (this.deps.dispatcher.isBusy(target.chatKey)) {
           await adapter.sendText(target, '⚠️ 当前任务仍在运行中，请先发送 /stop 停止后再开启新会话。');
           return true;
@@ -333,7 +340,8 @@ export class CommandRouter {
         return true;
       }
 
-      case 'stop': {
+      case 'stop':
+      case 'x': {
         const active = this.deps.dispatcher.cancelActiveTurn(target.chatKey);
         if (!active) {
           await adapter.sendText(target, '当前没有正在运行的任务。');
@@ -519,11 +527,17 @@ export class CommandRouter {
         return true;
       }
 
-      case 'more': {
+      case 'more':
+      case 'next': {
         await adapter.sendText(
           target,
           '当前渠道暂不支持 /more 分页，或当前没有待续发的长回复内容。',
         );
+        return true;
+      }
+
+      case 'wx': {
+        await adapter.sendText(target, 'ℹ️ `/wx` 仅用于微信渠道的排版与交互设置。');
         return true;
       }
 
@@ -553,7 +567,8 @@ export class CommandRouter {
         return true;
       }
 
-      case 'status': {
+      case 'status':
+      case 's': {
         const bot = new BotRegistry(this.deps.customHome).getBot(botId);
         const sess = this.deps.sessionStore.getSession(botId, target.chatKey);
         const liveOpts = this.getCachedConfigOptions(target.chatKey);
@@ -596,7 +611,8 @@ export class CommandRouter {
         return true;
       }
 
-      case 'usage': {
+      case 'usage':
+      case 'u': {
         if (parsed.args.toLowerCase().startsWith('alert')) {
           const rest = parsed.args.slice(5).trim();
           await this.handleQuotaCommand(adapter, target, rest);
@@ -626,36 +642,54 @@ export class CommandRouter {
         return true;
       }
 
-      case 'help': {
-        const md = [
-          '**常用交互命令**',
-          '- `/m` 或 `/menu`：打开可视化交互菜单卡',
-          '- `/new [标题]`：开启新会话',
-          '- `/stop`：立即停止当前正在运行的任务',
-          '- `/steer <指令>`：在任务运行中补充纠偏指令',
-          '- `/model [名称或序号]`：查看或切换模型（自动保存为当前 Bot 默认）',
-          '- `/effort [等级或序号]`：查看或切换推理深度（自动保存为当前 Bot 默认）',
-          '- `/permission [模式或序号]`：查看或切换执行模式（`default` / `accept-edits` / `auto` / `plan`，自动保存为默认）',
-          '- `/approval [smart|turbo|strict]`（快捷 `/turbo`、`/smart`）：切换工具审批策略（自动保存为默认）',
-          '- `/history [N]`：查看当前私聊最近 N 条记录（最多 5 条）',
-          '- `/compact`：压缩总结当前会话并切换干净上下文',
-          '',
-          '**定时任务与额度监控**',
-          '- `/cron [list|add|run|pause|resume|del|logs]`：管理当前 Bot 定时任务与主动推送',
-          '- `/quota [status|on|off|check|set]`：配置低额度预警与周额重置前余量提醒',
-          '- `/usage`：查看当前 Antigravity 订阅额度与刷新时间',
-          '',
-          '**Hermes 记忆与自进化**',
-          '- `/memory [关键词]`：查看或检索当前 Bot 专属长期记忆',
-          '- `/skills [audit]`：查看 Bot 技能调用统计或执行只读健康体检',
-          '- `/evolve`：手动触发一次后台反思与技能/记忆提炼',
-          '- `/evo [list|show|approve|reject]`：查看、审阅、批准或拒绝待审的自进化提案',
-          '- `/rollback [序号|SHA]`：查看快照历史或一键回滚',
-          '- `/status`：查看当前 Bot 运行与渠道状态',
-          ...(adapter.type === 'weixin'
-            ? ['- /more — 续发被分段截断的长回复']
-            : []),
-        ].join('\n');
+      case 'help':
+      case 'h': {
+        const md =
+          adapter.type === 'weixin'
+            ? [
+                '**手机极简短命令**',
+                '- `/m`：交互菜单与当前状态速览',
+                '- `/u`：查看订阅额度与刷新时间',
+                '- `/s`：查看 Bot 运行与渠道状态',
+                '- `/n [标题]`：开启新会话',
+                '- `/x`：立即停止当前任务',
+                '- `/wx`：调整微信排版、多气泡拆分与链接模式',
+                '- `继续` 或 `/more`：续发剩余长回复',
+                '',
+                '**模型、审批与记忆**',
+                '- `/model [名称或序号]` / `/effort [等级]` / `/permission [模式]`',
+                '- `/approval [smart|turbo|strict]`（快捷 `/turbo`、`/smart`）',
+                '- `/steer <指令>`：运行中补充纠偏',
+                '- `/memory [关键词]` / `/skills [audit]` / `/evo [list|show|approve|reject]`',
+                '- `/cron [list|add|run|pause|del]` / `/quota [status|on|off|set]`',
+                '- `/history [N]` / `/compact` / `/rollback [序号|SHA]`',
+              ].join('\n')
+            : [
+                '**常用交互命令**',
+                '- `/m` 或 `/menu`：打开可视化交互菜单卡',
+                '- `/new [标题]`（短别名 `/n`）：开启新会话',
+                '- `/stop`（短别名 `/x`）：立即停止当前正在运行的任务',
+                '- `/steer <指令>`：在任务运行中补充纠偏指令',
+                '- `/model [名称或序号]`：查看或切换模型（自动保存为当前 Bot 默认）',
+                '- `/effort [等级或序号]`：查看或切换推理深度（自动保存为当前 Bot 默认）',
+                '- `/permission [模式或序号]`：查看或切换执行模式（`default` / `accept-edits` / `auto` / `plan`，自动保存为默认）',
+                '- `/approval [smart|turbo|strict]`（快捷 `/turbo`、`/smart`）：切换工具审批策略（自动保存为默认）',
+                '- `/history [N]`：查看当前私聊最近 N 条记录（最多 5 条）',
+                '- `/compact`：压缩总结当前会话并切换干净上下文',
+                '',
+                '**定时任务与额度监控**',
+                '- `/cron [list|add|run|pause|resume|del|logs]`：管理当前 Bot 定时任务与主动推送',
+                '- `/quota [status|on|off|check|set]`：配置低额度预警与周额重置前余量提醒',
+                '- `/usage`（短别名 `/u`）：查看当前 Antigravity 订阅额度与刷新时间',
+                '',
+                '**Hermes 记忆与自进化**',
+                '- `/memory [关键词]`：查看或检索当前 Bot 专属长期记忆',
+                '- `/skills [audit]`：查看 Bot 技能调用统计或执行只读健康体检',
+                '- `/evolve`：手动触发一次后台反思与技能/记忆提炼',
+                '- `/evo [list|show|approve|reject]`：查看、审阅、批准或拒绝待审的自进化提案',
+                '- `/rollback [序号|SHA]`：查看快照历史或一键回滚',
+                '- `/status`（短别名 `/s`）：查看当前 Bot 运行与渠道状态',
+              ].join('\n');
         await adapter.sendStatusCard(target, 'agy-bot 命令帮助', md);
         return true;
       }

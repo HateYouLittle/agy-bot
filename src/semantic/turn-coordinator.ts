@@ -40,6 +40,13 @@ import type {
   QuestionPrompt,
 } from './types.js';
 
+export const WEIXIN_MOBILE_FORMATTING_HINT = `# Channel Output Format (Weixin Mobile)
+This conversation is delivered to a Weixin mobile plain-text chat client:
+1. Lead with the conclusion in 1-2 short sentences, then use short paragraphs (2-3 sentences each) with clear blank lines.
+2. Prefer concise top-level lists over deeply nested bullets or wide multi-column tables.
+3. For local code or log references, write concise \`filename:line\` (for example \`weixin-stream.ts:249\`) instead of \`file://\` markdown links, which cannot be opened on mobile.
+4. Keep normal \`https://\` web links when the user needs to click them.`;
+
 interface PendingInteraction {
   kind: 'approval' | 'question';
   botId: string;
@@ -507,9 +514,18 @@ export class TurnCoordinator {
       }
     }
 
+    const channelBinding = bot.channels.find((c) => c.id === target.channelId);
+    const shouldInjectWeixinHint =
+      target.channelType === 'weixin' &&
+      (channelBinding?.type !== 'weixin' || channelBinding.ux.promptHint !== false);
+    const extraPromptParts = [
+      shouldInjectWeixinHint ? WEIXIN_MOBILE_FORMATTING_HINT : '',
+      opts?.extraPromptSection?.trim() ?? '',
+    ].filter(Boolean);
+
     const systemPromptAppend = composeSystemPromptAppend(botId, {
       customHome: this.options.customHome,
-      extraSection: opts?.extraPromptSection,
+      extraSection: extraPromptParts.length > 0 ? extraPromptParts.join('\n\n---\n\n') : undefined,
     });
 
     const created = await client.newSession({

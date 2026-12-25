@@ -1,10 +1,16 @@
 import { join } from 'node:path';
+import { BotRegistry } from '../../bots/bot-registry.js';
 import { getBotPaths } from '../../config/paths.js';
 import {
   resolveSecretValue,
   type WeixinChannelBinding,
 } from '../../config/schema.js';
-import type { AgyUsageResult } from '../../runtime/usage-fetcher.js';
+import {
+  formatBucketLabel,
+  formatCompactResetInfo,
+  getQuotaLevel,
+  type AgyUsageResult,
+} from '../../runtime/usage-fetcher.js';
 import type {
   CardActionHandler,
   ChannelAdapter,
@@ -114,6 +120,11 @@ export class WeixinChannelAdapter implements ChannelAdapter {
       maxChars: binding.ux?.maxChars ?? 1_800,
       maxChunksPerTurn: binding.ux?.maxChunksPerTurn ?? 3,
       sendBudget: binding.ux?.sendBudget ?? 8,
+      linkMode: binding.ux?.linkMode ?? 'footnote',
+      preventFalseLinks: binding.ux?.preventFalseLinks ?? true,
+      bubbleSplit: binding.ux?.bubbleSplit ?? 'auto',
+      targetBubbleChars: binding.ux?.targetBubbleChars ?? 550,
+      promptHint: binding.ux?.promptHint ?? true,
     };
     this.access = binding.access ?? {
       dmPolicy: 'allowlist',
@@ -228,8 +239,24 @@ export class WeixinChannelAdapter implements ChannelAdapter {
 
     const text = extractWeixinText(message) ?? '';
     const trimmed = text.trim();
+    const lowerTrimmed = trimmed.toLowerCase();
 
-    if (trimmed.toLowerCase() === '/more') {
+    if (lowerTrimmed === '/more' || lowerTrimmed === '/next') {
+      await this.handleMore(target);
+      return;
+    }
+
+    if (lowerTrimmed === '/wx' || lowerTrimmed.startsWith('/wx ')) {
+      await this.handleWxCommand(target, trimmed.slice(3).trim());
+      return;
+    }
+
+    if (
+      !trimmed.startsWith('/') &&
+      !this.interactions.hasPending(senderId) &&
+      this.pagination.has(senderId) &&
+      (lowerTrimmed === 'more' || trimmed === '继续' || trimmed === '下一页')
+    ) {
       await this.handleMore(target);
       return;
     }
@@ -371,6 +398,10 @@ export class WeixinChannelAdapter implements ChannelAdapter {
       chatId: target.chatId,
       text,
       markdown,
+      linkMode: this.ux.linkMode,
+      preventFalseLinks: this.ux.preventFalseLinks,
+      bubbleSplit: markdown ? this.ux.bubbleSplit : 'off',
+      targetBubbleChars: this.ux.targetBubbleChars,
       maxChars: this.ux.maxChars,
       maxChunksPerTurn: this.ux.maxChunksPerTurn,
       budget: this.budget,
@@ -379,6 +410,126 @@ export class WeixinChannelAdapter implements ChannelAdapter {
       onWarn: (msg) => this.log(`[weixin:${this.channelId}] ${msg}`),
     });
     return result.providerMessageIds[0] ?? null;
+  }
+
+  private persistWxUxUpdate(): boolean {
+    try {
+      const registry = new BotRegistry(this.customHome);
+      if (!registry.hasBot(this.botId)) return false;
+      registry.updateBot(this.botId, (current) => ({
+        ...current,
+        channels: current.channels.map((ch) =>
+          ch.id === this.channelId && ch.type === 'weixin'
+            ? { ...ch, ux: { ...ch.ux, ...this.ux } }
+            : ch,
+        ),
+      }));
+      return true;
+    } catch (error) {
+      this.log(
+        `[weixin:${this.channelId}] failed to persist /wx ux settings: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
+  }
+
+  private formatWxConfigText(): string {
+    return [
+      '▎ 微信体验设置',
+      '',
+      `• 多气泡拆分：${this.ux.bubbleSplit}（目标 ${this.ux.targetBubbleChars} 字/泡）`,
+      `• 链接样式：${this.ux.linkMode}（local 链接自动剥离）`,
+      `• 防文件名假蓝链：${this.ux.preventFalseLinks ? '开启' : '关闭'}`,
+      `• 移动端精简引导：${this.ux.promptHint ? '开启' : '关闭'}`,
+      `• 处理进度提示：${this.ux.progress}`,
+      '',
+      '▸ 快捷修改命令',
+      '• /wx bubble on|off',
+      '• /wx links footnote|inline|strip-local',
+      '• /wx bluelink on|off',
+      '• /wx hint on|off',
+      '• /wx progress typing|milestone|off',
+      '• /wx chars <250-1800>',
+    ].join('\n');
+  }
+
+  private async handleWxCommand(target: DeliveryTarget, args: string): Promise<void> {
+    const trimmed = args.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'status' || trimmed.toLowerCase() === 'show') {
+      await this.sendPlainText(target, this.formatWxConfigText());
+      return;
+    }
+
+    const parts = trimmed.split(/\s+/);
+    const key = (parts[0] ?? '').toLowerCase();
+    const val = (parts[1] ?? '').toLowerCase();
+    let updatedSummary: string | null = null;
+
+    if (key === 'bubble' || key === 'bubbles' || key === 'split') {
+      if (val === 'on' || val === 'auto' || val === 'true') {
+        this.ux.bubbleSplit = 'auto';
+        updatedSummary = '已开启多气泡语义拆分（auto）';
+      } else if (val === 'off' || val === 'false') {
+        this.ux.bubbleSplit = 'off';
+        updatedSummary = '已关闭多气泡拆分（单气泡上限合并）';
+      } else {
+        await this.sendPlainText(target, '用法：/wx bubble on|off');
+        return;
+      }
+    } else if (key === 'links' || key === 'link') {
+      if (val === 'footnote' || val === 'inline' || val === 'strip-local') {
+        this.ux.linkMode = val;
+        updatedSummary = `已切换链接模式为 ${val}`;
+      } else {
+        await this.sendPlainText(target, '用法：/wx links footnote|inline|strip-local');
+        return;
+      }
+    } else if (key === 'bluelink' || key === 'falselink') {
+      if (val === 'on' || val === 'true') {
+        this.ux.preventFalseLinks = true;
+        updatedSummary = '已开启防文件名假蓝链';
+      } else if (val === 'off' || val === 'false') {
+        this.ux.preventFalseLinks = false;
+        updatedSummary = '已关闭防文件名假蓝链';
+      } else {
+        await this.sendPlainText(target, '用法：/wx bluelink on|off');
+        return;
+      }
+    } else if (key === 'hint' || key === 'prompt') {
+      if (val === 'on' || val === 'true') {
+        this.ux.promptHint = true;
+        updatedSummary = '已开启微信移动端精简回复引导（新会话 /n 后生效）';
+      } else if (val === 'off' || val === 'false') {
+        this.ux.promptHint = false;
+        updatedSummary = '已关闭微信移动端精简回复引导（新会话 /n 后生效）';
+      } else {
+        await this.sendPlainText(target, '用法：/wx hint on|off');
+        return;
+      }
+    } else if (key === 'progress') {
+      if (val === 'typing' || val === 'milestone' || val === 'off') {
+        this.ux.progress = val;
+        updatedSummary = `已切换进度提示模式为 ${val}`;
+      } else {
+        await this.sendPlainText(target, '用法：/wx progress typing|milestone|off');
+        return;
+      }
+    } else if (key === 'chars' || key === 'bubblechars') {
+      const n = Number(val);
+      if (!Number.isInteger(n) || n < 250 || n > 1800) {
+        await this.sendPlainText(target, '用法：/wx chars <250-1800>（例如 /wx chars 500）');
+        return;
+      }
+      this.ux.targetBubbleChars = n;
+      updatedSummary = `已将单气泡目标字数调整为 ${n}`;
+    } else {
+      await this.sendPlainText(target, `未知子命令：${key}\n\n${this.formatWxConfigText()}`);
+      return;
+    }
+
+    const persisted = this.persistWxUxUpdate();
+    const suffix = persisted ? '（已持久化保存）' : '（当前运行生效）';
+    await this.sendPlainText(target, `✅ ${updatedSummary}${suffix}`);
   }
 
   private async handleMore(target: DeliveryTarget): Promise<void> {
@@ -499,24 +650,57 @@ export class WeixinChannelAdapter implements ChannelAdapter {
       state.configOptions.find((o) => o.id === 'thought_level')?.currentValue ?? 'default';
     const mode = state.configOptions.find((o) => o.id === 'mode')?.currentValue ?? 'default';
     const text = [
-      `【${state.botName} 交互菜单】`,
-      `会话：${state.sessionTitle}（${state.sessionId ? state.sessionId.slice(0, 8) : '未创建'}）`,
-      `模型 / 推理 / 模式：${model} / ${effort} / ${mode}`,
-      `审批策略：${state.approvalPolicy}`,
-      `长期记忆：${state.memoryCount} 条 | 技能：${state.skillCount} 个 | 待审提案：${state.pendingProposals} 条`,
+      `▎ ${state.botName} 快捷菜单`,
       '',
-      '常用修改命令：',
-      '- /model <名称或序号>',
-      '- /effort <等级或序号>',
-      '- /permission <模式>',
-      '- /approval <smart|turbo|strict>',
-      '- /evo list（查看待审提案）',
+      `• 会话：${state.sessionTitle}（${state.sessionId ? state.sessionId.slice(0, 8) : '未创建'}）`,
+      `• 模型：${model}`,
+      `• 推理 / 模式：${effort} / ${mode}`,
+      `• 审批策略：${state.approvalPolicy}`,
+      `• 记忆 ${state.memoryCount} 条 ｜ 技能 ${state.skillCount} 个 ｜ 待审提案 ${state.pendingProposals} 条`,
+      '',
+      '▸ 手机极简短命令',
+      '• /u 额度   /s 状态   /n 新会话   /x 停止',
+      '• /m 菜单   /h 帮助   /wx 排版设置',
+      '',
+      '▸ 切换配置',
+      '• /model [名称或序号]  ·  /effort [等级]',
+      '• /approval smart|turbo|strict  ·  /evo list',
     ].join('\n');
     await this.sendPlainText(target, text);
   }
 
+  async sendUsageCard(target: DeliveryTarget, usage: AgyUsageResult): Promise<InteractiveCardRef> {
+    const now = new Date();
+    const lines: string[] = ['▎ 订阅额度速览', ''];
+
+    if (!usage.groups || usage.groups.length === 0) {
+      lines.push(usage.response || usage.description || '暂无可用额度数据。');
+    } else {
+      for (let gIdx = 0; gIdx < usage.groups.length; gIdx += 1) {
+        const group = usage.groups[gIdx];
+        lines.push(`▸ ${group.name}`);
+        for (const bucket of group.buckets) {
+          const level = getQuotaLevel(bucket.remaining_fraction);
+          const dot = level.color === 'green' ? '🟢' : level.color === 'orange' ? '🟡' : '🔴';
+          const label = formatBucketLabel(bucket);
+          const reset = formatCompactResetInfo(bucket, now);
+          const resetText = reset.primary ? ` · ${reset.primary}` : '';
+          lines.push(`  ${dot} ${label}：${level.pct}%${resetText}`);
+        }
+        if (gIdx < usage.groups.length - 1) lines.push('');
+      }
+    }
+
+    const messageId = await this.sendPlainText(target, lines.join('\n'));
+    return {
+      channelId: this.channelId,
+      messageId: messageId ?? '',
+      chatId: target.chatId,
+    };
+  }
+
   async sendStatusCard(target: DeliveryTarget, title: string, markdown: string): Promise<void> {
-    await this.sendText(target, `【${title}】\n\n${markdown}`);
+    await this.sendText(target, `## ${title}\n\n${markdown}`);
   }
 
   async sendEvolutionProposalCard(

@@ -209,7 +209,7 @@ describe('Weixin iLink API protocol', () => {
           text: 'timeout',
         })
         .catch((error: unknown) => error);
-      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(25_000);
       const error = await pending;
       expect(error).toMatchObject({ code: 'timeout' });
       expect(calls).toBe(1);
