@@ -268,6 +268,8 @@ export class WeixinStreamHandle implements ChannelStreamHandle {
         chatId: this.target.chatId,
         text: content,
         markdown: true,
+        renderMode: this.ux.renderMode,
+        tableMode: this.ux.tableMode,
         linkMode: this.ux.linkMode,
         preventFalseLinks: this.ux.preventFalseLinks,
         bubbleSplit: this.ux.bubbleSplit,

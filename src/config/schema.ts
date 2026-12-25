@@ -74,6 +74,8 @@ export const WeixinChannelBindingSchema = z.object({
       maxChars: z.number().int().min(300).max(4000).default(1800),
       maxChunksPerTurn: z.number().int().min(1).max(8).default(3),
       sendBudget: z.number().int().min(2).max(10).default(8),
+      renderMode: z.enum(['native', 'plain']).default('native'),
+      tableMode: z.enum(['auto', 'native', 'card']).default('auto'),
       linkMode: z.enum(['footnote', 'inline', 'strip-local']).default('footnote'),
       preventFalseLinks: z.boolean().default(true),
       bubbleSplit: z.enum(['auto', 'off']).default('auto'),

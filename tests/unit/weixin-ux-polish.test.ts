@@ -17,7 +17,10 @@ import {
 import { WeixinChannelStateStore } from '../../src/channels/weixin/weixin-state.js';
 import { WeixinChannelBindingSchema } from '../../src/config/schema.js';
 import { isBypassCommand } from '../../src/semantic/command-router.js';
-import { WEIXIN_MOBILE_FORMATTING_HINT } from '../../src/semantic/turn-coordinator.js';
+import {
+  buildWeixinMobileFormattingHint,
+  WEIXIN_MOBILE_FORMATTING_HINT,
+} from '../../src/semantic/turn-coordinator.js';
 import type { CardActionEvent, DeliveryTarget, InboundMessage } from '../../src/semantic/types.js';
 
 const tempDirs: string[] = [];
@@ -93,7 +96,7 @@ describe('Weixin mobile UX rendering & defanging', () => {
       '  - 子项二：查看 [PR #230911](https://github.com/openclaw/openclaw/pull/230911) 与 [同链接](https://github.com/openclaw/openclaw/pull/230911)',
     ].join('\n');
 
-    const out = renderWeixinMarkdown(md);
+    const out = renderWeixinMarkdown(md, { renderMode: 'plain' });
     expect(out).not.toContain('file:///');
     expect(out).toContain('state\u200B.json');
     expect(out).toContain('gateway\u200B.out\u200B.log');
@@ -120,7 +123,7 @@ describe('Weixin mobile UX rendering & defanging', () => {
       '```',
     ].join('\n');
 
-    const out = renderWeixinMarkdown(md);
+    const out = renderWeixinMarkdown(md, { renderMode: 'plain' });
     expect(out).toContain('src/weixin-render\u200B.ts');
     expect(out).toContain('wang@example.com');
     expect(out).toContain('https://github.com/HateYouLittle/agy-bot/blob/main/package.json');
@@ -139,10 +142,79 @@ describe('Weixin mobile UX rendering & defanging', () => {
       '| weixin-stream | 完成 | 非阻塞 stopTyping |',
     ].join('\n');
 
-    const out = renderWeixinMarkdown(md);
+    const out = renderWeixinMarkdown(md, { renderMode: 'plain' });
     expect(out).toContain('▸ 重点模块');
     expect(out).toContain('▸ weixin-render\n  状态：完成\n  说明：精排与防蓝链');
     expect(out).toContain('▸ weixin-stream\n  状态：完成\n  说明：非阻塞 stopTyping');
+  });
+
+  it('preserves native Markdown tables, headings, bold, inline/fenced code by default while still stripping local links and defanging prose filenames', () => {
+    const md = [
+      '## 用量统计',
+      '',
+      '查看 [weixin-render.ts](file:///home/ubuntu/agy-bot/src/channels/weixin/weixin-render.ts#L173) 与正文里的 state.json 以及 `deepseek-v4.1-flash`。',
+      '',
+      '| 统计项 | 数值 |',
+      '| --- | --- |',
+      '| 5h 请求上限 | 70,000 |',
+      '| 模型子窗口 | `deepseek-v4.1-flash` |',
+      '',
+      '```ts',
+      'const file = "state.json";',
+      '```',
+      '',
+      '参考 [GitHub](https://github.com/HateYouLittle/agy-bot)',
+    ].join('\n');
+
+    const out = renderWeixinMarkdown(md);
+    // Native Markdown syntax stays intact for modern Weixin clients
+    expect(out).toContain('## 用量统计');
+    expect(out).toContain('| 统计项 | 数值 |');
+    expect(out).toContain('| --- | --- |');
+    expect(out).toContain('| 模型子窗口 | `deepseek-v4.1-flash` |');
+    expect(out).toContain('```ts\nconst file = "state.json";\n```');
+    // Inline code keeps backticks and receives no ZWSP
+    expect(out).toContain('`deepseek-v4.1-flash`');
+    // Local file:// link stripped & prose filenames defanged
+    expect(out).not.toContain('file:///');
+    expect(out).toContain('weixin-render\u200B.ts:173');
+    expect(out).toContain('state\u200B.json');
+    // Footnote mode still deduplicates web links
+    expect(out).toContain('GitHub [1]');
+    expect(out).toContain('📎 参考链接\n[1] https://github.com/HateYouLittle/agy-bot');
+
+    // strip-local preserves clickable native Markdown web links
+    const stripLocalOut = renderWeixinMarkdown(md, { linkMode: 'strip-local' });
+    expect(stripLocalOut).toContain('[GitHub](https://github.com/HateYouLittle/agy-bot)');
+    expect(stripLocalOut).not.toContain('file:///');
+  });
+
+  it('adapts table rendering via tableMode (auto follows renderMode, native keeps all, card converts all)', () => {
+    const wideTable = [
+      '| 列1 | 列2 | 列3 | 列4 | 列5 |',
+      '| --- | --- | --- | --- | --- |',
+      '| A | B | C | D | E |',
+    ].join('\n');
+
+    // auto in native mode preserves even 5+ column tables for Weixin horizontal scroll
+    const autoNativeOut = renderWeixinMarkdown(wideTable, { renderMode: 'native', tableMode: 'auto' });
+    expect(autoNativeOut).toContain('| 列1 | 列2 | 列3 | 列4 | 列5 |');
+    expect(autoNativeOut).toContain('| --- | --- | --- | --- | --- |');
+
+    // auto in plain mode degrades tables to mobile cards
+    const autoPlainOut = renderWeixinMarkdown(wideTable, { renderMode: 'plain', tableMode: 'auto' });
+    expect(autoPlainOut).toContain('▸ A\n  列2：B\n  列3：C\n  列4：D\n  列5：E');
+    expect(autoPlainOut).not.toContain('| --- |');
+
+    // explicit native keeps raw Markdown table even in plain mode
+    const forcedNativeOut = renderWeixinMarkdown(wideTable, { renderMode: 'plain', tableMode: 'native' });
+    expect(forcedNativeOut).toContain('| 列1 | 列2 | 列3 | 列4 | 列5 |');
+
+    // explicit card converts narrow tables even in native mode
+    const narrowTable = ['| 统计项 | 数值 |', '| --- | --- |', '| 命中率 | 97.1% |'].join('\n');
+    const cardOut = renderWeixinMarkdown(narrowTable, { renderMode: 'native', tableMode: 'card' });
+    expect(cardOut).toContain('• 命中率：97.1%');
+    expect(cardOut).not.toContain('| --- |');
   });
 
   it('respects inline linkMode while still stripping local file:// URLs', () => {
@@ -177,6 +249,44 @@ describe('Weixin semantic multi-bubble split & failure recovery', () => {
     expect(bubbles.length).toBeGreaterThanOrEqual(2);
     expect(bubbles.length).toBeLessThanOrEqual(3);
     expect(bubbles[0]).toContain('▎ 结论');
+  });
+
+  it('keeps fenced code blocks with blank lines intact and avoids dangling headings when splitting native Markdown', () => {
+    const md = [
+      '# 概览',
+      '第一段说明内容。'.repeat(20),
+      '',
+      '## 示例代码',
+      '',
+      '```ts',
+      'const a = 1;',
+      '',
+      'const b = 2;',
+      '```',
+      '',
+      '### 指标表',
+      '',
+      '| 指标 | 数值 |',
+      '| --- | --- |',
+      '| 命中率 | 97.1% |',
+    ].join('\n');
+
+    const bubbles = splitWeixinBubbles(md, {
+      maxChars: 1800,
+      targetBubbleChars: 260,
+      maxBubbles: 3,
+      bubbleSplit: 'auto',
+    });
+    expect(bubbles.length).toBeGreaterThanOrEqual(2);
+    // Code fence must never be split across bubbles
+    const codeBubble = bubbles.find((b) => b.includes('const a = 1;'));
+    expect(codeBubble).toBeDefined();
+    expect(codeBubble).toContain('const b = 2;');
+    expect(codeBubble).toContain('```ts');
+    expect(codeBubble?.match(/```/g)?.length).toBe(2);
+    // Heading "### 指标表" stays attached to its table
+    const tableBubble = bubbles.find((b) => b.includes('| 指标 | 数值 |'));
+    expect(tableBubble).toContain('### 指标表');
   });
 
   it('preserves unsent chunks in pagination queue when sendChunk throws a transient error', async () => {
@@ -298,6 +408,17 @@ describe('WeixinStreamHandle non-blocking stopTyping, /wx config, natural 继续
     await deliver(inboundText('/wx links inline'));
     expect(registry.getBot('bot-1').channels[0].type === 'weixin' && (registry.getBot('bot-1').channels[0] as typeof binding).ux.linkMode).toBe('inline');
 
+    await deliver(inboundText('/wx mode plain'));
+    expect(mock.sendTextCalls.at(-1)?.text).toContain('纯文本美化模式');
+    expect(registry.getBot('bot-1').channels[0].type === 'weixin' && (registry.getBot('bot-1').channels[0] as typeof binding).ux.renderMode).toBe('plain');
+
+    await deliver(inboundText('/wx table native'));
+    expect(mock.sendTextCalls.at(-1)?.text).toContain('表格渲染策略为 native');
+    expect(registry.getBot('bot-1').channels[0].type === 'weixin' && (registry.getBot('bot-1').channels[0] as typeof binding).ux.tableMode).toBe('native');
+
+    await deliver(inboundText('/wx mode native'));
+    expect(registry.getBot('bot-1').channels[0].type === 'weixin' && (registry.getBot('bot-1').channels[0] as typeof binding).ux.renderMode).toBe('native');
+
     // 2. Natural-language "继续" resumes queued long-reply chunks
     await adapter.sendText(TARGET, `${'甲'.repeat(280)}\n\n${'乙'.repeat(280)}\n\n${'丙'.repeat(280)}`);
     const beforeCount = mock.sendTextCalls.length;
@@ -346,5 +467,7 @@ describe('WeixinStreamHandle non-blocking stopTyping, /wx config, natural 继续
     }
     expect(WEIXIN_MOBILE_FORMATTING_HINT).toContain('Weixin Mobile');
     expect(WEIXIN_MOBILE_FORMATTING_HINT).toContain('file://');
+    expect(WEIXIN_MOBILE_FORMATTING_HINT).toContain('native Markdown');
+    expect(buildWeixinMobileFormattingHint('plain')).toContain('plain-text chat client');
   });
 });

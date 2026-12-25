@@ -195,7 +195,7 @@ describe('Weixin rendering, splitting, budget and pagination', () => {
       '',
       '结束',
     ].join('\n');
-    const out = renderWeixinMarkdown(md);
+    const out = renderWeixinMarkdown(md, { renderMode: 'plain' });
     expect(out).toContain('▎ 标题');
     expect(out).toContain('粗体 与 斜体 与 删除线 与 inline');
     expect(out).not.toContain('**');

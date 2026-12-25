@@ -120,6 +120,8 @@ export class WeixinChannelAdapter implements ChannelAdapter {
       maxChars: binding.ux?.maxChars ?? 1_800,
       maxChunksPerTurn: binding.ux?.maxChunksPerTurn ?? 3,
       sendBudget: binding.ux?.sendBudget ?? 8,
+      renderMode: binding.ux?.renderMode ?? 'native',
+      tableMode: binding.ux?.tableMode ?? 'auto',
       linkMode: binding.ux?.linkMode ?? 'footnote',
       preventFalseLinks: binding.ux?.preventFalseLinks ?? true,
       bubbleSplit: binding.ux?.bubbleSplit ?? 'auto',
@@ -398,6 +400,8 @@ export class WeixinChannelAdapter implements ChannelAdapter {
       chatId: target.chatId,
       text,
       markdown,
+      renderMode: this.ux.renderMode,
+      tableMode: this.ux.tableMode,
       linkMode: this.ux.linkMode,
       preventFalseLinks: this.ux.preventFalseLinks,
       bubbleSplit: markdown ? this.ux.bubbleSplit : 'off',
@@ -436,20 +440,16 @@ export class WeixinChannelAdapter implements ChannelAdapter {
   private formatWxConfigText(): string {
     return [
       '▎ 微信体验设置',
+      `• 渲染：${this.ux.renderMode} · 表格：${this.ux.tableMode}`,
+      `• 分泡：${this.ux.bubbleSplit} (${this.ux.targetBubbleChars}字) · 进度：${this.ux.progress}`,
+      `• 链接：${this.ux.linkMode} · 蓝链防护：${this.ux.preventFalseLinks ? '开' : '关'} · 引导：${this.ux.promptHint ? '开' : '关'}`,
       '',
-      `• 多气泡拆分：${this.ux.bubbleSplit}（目标 ${this.ux.targetBubbleChars} 字/泡）`,
-      `• 链接样式：${this.ux.linkMode}（local 链接自动剥离）`,
-      `• 防文件名假蓝链：${this.ux.preventFalseLinks ? '开启' : '关闭'}`,
-      `• 移动端精简引导：${this.ux.promptHint ? '开启' : '关闭'}`,
-      `• 处理进度提示：${this.ux.progress}`,
-      '',
-      '▸ 快捷修改命令',
-      '• /wx bubble on|off',
-      '• /wx links footnote|inline|strip-local',
-      '• /wx bluelink on|off',
-      '• /wx hint on|off',
-      '• /wx progress typing|milestone|off',
-      '• /wx chars <250-1800>',
+      '▸ 快捷修改（/wx <项> <值>）',
+      '• mode native|plain · table auto|native|card',
+      '• bubble on|off · chars <250-1800>',
+      '• links footnote|inline|strip-local',
+      '• bluelink on|off · hint on|off',
+      '• progress typing|milestone|off',
     ].join('\n');
   }
 
@@ -465,7 +465,26 @@ export class WeixinChannelAdapter implements ChannelAdapter {
     const val = (parts[1] ?? '').toLowerCase();
     let updatedSummary: string | null = null;
 
-    if (key === 'bubble' || key === 'bubbles' || key === 'split') {
+    if (key === 'mode' || key === 'render' || key === 'markdown') {
+      if (val === 'native' || val === 'md' || val === 'markdown') {
+        this.ux.renderMode = 'native';
+        updatedSummary = '已切换为原生 Markdown 渲染模式（native，保留表格/粗体/代码块给微信原生渲染）';
+      } else if (val === 'plain' || val === 'text') {
+        this.ux.renderMode = 'plain';
+        updatedSummary = '已切换为纯文本美化模式（plain，兼容旧版微信客户端）';
+      } else {
+        await this.sendPlainText(target, '用法：/wx mode native|plain');
+        return;
+      }
+    } else if (key === 'table' || key === 'tables') {
+      if (val === 'auto' || val === 'native' || val === 'card') {
+        this.ux.tableMode = val;
+        updatedSummary = `已切换表格渲染策略为 ${val}`;
+      } else {
+        await this.sendPlainText(target, '用法：/wx table auto|native|card');
+        return;
+      }
+    } else if (key === 'bubble' || key === 'bubbles' || key === 'split') {
       if (val === 'on' || val === 'auto' || val === 'true') {
         this.ux.bubbleSplit = 'auto';
         updatedSummary = '已开启多气泡语义拆分（auto）';

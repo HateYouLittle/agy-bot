@@ -5,8 +5,25 @@ export const DEFAULT_WEIXIN_TARGET_BUBBLE_CHARS = 550;
 
 export type WeixinLinkMode = 'footnote' | 'inline' | 'strip-local';
 export type WeixinBubbleSplitMode = 'auto' | 'off';
+export type WeixinRenderMode = 'native' | 'plain';
+export type WeixinTableMode = 'auto' | 'native' | 'card';
 
 export interface RenderWeixinMarkdownOptions {
+  /**
+   * How to render Markdown for Weixin:
+   * - `native`: preserve standard Markdown (headings, bold, inline/fenced code, tables, lists) for
+   *   modern Weixin ClawBot clients while still stripping local links and defanging false links.
+   * - `plain`: convert Markdown to stylized plain text for legacy plain-text clients.
+   */
+  renderMode?: WeixinRenderMode;
+  /**
+   * How to render Markdown tables:
+   * - `auto`: preserve native Markdown tables in `native` mode (Weixin supports horizontal scroll)
+   *   and fall back to mobile cards in `plain` mode.
+   * - `native`: always preserve raw Markdown tables.
+   * - `card`: always convert tables into vertical mobile cards / compact pairs.
+   */
+  tableMode?: WeixinTableMode;
   /** How to render links: extract external URLs to footnotes, keep inline, or only strip local links. */
   linkMode?: WeixinLinkMode;
   /** Insert a zero-width space before common code/file extensions so Weixin stops highlighting filenames as blue URLs. */
@@ -135,14 +152,166 @@ function renderTableBlock(header: string[], rows: string[][]): string[] {
   return rendered;
 }
 
-/** Render Markdown into clean, mobile-friendly plain text for the Weixin client. */
+function shouldKeepNativeTable(
+  renderMode: WeixinRenderMode,
+  tableMode: WeixinTableMode,
+): boolean {
+  if (tableMode === 'native') return true;
+  if (tableMode === 'card') return false;
+  return renderMode === 'native';
+}
+
+function processMarkdownTables(
+  text: string,
+  renderMode: WeixinRenderMode,
+  tableMode: WeixinTableMode,
+): string {
+  const sourceLines = text.split('\n');
+  const outLines: string[] = [];
+  for (let i = 0; i < sourceLines.length; i += 1) {
+    const line = sourceLines[i];
+    if (isTableRow(line) && i + 1 < sourceLines.length && isTableSeparator(sourceLines[i + 1])) {
+      const rawTableLines = [line, sourceLines[i + 1]];
+      const header = splitTableRow(line);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < sourceLines.length && isTableRow(sourceLines[i])) {
+        rawTableLines.push(sourceLines[i]);
+        rows.push(splitTableRow(sourceLines[i]));
+        i += 1;
+      }
+      i -= 1;
+
+      if (shouldKeepNativeTable(renderMode, tableMode)) {
+        if (outLines.length > 0 && outLines[outLines.length - 1] !== '') outLines.push('');
+        outLines.push(...rawTableLines, '');
+        continue;
+      }
+
+      const renderedTable = renderTableBlock(header, rows);
+      if (renderedTable.length > 0) {
+        if (outLines.length > 0 && outLines[outLines.length - 1] !== '') outLines.push('');
+        outLines.push(...renderedTable, '');
+      }
+      continue;
+    }
+    outLines.push(line);
+  }
+  return outLines.join('\n');
+}
+
+function renderWeixinNativeMarkdown(
+  markdown: string,
+  options: {
+    tableMode: WeixinTableMode;
+    linkMode: WeixinLinkMode;
+    preventFalseLinks: boolean;
+  },
+): string {
+  const { tableMode, linkMode, preventFalseLinks } = options;
+  const codeBlocks: string[] = [];
+  const inlineCodes: string[] = [];
+  const footnotes: string[] = [];
+  const footnoteIndexByUrl = new Map<string, number>();
+
+  const registerFootnote = (url: string): number => {
+    const existing = footnoteIndexByUrl.get(url);
+    if (existing !== undefined) return existing;
+    footnotes.push(url);
+    const num = footnotes.length;
+    footnoteIndexByUrl.set(url, num);
+    return num;
+  };
+
+  let text = String(markdown).replace(/\r\n?/g, '\n');
+
+  // 1. Protect fenced code blocks verbatim (keep ``` fences intact for native Weixin rendering).
+  text = text.replace(/```[^\n`]*\n?[\s\S]*?```/g, (match) => {
+    codeBlocks.push(match);
+    return `\u0000CODE${codeBlocks.length - 1}\u0000`;
+  });
+
+  // 2. Protect inline code spans verbatim (keep backticks for native code chips; never inject ZWSP inside).
+  text = text.replace(/`[^`\n]+`/g, (match) => {
+    inlineCodes.push(match);
+    return `\u0000INLINE${inlineCodes.length - 1}\u0000`;
+  });
+
+  // 3. Process Markdown tables according to tableMode (auto keeps native tables in native mode).
+  text = processMarkdownTables(text, 'native', tableMode);
+
+  // 4. Clean local file:// links and format external links per linkMode.
+  const renderLink = (rawLabel: string, rawUrl: string, isImage: boolean): string => {
+    const label = rawLabel.trim();
+    const url = rawUrl.trim();
+    if (!url) return label;
+    if (LOCAL_LINK_PROTOCOLS.test(url)) {
+      return formatLocalLinkLabel(label, url);
+    }
+    if (!label || label === url) return url;
+    if (linkMode === 'footnote' && WEB_LINK_PROTOCOLS.test(url)) {
+      const idx = registerFootnote(url);
+      return `${label} [${idx}]`;
+    }
+    if (linkMode === 'strip-local' && WEB_LINK_PROTOCOLS.test(url)) {
+      return isImage ? `${label} (${url})` : `[${label}](${url})`;
+    }
+    return `${label} (${url})`;
+  };
+
+  text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, label: string, url: string) =>
+    renderLink(label, url, true),
+  );
+  text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, label: string, url: string) =>
+    renderLink(label, url, false),
+  );
+  // Strip bare parenthesized local links like `foo.ts (file:///home/...)`.
+  text = text.replace(
+    /\s*\((?:file|vscode|cursor|sidecar|conversation):\/\/[^)\s]+\)/gi,
+    '',
+  );
+
+  // 5. Defang false filename links in prose/tables while keeping inline code & fenced blocks copy-paste clean.
+  if (preventFalseLinks) {
+    text = defangWeixinFalseLinks(text);
+  }
+
+  // 6. Restore protected inline code spans and fenced code blocks verbatim.
+  text = text.replace(/\u0000INLINE(\d+)\u0000/g, (_m, idx: string) => inlineCodes[Number(idx)] ?? '');
+  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx: string) => codeBlocks[Number(idx)] ?? '');
+
+  // 7. Append deduplicated external link footnotes when in footnote mode.
+  if (footnotes.length > 0) {
+    const footerLines = [
+      '📎 参考链接',
+      ...footnotes.map((url, idx) => `[${idx + 1}] ${url}`),
+    ];
+    text = `${text.trimEnd()}\n\n${footerLines.join('\n')}`;
+  }
+
+  // 8. Compress excessive blank lines.
+  text = text.replace(/\n{3,}/g, '\n\n');
+  return text.trim();
+}
+
+/** Render Markdown for the Weixin client (native Markdown by default, or stylized plain text). */
 export function renderWeixinMarkdown(
   markdown: string,
   options: RenderWeixinMarkdownOptions = {},
 ): string {
   if (!markdown) return '';
+  const renderMode: WeixinRenderMode = options.renderMode ?? 'native';
+  const tableMode: WeixinTableMode = options.tableMode ?? 'auto';
   const linkMode: WeixinLinkMode = options.linkMode ?? 'footnote';
   const preventFalseLinks = options.preventFalseLinks !== false;
+
+  if (renderMode === 'native') {
+    return renderWeixinNativeMarkdown(markdown, {
+      tableMode,
+      linkMode,
+      preventFalseLinks,
+    });
+  }
 
   const codeBlocks: string[] = [];
   const inlineCodes: string[] = [];
@@ -175,30 +344,8 @@ export function renderWeixinMarkdown(
     return `\u0000INLINE${inlineCodes.length - 1}\u0000`;
   });
 
-  // 3. Convert Markdown tables into mobile-readable cards or compact pairs.
-  const sourceLines = text.split('\n');
-  const outLines: string[] = [];
-  for (let i = 0; i < sourceLines.length; i += 1) {
-    const line = sourceLines[i];
-    if (isTableRow(line) && i + 1 < sourceLines.length && isTableSeparator(sourceLines[i + 1])) {
-      const header = splitTableRow(line);
-      const rows: string[][] = [];
-      i += 2;
-      while (i < sourceLines.length && isTableRow(sourceLines[i])) {
-        rows.push(splitTableRow(sourceLines[i]));
-        i += 1;
-      }
-      i -= 1;
-      const renderedTable = renderTableBlock(header, rows);
-      if (renderedTable.length > 0) {
-        if (outLines.length > 0 && outLines[outLines.length - 1] !== '') outLines.push('');
-        outLines.push(...renderedTable, '');
-      }
-      continue;
-    }
-    outLines.push(line);
-  }
-  text = outLines.join('\n');
+  // 3. Convert Markdown tables into mobile-readable cards or compact pairs (unless tableMode='native').
+  text = processMarkdownTables(text, 'plain', tableMode);
 
   // 4. Process links & images BEFORE stripping inline formatting.
   const renderLink = (rawLabel: string, rawUrl: string): string => {
@@ -421,20 +568,65 @@ export function splitWeixinBubbles(
     return splitWeixinText(text, maxChars);
   }
 
-  // Build atomic blocks: never split inside rendered code blocks (`【...代码】...────────`).
-  const rawParagraphs = text.split(/\n{2,}/);
-  const blocks: string[] = [];
-  for (let i = 0; i < rawParagraphs.length; i += 1) {
-    let block = rawParagraphs[i].trim();
-    if (!block) continue;
-    // Keep code fence blocks together if they contain blank lines inside.
-    if (/^【[^】]*代码】\n/.test(block) && !block.endsWith('────────')) {
-      while (i + 1 < rawParagraphs.length && !block.endsWith('────────')) {
-        i += 1;
-        block = `${block}\n\n${rawParagraphs[i]}`;
+  // Build atomic blocks: never split inside fenced code blocks (```...```) or rendered plain
+  // code blocks (`【...代码】...────────`), even when they contain internal blank lines.
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const rawBlocks: string[] = [];
+  let buf: string[] = [];
+  let inMarkdownFence = false;
+  let inPlainCodeBlock = false;
+
+  const flushBuf = () => {
+    const joined = buf.join('\n').trim();
+    if (joined) rawBlocks.push(joined);
+    buf = [];
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!inPlainCodeBlock && /^```/.test(trimmed)) {
+      if (!inMarkdownFence && buf.length > 0 && buf[buf.length - 1].trim() === '') {
+        flushBuf();
       }
+      inMarkdownFence = !inMarkdownFence;
+      buf.push(line);
+      continue;
     }
-    blocks.push(block);
+    if (!inMarkdownFence && /^【[^】]*代码】$/.test(trimmed)) {
+      inPlainCodeBlock = true;
+      buf.push(line);
+      continue;
+    }
+    if (inPlainCodeBlock && trimmed === '────────') {
+      buf.push(line);
+      inPlainCodeBlock = false;
+      continue;
+    }
+    if (!inMarkdownFence && !inPlainCodeBlock && trimmed === '') {
+      flushBuf();
+      continue;
+    }
+    buf.push(line);
+  }
+  flushBuf();
+
+  // Keep standalone headings attached to their immediately following block (e.g. a table or list)
+  // so a bubble never ends with a dangling orphan heading.
+  const blocks: string[] = [];
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    const blk = rawBlocks[i];
+    const isStandaloneHeading =
+      !blk.includes('\n') && /^(?:#{1,6}\s|[▎▸]\s)/.test(blk);
+    if (
+      isStandaloneHeading &&
+      i + 1 < rawBlocks.length &&
+      blk.length + 2 + rawBlocks[i + 1].length <= maxChars
+    ) {
+      blocks.push(`${blk}\n\n${rawBlocks[i + 1]}`);
+      i += 1;
+      continue;
+    }
+    blocks.push(blk);
   }
 
   if (blocks.length <= 1) {
@@ -453,7 +645,7 @@ export function splitWeixinBubbles(
 
   for (const block of blocks) {
     const isMajorSectionStart =
-      block.startsWith('▎ ') || block.startsWith('📎 参考链接');
+      /^#{1,2}\s/.test(block) || block.startsWith('▎ ') || block.startsWith('📎 参考链接');
 
     if (!current) {
       current = block;
@@ -642,6 +834,8 @@ export interface DeliverChunkedReplyOptions {
   text?: string;
   chunks?: string[];
   markdown?: boolean;
+  renderMode?: WeixinRenderMode;
+  tableMode?: WeixinTableMode;
   linkMode?: WeixinLinkMode;
   preventFalseLinks?: boolean;
   bubbleSplit?: WeixinBubbleSplitMode;
@@ -727,6 +921,8 @@ export async function deliverChunkedReply(
       options.markdown === false
         ? raw
         : renderWeixinMarkdown(raw, {
+            renderMode: options.renderMode,
+            tableMode: options.tableMode,
             linkMode: options.linkMode,
             preventFalseLinks: options.preventFalseLinks,
           });

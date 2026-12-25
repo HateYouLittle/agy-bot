@@ -40,12 +40,24 @@ import type {
   QuestionPrompt,
 } from './types.js';
 
-export const WEIXIN_MOBILE_FORMATTING_HINT = `# Channel Output Format (Weixin Mobile)
+export function buildWeixinMobileFormattingHint(renderMode: 'native' | 'plain' = 'native'): string {
+  if (renderMode === 'plain') {
+    return `# Channel Output Format (Weixin Mobile)
 This conversation is delivered to a Weixin mobile plain-text chat client:
 1. Lead with the conclusion in 1-2 short sentences, then use short paragraphs (2-3 sentences each) with clear blank lines.
 2. Prefer concise top-level lists over deeply nested bullets or wide multi-column tables.
 3. For local code or log references, write concise \`filename:line\` (for example \`weixin-stream.ts:249\`) instead of \`file://\` markdown links, which cannot be opened on mobile.
 4. Keep normal \`https://\` web links when the user needs to click them.`;
+  }
+  return `# Channel Output Format (Weixin Mobile)
+This conversation is delivered to a Weixin mobile client with native Markdown support (headings, bold, inline code, fenced code blocks, lists, and horizontally scrollable tables):
+1. Lead with the conclusion in 1-2 short sentences, then use short paragraphs (2-3 sentences each) with clear blank lines.
+2. Use clean standard Markdown tables with concise cell values when presenting structured comparisons or metrics; prefer clean lists for long prose.
+3. For local code or log references, write concise \`filename:line\` (for example \`weixin-stream.ts:249\`) instead of \`file://\` markdown links, which cannot be opened on mobile.
+4. Keep normal \`https://\` web links when the user needs to click them.`;
+}
+
+export const WEIXIN_MOBILE_FORMATTING_HINT = buildWeixinMobileFormattingHint('native');
 
 interface PendingInteraction {
   kind: 'approval' | 'question';
@@ -518,8 +530,10 @@ export class TurnCoordinator {
     const shouldInjectWeixinHint =
       target.channelType === 'weixin' &&
       (channelBinding?.type !== 'weixin' || channelBinding.ux.promptHint !== false);
+    const weixinRenderMode =
+      channelBinding?.type === 'weixin' ? channelBinding.ux.renderMode : 'native';
     const extraPromptParts = [
-      shouldInjectWeixinHint ? WEIXIN_MOBILE_FORMATTING_HINT : '',
+      shouldInjectWeixinHint ? buildWeixinMobileFormattingHint(weixinRenderMode) : '',
       opts?.extraPromptSection?.trim() ?? '',
     ].filter(Boolean);
 
