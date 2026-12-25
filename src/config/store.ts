@@ -69,8 +69,11 @@ export function upsertHomeEnvSecret(key: string, value: string, customHome?: str
     }
   }
 
-  writeTextAtomic(envFile, `${nextLines.filter((l, idx) => idx < nextLines.length - 1 || l !== '').join('\n')}\n`);
-  chmodSync(envFile, 0o600);
+  writeTextAtomic(
+    envFile,
+    `${nextLines.filter((l, idx) => idx < nextLines.length - 1 || l !== '').join('\n')}\n`,
+    { mode: 0o600 },
+  );
   process.env[cleanKey] = value;
   return `env:${cleanKey}`;
 }
@@ -81,17 +84,37 @@ export function ensureDir(dirPath: string): void {
   }
 }
 
-export function writeJsonAtomic(filePath: string, data: unknown): void {
+export function writeJsonAtomic(
+  filePath: string,
+  data: unknown,
+  options?: { mode?: number },
+): void {
   ensureDir(dirname(filePath));
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: options?.mode,
+  });
+  if (options?.mode !== undefined) {
+    chmodSync(tmpPath, options.mode);
+  }
   renameSync(tmpPath, filePath);
 }
 
-export function writeTextAtomic(filePath: string, text: string): void {
+export function writeTextAtomic(
+  filePath: string,
+  text: string,
+  options?: { mode?: number },
+): void {
   ensureDir(dirname(filePath));
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpPath, text, 'utf8');
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(tmpPath, text, {
+    encoding: 'utf8',
+    mode: options?.mode,
+  });
+  if (options?.mode !== undefined) {
+    chmodSync(tmpPath, options.mode);
+  }
   renameSync(tmpPath, filePath);
 }
 
@@ -130,7 +153,7 @@ export function initHomeStorage(customHome?: string): GlobalConfig {
     },
     logging: { level: 'info' },
   });
-  writeJsonAtomic(paths.configFile, config);
+  writeJsonAtomic(paths.configFile, config, { mode: 0o600 });
   return config;
 }
 
@@ -146,5 +169,5 @@ export function loadGlobalConfig(customHome?: string): GlobalConfig {
 export function saveGlobalConfig(config: GlobalConfig, customHome?: string): void {
   const paths = getHomePaths(customHome);
   const validated = GlobalConfigSchema.parse(config);
-  writeJsonAtomic(paths.configFile, validated);
+  writeJsonAtomic(paths.configFile, validated, { mode: 0o600 });
 }

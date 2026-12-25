@@ -63,6 +63,7 @@ export interface TelegramChannelAdapterOptions {
 }
 
 const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_TELEGRAM_MEDIA_BYTES = 25 * 1024 * 1024;
 const TELEGRAM_BOT_COMMANDS = [
   { command: 'menu', description: '打开交互控制台' },
   { command: 'new', description: '开始新会话' },
@@ -387,7 +388,19 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       try {
         const info = await api.getFile(fileId);
         if (!info.file_path) return;
+        if (typeof info.file_size === 'number' && info.file_size > MAX_TELEGRAM_MEDIA_BYTES) {
+          this.log(
+            `Telegram attachment skipped (fileId=${fileId}): size ${info.file_size} exceeds ${MAX_TELEGRAM_MEDIA_BYTES} bytes`,
+          );
+          return;
+        }
         const buf = await api.downloadFile(info.file_path);
+        if (buf.length > MAX_TELEGRAM_MEDIA_BYTES) {
+          this.log(
+            `Telegram attachment skipped (fileId=${fileId}): downloaded ${buf.length} bytes exceeds ${MAX_TELEGRAM_MEDIA_BYTES} bytes`,
+          );
+          return;
+        }
         if (!existsSync(inboxDir)) {
           mkdirSync(inboxDir, { recursive: true });
         }

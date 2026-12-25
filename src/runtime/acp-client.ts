@@ -44,6 +44,7 @@ interface PendingRequestEntry {
 
 export class AcpClient extends EventEmitter {
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private startingPromise: Promise<void> | null = null;
   private nextId = 1;
   private buffer = '';
   private stderrTail: string[] = [];
@@ -51,6 +52,7 @@ export class AcpClient extends EventEmitter {
   private initialized = false;
   private permissionHandler: PermissionHandler | null = null;
   private questionHandler: QuestionHandler | null = null;
+  private static readonly MAX_STDOUT_BUFFER_CHARS = 16 * 1024 * 1024;
 
   constructor(private readonly options: AcpClientOptions) {
     super();
@@ -73,55 +75,79 @@ export class AcpClient extends EventEmitter {
   }
 
   async start(): Promise<void> {
-    if (this.proc) return;
-
-    const args = ['acp'];
-    if (this.options.includeDefaultCustomizations === false) {
-      args.push('--include-default-customizations=false');
-    }
-    if (this.options.geminiDir) {
-      args.push('--gemini-dir', this.options.geminiDir);
-    }
-    if (this.options.appDataDir) {
-      args.push('--app-data-dir', this.options.appDataDir);
-    }
-    if (this.options.sandbox) {
-      args.push('--sandbox');
-    }
-    for (const dir of this.options.addDirs ?? []) {
-      args.push('--add-dir', dir);
+    if (this.proc && this.initialized) return;
+    if (this.startingPromise) {
+      await this.startingPromise;
+      return;
     }
 
-    const proc = spawn(this.options.agyBinary, args, {
-      cwd: this.options.cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...(this.options.env ?? {}) },
-    });
-    this.proc = proc;
-
-    proc.stdout.on('data', (chunk: Buffer) => this.handleStdout(chunk));
-    proc.stderr.on('data', (chunk: Buffer) => {
-      const lines = chunk.toString('utf8').split('\n').filter(Boolean);
-      this.stderrTail.push(...lines);
-      if (this.stderrTail.length > 100) {
-        this.stderrTail.splice(0, this.stderrTail.length - 100);
+    this.startingPromise = (async () => {
+      const args = ['acp'];
+      if (this.options.includeDefaultCustomizations === false) {
+        args.push('--include-default-customizations=false');
       }
-    });
-    proc.on('exit', (code, signal) => {
-      this.proc = null;
-      this.initialized = false;
-      const reason = new Error(
-        `agy acp exited (code=${code}, signal=${signal})${this.stderrTail.length ? `: ${this.stderrTail.slice(-5).join(' | ')}` : ''}`,
-      );
-      for (const [, entry] of this.pending) {
-        if (entry.timer) clearTimeout(entry.timer);
-        entry.reject(reason);
+      if (this.options.geminiDir) {
+        args.push('--gemini-dir', this.options.geminiDir);
       }
-      this.pending.clear();
-      this.emit('exit', { code, signal });
-    });
+      if (this.options.appDataDir) {
+        args.push('--app-data-dir', this.options.appDataDir);
+      }
+      if (this.options.sandbox) {
+        args.push('--sandbox');
+      }
+      for (const dir of this.options.addDirs ?? []) {
+        args.push('--add-dir', dir);
+      }
 
-    await this.initialize();
+      const proc = spawn(this.options.agyBinary, args, {
+        cwd: this.options.cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, ...(this.options.env ?? {}) },
+      });
+      this.proc = proc;
+
+      const rejectAllPending = (reason: Error) => {
+        for (const [, entry] of this.pending) {
+          if (entry.timer) clearTimeout(entry.timer);
+          entry.reject(reason);
+        }
+        this.pending.clear();
+      };
+
+      proc.stdin.on('error', () => {
+        // Ignore EPIPE when child exits mid-write; exit/error handlers reject pending requests
+      });
+      proc.on('error', (err) => {
+        this.proc = null;
+        this.initialized = false;
+        rejectAllPending(new Error(`agy acp spawn error: ${err.message}`));
+      });
+      proc.stdout.on('data', (chunk: Buffer) => this.handleStdout(chunk));
+      proc.stderr.on('data', (chunk: Buffer) => {
+        const lines = chunk.toString('utf8').split('\n').filter(Boolean);
+        this.stderrTail.push(...lines);
+        if (this.stderrTail.length > 100) {
+          this.stderrTail.splice(0, this.stderrTail.length - 100);
+        }
+      });
+      proc.on('exit', (code, signal) => {
+        this.proc = null;
+        this.initialized = false;
+        const reason = new Error(
+          `agy acp exited (code=${code}, signal=${signal})${this.stderrTail.length ? `: ${this.stderrTail.slice(-5).join(' | ')}` : ''}`,
+        );
+        rejectAllPending(reason);
+        this.emit('exit', { code, signal });
+      });
+
+      await this.initialize();
+    })();
+
+    try {
+      await this.startingPromise;
+    } finally {
+      this.startingPromise = null;
+    }
   }
 
   private async initialize(): Promise<unknown> {
@@ -297,6 +323,10 @@ export class AcpClient extends EventEmitter {
 
   private handleStdout(chunk: Buffer): void {
     this.buffer += chunk.toString('utf8');
+    if (this.buffer.length > AcpClient.MAX_STDOUT_BUFFER_CHARS) {
+      const lastNewline = this.buffer.lastIndexOf('\n');
+      this.buffer = lastNewline === -1 ? '' : this.buffer.slice(lastNewline + 1);
+    }
     let idx = this.buffer.indexOf('\n');
     while (idx !== -1) {
       const line = this.buffer.slice(0, idx).trim();

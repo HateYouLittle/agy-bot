@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, realpathSync } from 'node:fs';
-import { relative, resolve } from 'node:path';
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -36,10 +36,11 @@ export function validateArtifactPath(
   const paths = getBotPaths(botId, customHome);
   const resolved = resolve(paths.workspaceDir, filePath);
   const allowedLogicalRoots = [paths.workspaceDir, ...bot.runtime.extraDirs].map((d) => resolve(d));
-  const insideLogical = allowedLogicalRoots.some((root) => {
-    const rel = relative(root, resolved);
-    return rel !== '' && !rel.startsWith('..') && !rel.includes('../');
-  });
+  const isInsideRoot = (root: string, target: string): boolean => {
+    const rel = relative(root, target);
+    return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  };
+  const insideLogical = allowedLogicalRoots.some((root) => isInsideRoot(root, resolved));
   if (!insideLogical) {
     throw new Error(
       `Security check failed: "${filePath}" is outside bot "${botId}" workspace and extraDirs`,
@@ -49,14 +50,14 @@ export function validateArtifactPath(
     throw new Error(`Artifact file does not exist: ${resolved}`);
   }
   const realFile = realpathSync(resolved);
+  if (!statSync(realFile).isFile()) {
+    throw new Error(`Artifact path must be a regular file: ${filePath}`);
+  }
   const allowedRealRoots = allowedLogicalRoots
     .filter((d) => existsSync(d))
     .map((d) => realpathSync(d));
 
-  const isInside = allowedRealRoots.some((root) => {
-    const rel = relative(root, realFile);
-    return rel !== '' && !rel.startsWith('..') && !rel.includes('../');
-  });
+  const isInside = allowedRealRoots.some((root) => isInsideRoot(root, realFile));
   if (!isInside) {
     throw new Error(
       `Security check failed: "${filePath}" resolves via symlink outside bot "${botId}" workspace`,
@@ -141,17 +142,18 @@ export function createHermesMcpServer(botId: string, customHome?: string): McpSe
 
   server.tool(
     'memory_delete',
-    'Delete a memory note by id or key.',
+    'Delete a memory note by id or key, optionally scoped to "memory" or "user".',
     {
       idOrKey: z.string().min(1),
+      scope: z.enum(['memory', 'user']).optional(),
     },
-    async ({ idOrKey }) => {
-      const deleted = store.deleteMemoryNote(idOrKey);
+    async ({ idOrKey, scope }) => {
+      const deleted = store.deleteMemoryNote(idOrKey, scope);
       if (deleted) {
         syncBotMemoryMarkdown(botId, store, {
           customHome,
           commitGit: true,
-          commitMessage: `[memory] Delete ${idOrKey}`,
+          commitMessage: `[memory] Delete ${scope ? `${scope}/` : ''}${idOrKey}`,
         });
       }
       return {

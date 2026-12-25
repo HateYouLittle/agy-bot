@@ -17,6 +17,7 @@ const FILE_UPLOAD_TIMEOUT_MS = 120_000;
 const FILE_SEND_TIMEOUT_MS = 60_000;
 const FILE_DOWNLOAD_TIMEOUT_MS = 60_000;
 export const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_FEISHU_MEDIA_BYTES = 50 * 1024 * 1024;
 
 const FEISHU_FILE_ERROR_MAP = new Map<number, string>([
   [99991672, '缺少 im:resource 文件读写权限，请在飞书开放平台开通 im:resource 权限。'],
@@ -267,19 +268,35 @@ export async function downloadFeishuMedia(
   return attachments;
 }
 
-async function readResourceStreamToBuffer(resp: unknown): Promise<Buffer> {
-  if (Buffer.isBuffer(resp)) return resp;
+async function readResourceStreamToBuffer(
+  resp: unknown,
+  maxBytes = MAX_FEISHU_MEDIA_BYTES,
+): Promise<Buffer> {
+  if (Buffer.isBuffer(resp)) {
+    if (resp.length > maxBytes) {
+      throw new Error(`文件体积超过上限 (${Math.round(maxBytes / (1024 * 1024))} MB)`);
+    }
+    return resp;
+  }
   if (resp && typeof (resp as { getReadableStream?: () => NodeJS.ReadableStream }).getReadableStream === 'function') {
     const stream = (resp as { getReadableStream: () => NodeJS.ReadableStream }).getReadableStream();
     const chunks: Buffer[] = [];
+    let total = 0;
     for await (const chunk of stream) {
-      chunks.push(
-        Buffer.isBuffer(chunk)
-          ? chunk
-          : typeof chunk === 'string'
-            ? Buffer.from(chunk, 'utf8')
-            : Buffer.from(chunk),
-      );
+      const buf = Buffer.isBuffer(chunk)
+        ? chunk
+        : typeof chunk === 'string'
+          ? Buffer.from(chunk, 'utf8')
+          : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        const destroyable = stream as unknown as { destroy?: () => void };
+        if (typeof destroyable.destroy === 'function') {
+          destroyable.destroy();
+        }
+        throw new Error(`文件体积超过上限 (${Math.round(maxBytes / (1024 * 1024))} MB)`);
+      }
+      chunks.push(buf);
     }
     return Buffer.concat(chunks);
   }

@@ -26,7 +26,7 @@ import {
   resolveBase64ImageMimeType,
   stripBase64DataUrlPrefix,
 } from './image-mime.js';
-import { evaluateChannelAccess } from './router.js';
+import { evaluateChannelAccess, evaluateInboundPreflightAccess } from './router.js';
 import type { SessionStore } from './session-store.js';
 import type {
   ApprovalDecision,
@@ -365,6 +365,22 @@ export class TurnCoordinator {
     adapter: ChannelAdapter,
     action: CardActionEvent,
   ): Promise<Record<string, unknown> | void> {
+    // Verify operator authorization against channel access policy before executing any card action
+    const bot = new BotRegistry(this.options.customHome).getBot(adapter.botId);
+    const binding = bot.channels.find((c) => c.id === adapter.channelId);
+    if (binding) {
+      const actionTarget = this.resolveCardActionTarget(adapter, action);
+      const access = evaluateInboundPreflightAccess(binding, {
+        chatType: actionTarget.chatType,
+        chatId: actionTarget.chatId,
+        senderId: action.operatorId,
+        mentionsBot: true,
+      });
+      if (!access.allowed) {
+        return { toast: { type: 'error', content: '无权限操作此 Bot' } };
+      }
+    }
+
     const kind = String(action.value.kind ?? '');
 
     if (kind === 'stream_stop') {
@@ -666,8 +682,12 @@ export class TurnCoordinator {
 
       // Rotate stream card so interaction card appears cleanly below progress, and new answer card appears below it
       await ctx.stream.rotate();
-      const cardRef = await ctx.adapter.sendApprovalCard(ctx.target, prompt);
-      ctx.stream.interactionPresented();
+      let cardRef: InteractiveCardRef;
+      try {
+        cardRef = await ctx.adapter.sendApprovalCard(ctx.target, prompt);
+      } finally {
+        ctx.stream.interactionPresented();
+      }
 
       return await new Promise((resolve) => {
         this.pendingInteractions.set(requestId, {
@@ -700,8 +720,12 @@ export class TurnCoordinator {
       };
 
       await ctx.stream.rotate();
-      const cardRef = await ctx.adapter.sendQuestionCard(ctx.target, prompt);
-      ctx.stream.interactionPresented();
+      let cardRef: InteractiveCardRef;
+      try {
+        cardRef = await ctx.adapter.sendQuestionCard(ctx.target, prompt);
+      } finally {
+        ctx.stream.interactionPresented();
+      }
 
       return await new Promise((resolve) => {
         this.pendingInteractions.set(requestId, {

@@ -20,6 +20,11 @@ export type TurnExecutor = (message: InboundMessage, steerNotes: string[]) => Pr
 export class BusyTurnDispatcher {
   private readonly active = new Map<string, ActiveTurnHandle>();
   private readonly queues = new Map<string, InboundMessage[]>();
+  private readonly maxQueuePerChat: number;
+
+  constructor(options?: { maxQueuePerChat?: number }) {
+    this.maxQueuePerChat = Math.max(1, options?.maxQueuePerChat ?? 20);
+  }
 
   isBusy(chatKey: string): boolean {
     return this.active.has(chatKey);
@@ -50,16 +55,19 @@ export class BusyTurnDispatcher {
   /**
    * Enqueues or runs a turn for chatKey.
    * Returns `{ queued: true, position }` if another turn is already running,
-   * or `{ queued: false }` once started (awaiting completion only when `awaitCompletion` is false it returns immediately? No, it runs async and drains queue).
+   * or `{ queued: false }` once started.
    */
   dispatch(
     message: InboundMessage,
     executor: TurnExecutor,
     onQueued?: (position: number) => Promise<void> | void,
-  ): { queued: boolean; position: number; done: Promise<void> } {
+  ): { queued: boolean; position: number; dropped?: boolean; done: Promise<void> } {
     const chatKey = message.target.chatKey;
     if (this.active.has(chatKey)) {
       const q = this.queues.get(chatKey) ?? [];
+      if (q.length >= this.maxQueuePerChat) {
+        return { queued: true, position: q.length, dropped: true, done: Promise.resolve() };
+      }
       q.push(message);
       this.queues.set(chatKey, q);
       const position = q.length;

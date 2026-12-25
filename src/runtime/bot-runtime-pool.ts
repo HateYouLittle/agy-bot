@@ -13,6 +13,7 @@ export interface BotRuntimePoolOptions {
 
 export class BotRuntimePool {
   private readonly clients = new Map<string, AcpClient>();
+  private readonly starting = new Map<string, Promise<AcpClient>>();
 
   constructor(private readonly options: BotRuntimePoolOptions = {}) {}
 
@@ -22,33 +23,49 @@ export class BotRuntimePool {
       return existing;
     }
 
-    const globalConfig = loadGlobalConfig(this.options.customHome);
-    const registry = new BotRegistry(this.options.customHome);
-    const bot = registry.getBot(botId);
-    const paths = getBotPaths(botId, this.options.customHome);
-    new WorkspaceSync(this.options.customHome).syncBotWorkspace(bot);
+    const inFlight = this.starting.get(botId);
+    if (inFlight) {
+      return await inFlight;
+    }
 
-    const client = new AcpClient({
-      agyBinary: detectAgyBinary(globalConfig.agyBinary),
-      cwd: paths.workspaceDir,
-      geminiDir: bot.isolation.shieldHostGeminiConfig ? paths.geminiIsolatedDir : undefined,
-      appDataDir: bot.isolation.shieldHostGeminiConfig
-        ? undefined
-        : join(paths.geminiIsolatedDir, 'antigravity-cli'),
-      includeDefaultCustomizations: bot.isolation.includeDefaultCustomizations,
-      sandbox: bot.runtime.sandbox,
-      addDirs: bot.runtime.extraDirs,
-    });
+    const startup = (async (): Promise<AcpClient> => {
+      const globalConfig = loadGlobalConfig(this.options.customHome);
+      const registry = new BotRegistry(this.options.customHome);
+      const bot = registry.getBot(botId);
+      const paths = getBotPaths(botId, this.options.customHome);
+      new WorkspaceSync(this.options.customHome).syncBotWorkspace(bot);
 
-    client.on('exit', () => {
-      if (this.clients.get(botId) === client) {
-        this.clients.delete(botId);
+      const client = new AcpClient({
+        agyBinary: detectAgyBinary(globalConfig.agyBinary),
+        cwd: paths.workspaceDir,
+        geminiDir: bot.isolation.shieldHostGeminiConfig ? paths.geminiIsolatedDir : undefined,
+        appDataDir: bot.isolation.shieldHostGeminiConfig
+          ? undefined
+          : join(paths.geminiIsolatedDir, 'antigravity-cli'),
+        includeDefaultCustomizations: bot.isolation.includeDefaultCustomizations,
+        sandbox: bot.runtime.sandbox,
+        addDirs: bot.runtime.extraDirs,
+      });
+
+      client.on('exit', () => {
+        if (this.clients.get(botId) === client) {
+          this.clients.delete(botId);
+        }
+      });
+
+      await client.start();
+      this.clients.set(botId, client);
+      return client;
+    })();
+
+    this.starting.set(botId, startup);
+    try {
+      return await startup;
+    } finally {
+      if (this.starting.get(botId) === startup) {
+        this.starting.delete(botId);
       }
-    });
-
-    await client.start();
-    this.clients.set(botId, client);
-    return client;
+    }
   }
 
   getRunningClient(botId: string): AcpClient | undefined {

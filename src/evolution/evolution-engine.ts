@@ -186,6 +186,7 @@ export class EvolutionEngine {
   }
 
   startBackgroundConsolidators(): void {
+    this.stop();
     const bots = new BotRegistry(this.options.customHome).listBots();
     for (const bot of bots) {
       const intervalMin = bot.evolution.consolidationIntervalMinutes;
