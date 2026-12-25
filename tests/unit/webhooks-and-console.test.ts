@@ -243,6 +243,89 @@ describe('Webhooks & Web Console on ControlPlaneServer', () => {
       expect(runsData.runs).toHaveLength(2);
       expect(runsData.runs[0].status).toBe('suppressed');
       expect(runsData.runs[1].status).toBe('ok');
+
+      // 11. HMAC-V2 auth (life-assistant reminder envelope) + X-Request-ID deduplication + replay rejection
+      const createHmacV2 = await fetch(`${base}/api/v1/bots/alpha/hooks`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: 'life-assistant',
+          name: 'Life Assistant',
+          authMode: 'hmac-v2',
+          action: 'text',
+          promptTemplate: '{{payload}}',
+        }),
+      });
+      expect(createHmacV2.status).toBe(201);
+      const hmacV2Hook = (await createHmacV2.json()) as { generatedSecret: string };
+
+      const lifePayload = JSON.stringify({
+        event_type: 'life_assistant.reminder',
+        notification: {
+          profileId: 'default',
+          source: 'daily_brief',
+          title: '每日早报',
+          body: '今天多云 12°C，无调休，今日待办 2 项。',
+          createdAt: '2026-12-25T07:00:00+08:00',
+        },
+      });
+      const nowSec = String(Math.floor(Date.now() / 1000));
+      const v2Sig = createHmac('sha256', hmacV2Hook.generatedSecret)
+        .update(`${nowSec}.${lifePayload}`)
+        .digest('hex');
+
+      // Reject expired timestamp (> 5 min skew)
+      const oldSec = String(Math.floor(Date.now() / 1000) - 600);
+      const staleSig = createHmac('sha256', hmacV2Hook.generatedSecret)
+        .update(`${oldSec}.${lifePayload}`)
+        .digest('hex');
+      const staleResp = await fetch(`${base}/api/v1/hooks/alpha/life-assistant`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-webhook-timestamp': oldSec,
+          'x-webhook-signature-v2': staleSig,
+          'x-request-id': 'req-stale-1',
+        },
+        body: lifePayload,
+      });
+      expect(staleResp.status).toBe(401);
+
+      // Accept fresh HMAC-V2 signed reminder and extract clean title/body
+      const v2Resp = await fetch(`${base}/api/v1/hooks/alpha/life-assistant`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-webhook-timestamp': nowSec,
+          'x-webhook-signature-v2': v2Sig,
+          'x-request-id': 'req-life-001',
+        },
+        body: lifePayload,
+      });
+      expect(v2Resp.status).toBe(200);
+      const v2Data = (await v2Resp.json()) as { status: string; delivered: boolean };
+      expect(v2Data.status).toBe('ok');
+      expect(v2Data.delivered).toBe(true);
+      expect(sentCards).toHaveLength(2);
+      expect(sentCards[1].md).toContain('每日早报');
+      expect(sentCards[1].md).toContain('今天多云 12°C');
+
+      // Duplicate X-Request-ID is suppressed without double-delivering
+      const dupResp = await fetch(`${base}/api/v1/hooks/alpha/life-assistant`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-webhook-timestamp': nowSec,
+          'x-webhook-signature-v2': v2Sig,
+          'x-request-id': 'req-life-001',
+        },
+        body: lifePayload,
+      });
+      expect(dupResp.status).toBe(200);
+      const dupData = (await dupResp.json()) as { status: string; delivered: boolean };
+      expect(dupData.status).toBe('suppressed');
+      expect(dupData.delivered).toBe(false);
+      expect(sentCards).toHaveLength(2);
     } finally {
       await server.stop();
       evolutionEngine.stop();

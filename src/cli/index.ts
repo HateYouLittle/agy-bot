@@ -1021,7 +1021,7 @@ export function buildCli(): Command {
     .command('add <botId> <hookId>')
     .description('Create a webhook endpoint on a bot (auto-generates secret in 0600 .env if omitted)')
     .option('--name <name>', 'Display name')
-    .option('--auth <mode>', 'bearer, github-hmac, or either', 'either')
+    .option('--auth <mode>', 'bearer, github-hmac, hmac-v2, or either', 'either')
     .option('--action <action>', 'prompt or text', 'prompt')
     .option('--model <model>', 'Optional model override for prompt action')
     .option('--template <text>', 'Prompt/text template with {{event}}, {{source}}, {{subject}}, {{payload}}')

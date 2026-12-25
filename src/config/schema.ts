@@ -150,7 +150,7 @@ export const WebhookEndpointSchema = z.object({
   enabled: z.boolean().default(true),
   /** Raw secret or env:VAR_NAME */
   secret: z.string().min(1),
-  authMode: z.enum(['bearer', 'github-hmac', 'either']).default('either'),
+  authMode: z.enum(['bearer', 'github-hmac', 'hmac-v2', 'either']).default('either'),
   action: z.enum(['prompt', 'text']).default('prompt'),
   promptTemplate: z
     .string()

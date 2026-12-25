@@ -61,11 +61,16 @@ function getHeader(headers: Record<string, string | string[] | undefined>, name:
   return raw ?? '';
 }
 
+const HMAC_V2_MAX_SKEW_SECONDS = 300;
+const REQUEST_ID_TTL_MS = 60 * 60_000;
+const REQUEST_ID_MAX_ENTRIES = 512;
+
 export function verifyWebhookAuth(
   endpoint: WebhookEndpointConfig,
   rawBody: Buffer,
   headers: Record<string, string | string[] | undefined>,
   extraEnv?: Record<string, string>,
+  nowMs = Date.now(),
 ): boolean {
   const secret = resolveSecretValue(endpoint.secret, extraEnv);
 
@@ -87,9 +92,28 @@ export function verifyWebhookAuth(
     return safeEqualString(sig, expected);
   };
 
+  const checkHmacV2 = (): boolean => {
+    const tsRaw = getHeader(headers, 'x-webhook-timestamp').trim();
+    let sig = getHeader(headers, 'x-webhook-signature-v2').trim().toLowerCase();
+    if (!tsRaw || !sig) return false;
+    if (sig.startsWith('sha256=')) sig = sig.slice(7);
+    if (!/^\d+$/.test(tsRaw) || !/^[0-9a-f]{64}$/.test(sig)) return false;
+    const tsSec = Number(tsRaw);
+    const nowSec = Math.floor(nowMs / 1000);
+    if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > HMAC_V2_MAX_SKEW_SECONDS) {
+      return false;
+    }
+    const expected = createHmac('sha256', secret)
+      .update(`${tsRaw}.`)
+      .update(rawBody)
+      .digest('hex');
+    return safeEqualString(sig, expected);
+  };
+
   if (endpoint.authMode === 'bearer') return checkBearer();
   if (endpoint.authMode === 'github-hmac') return checkGithubHmac();
-  return checkBearer() || checkGithubHmac();
+  if (endpoint.authMode === 'hmac-v2') return checkHmacV2();
+  return checkBearer() || checkGithubHmac() || checkHmacV2();
 }
 
 export function renderWebhookTemplate(
@@ -132,13 +156,22 @@ function extractWebhookFields(
   try {
     const parsed = JSON.parse(rawText) as Record<string, unknown>;
     if (parsed && typeof parsed === 'object') {
+      const notification =
+        parsed.notification && typeof parsed.notification === 'object'
+          ? (parsed.notification as Record<string, unknown>)
+          : undefined;
+
       if (typeof parsed.event === 'string' && parsed.event.trim()) {
         event = parsed.event.trim();
+      } else if (typeof parsed.event_type === 'string' && parsed.event_type.trim()) {
+        event = parsed.event_type.trim();
       } else if (typeof parsed.action === 'string' && ghEvent) {
         event = `${ghEvent}.${parsed.action}`;
       }
       if (typeof parsed.source === 'string' && parsed.source.trim()) {
         source = parsed.source.trim();
+      } else if (typeof notification?.source === 'string' && notification.source.trim()) {
+        source = notification.source.trim();
       } else if (typeof parsed.from === 'string' && parsed.from.trim()) {
         source = parsed.from.trim();
       } else if (
@@ -151,6 +184,8 @@ function extractWebhookFields(
 
       if (typeof parsed.subject === 'string' && parsed.subject.trim()) {
         subject = parsed.subject.trim();
+      } else if (typeof notification?.title === 'string' && notification.title.trim()) {
+        subject = notification.title.trim();
       } else if (typeof parsed.title === 'string' && parsed.title.trim()) {
         subject = parsed.title.trim();
       } else if (
@@ -167,7 +202,13 @@ function extractWebhookFields(
         subject = String((parsed.pull_request as { title: string }).title);
       }
 
-      if (typeof parsed.body === 'string' && parsed.body.trim() && Object.keys(parsed).length <= 8) {
+      if (typeof notification?.body === 'string' && notification.body.trim()) {
+        payloadText = notification.body.trim();
+      } else if (
+        typeof parsed.body === 'string' &&
+        parsed.body.trim() &&
+        Object.keys(parsed).length <= 8
+      ) {
         payloadText = parsed.body.trim();
       } else {
         payloadText = JSON.stringify(parsed, null, 2);
@@ -186,9 +227,29 @@ function extractWebhookFields(
 
 export class WebhookService {
   private readonly log: (msg: string) => void;
+  private readonly seenRequestIds = new Map<string, number>();
 
   constructor(private readonly options: WebhookServiceOptions) {
     this.log = options.onLog ?? (() => {});
+  }
+
+  private checkDuplicateRequestId(botId: string, hookId: string, requestId: string): boolean {
+    const trimmed = requestId.trim();
+    if (!trimmed) return false;
+    const now = Date.now();
+    for (const [key, expiresAt] of this.seenRequestIds) {
+      if (expiresAt <= now) this.seenRequestIds.delete(key);
+    }
+    const scopedKey = `${botId}:${hookId}:${trimmed}`;
+    if (this.seenRequestIds.has(scopedKey)) {
+      return true;
+    }
+    this.seenRequestIds.set(scopedKey, now + REQUEST_ID_TTL_MS);
+    if (this.seenRequestIds.size > REQUEST_ID_MAX_ENTRIES) {
+      const oldest = this.seenRequestIds.keys().next().value;
+      if (oldest) this.seenRequestIds.delete(oldest);
+    }
+    return false;
   }
 
   private resolveTarget(
@@ -276,6 +337,30 @@ export class WebhookService {
     }
     if (!authed) {
       throw new WebhookHttpError(401, 'Invalid webhook signature or secret');
+    }
+
+    const requestId = getHeader(headers, 'x-request-id').trim();
+    if (requestId && this.checkDuplicateRequestId(botId, hookId, requestId)) {
+      const store = this.options.sessionStore.getStore(botId);
+      const run = store.recordWebhookRun({
+        hookId: hook.id,
+        event: 'duplicate',
+        source: 'idempotency',
+        subject: hook.name,
+        status: 'suppressed',
+        delivered: false,
+        summary: `Duplicate X-Request-ID ${requestId} suppressed`,
+        error: null,
+      });
+      return {
+        ok: true,
+        botId,
+        hookId: hook.id,
+        status: 'suppressed',
+        delivered: false,
+        summary: `Duplicate X-Request-ID ${requestId} suppressed`,
+        run,
+      };
     }
 
     const rawText = rawBody.toString('utf8').trim();
