@@ -27,7 +27,11 @@ export class AgyBotGateway {
   private readonly log: (msg: string) => void;
 
   constructor(private readonly options: GatewayDaemonOptions = {}) {
-    this.log = options.logger ?? ((m) => console.log(`[agy-bot] ${m}`));
+    const baseLog = options.logger ?? ((m) => console.log(`[agy-bot] ${m}`));
+    this.log = (m: string) => {
+      baseLog(m);
+      this.controlServer?.appendLog(m);
+    };
     const cfg = loadGlobalConfig(options.customHome);
     const controlUrl = cfg.controlPlane.enabled
       ? `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}`

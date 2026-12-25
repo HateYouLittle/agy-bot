@@ -72,6 +72,22 @@ export interface CreateCronJobInput {
   enabled?: boolean;
 }
 
+export interface UpdateCronJobInput {
+  name?: string;
+  schedule?: string;
+  timezone?: string;
+  jobType?: CronJobType;
+  prompt?: string;
+  model?: string | null;
+  preflightCmd?: string | null;
+  silentToken?: string | null;
+  channelId?: string;
+  chatId?: string;
+  chatType?: 'p2p' | 'group';
+  threadId?: string | null;
+  enabled?: boolean;
+}
+
 export interface CronRunOutcome {
   job: CronJobRecord;
   status: 'ok' | 'skipped' | 'error';
@@ -116,8 +132,8 @@ function defaultRunPreflight(cmd: string, cwd: string): Promise<PreflightResult>
       ['-c', cmd],
       {
         cwd: existsSync(cwd) ? cwd : undefined,
-        timeout: 15_000,
-        maxBuffer: 256 * 1024,
+        timeout: 120_000,
+        maxBuffer: 512 * 1024,
       },
       (err, stdout, stderr) => {
         if (!err) {
@@ -275,20 +291,68 @@ export class SchedulerService {
   }
 
   setJobEnabled(botId: string, ref: string, enabled: boolean): CronJobRecord {
+    return this.updateJob(botId, ref, { enabled });
+  }
+
+  updateJob(botId: string, ref: string, patch: UpdateCronJobInput): CronJobRecord {
     const resolved = this.resolveJobByRef(botId, ref);
     if (!resolved.job) {
       throw new Error(resolved.error ?? '定时任务不存在');
     }
-    const nextRunAt = enabled
-      ? getNextRunAt(resolved.job.schedule, this.nowFn(), resolved.job.timezone)
-      : null;
-    const updated = this.options.sessionStore.getStore(botId).updateCronJob(resolved.job.id, {
+    const existing = resolved.job;
+    const schedule = patch.schedule !== undefined ? patch.schedule.trim() : existing.schedule;
+    const timezone =
+      patch.timezone !== undefined
+        ? patch.timezone.trim() || 'auto'
+        : existing.timezone;
+    if (patch.schedule !== undefined || patch.timezone !== undefined) {
+      validateCronExpression(schedule, timezone);
+    }
+
+    const jobType = patch.jobType ?? existing.jobType;
+    const prompt = patch.prompt !== undefined ? patch.prompt.trim() : existing.prompt;
+    if (jobType !== 'usage_report' && !prompt) {
+      throw new Error('定时任务内容不能为空');
+    }
+
+    const enabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
+    const recalcNext =
+      patch.enabled !== undefined ||
+      patch.schedule !== undefined ||
+      patch.timezone !== undefined;
+    const nextRunAt = recalcNext
+      ? enabled
+        ? getNextRunAt(schedule, this.nowFn(), timezone)
+        : null
+      : existing.nextRunAt;
+
+    const updated = this.options.sessionStore.getStore(botId).updateCronJob(existing.id, {
+      ...(patch.name !== undefined ? { name: patch.name.trim() || existing.name } : {}),
+      schedule,
+      timezone,
+      jobType,
+      prompt: prompt || (jobType === 'usage_report' ? '推送订阅额度使用情况' : existing.prompt),
+      ...(patch.model !== undefined ? { model: patch.model?.trim() || null } : {}),
+      ...(patch.preflightCmd !== undefined
+        ? { preflightCmd: patch.preflightCmd?.trim() || null }
+        : {}),
+      ...(patch.silentToken !== undefined
+        ? { silentToken: patch.silentToken?.trim() || null }
+        : {}),
+      ...(patch.channelId !== undefined ? { channelId: patch.channelId.trim() } : {}),
+      ...(patch.chatId !== undefined ? { chatId: patch.chatId.trim() } : {}),
+      ...(patch.chatType !== undefined ? { chatType: patch.chatType } : {}),
+      ...(patch.threadId !== undefined ? { threadId: patch.threadId?.trim() || null } : {}),
       enabled,
       nextRunAt,
     });
     if (!updated) {
-      throw new Error(`定时任务 ${resolved.job.id} 更新失败`);
+      throw new Error(`定时任务 ${existing.id} 更新失败`);
     }
+    this.options.onEvent?.({
+      type: 'cron_job_updated',
+      data: { botId, jobId: updated.id, enabled: updated.enabled, schedule: updated.schedule },
+    });
     return updated;
   }
 

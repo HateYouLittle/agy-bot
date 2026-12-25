@@ -1,5 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { ZodError } from 'zod';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
@@ -16,12 +17,50 @@ import type { EvolutionEngine } from '../evolution/evolution-engine.js';
 import { analyzeMemoryHealth } from '../evolution/memory-consolidator.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
 import { WebhookHttpError, type WebhookService } from '../hooks/webhook-service.js';
+import { syncBotMemoryMarkdown } from '../memory/markdown-sync.js';
 import type { CronJobType } from '../memory/sqlite-store.js';
 import { fetchAgyUsage, type AgyUsageResult } from '../runtime/usage-fetcher.js';
-import type { SchedulerService } from '../scheduler/cron-service.js';
+import type { SchedulerService, UpdateCronJobInput } from '../scheduler/cron-service.js';
 import type { ChannelManager } from '../semantic/channel-adapter.js';
 import type { SessionStore } from '../semantic/session-store.js';
 import { renderDashboardHtml } from './dashboard-html.js';
+
+export type ControlLogLevel = 'info' | 'warn' | 'error';
+
+export interface ControlLogEntry {
+  id: number;
+  ts: number;
+  level: ControlLogLevel;
+  source: string;
+  message: string;
+}
+
+export interface ControlEventEntry {
+  id: number;
+  ts: number;
+  type: string;
+  data: unknown;
+}
+
+const MAX_LOG_ENTRIES = 300;
+const MAX_EVENT_HISTORY = 100;
+const SSE_HEARTBEAT_MS = 25_000;
+
+function inferLogLevel(msg: string): ControlLogLevel {
+  const lower = msg.toLowerCase();
+  if (lower.includes('error') || lower.includes('failed') || lower.includes('exception')) {
+    return 'error';
+  }
+  if (lower.includes('warn') || lower.includes('timeout') || lower.includes('retry')) {
+    return 'warn';
+  }
+  return 'info';
+}
+
+function inferLogSource(msg: string): string {
+  const m = /^\[([^\]]+)\]/.exec(msg.trim());
+  return m ? m[1] : 'gateway';
+}
 
 export interface ControlServerOptions {
   customHome?: string;
@@ -91,6 +130,11 @@ function redactBotForApi(bot: BotConfig): BotConfig {
 export class ControlPlaneServer {
   private server: Server | null = null;
   private readonly sseClients = new Set<ServerResponse>();
+  private sseHeartbeat: NodeJS.Timeout | null = null;
+  private readonly logBuffer: ControlLogEntry[] = [];
+  private readonly eventHistory: ControlEventEntry[] = [];
+  private logSeq = 0;
+  private eventSeq = 0;
   private boundPort = 0;
   private cachedUsage: { data: AgyUsageResult; fetchedAt: number } | null = null;
   private inFlightUsage: Promise<AgyUsageResult> | null = null;
@@ -106,11 +150,75 @@ export class ControlPlaneServer {
     return `http://${cfg.controlPlane.host}:${this.boundPort || cfg.controlPlane.port}`;
   }
 
-  emitEvent(event: { type: string; data: unknown }): void {
-    const payload = `event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`;
-    for (const res of this.sseClients) {
-      res.write(payload);
+  appendLog(
+    message: string,
+    opts?: { level?: ControlLogLevel; source?: string },
+  ): ControlLogEntry {
+    const entry: ControlLogEntry = {
+      id: ++this.logSeq,
+      ts: Date.now(),
+      level: opts?.level ?? inferLogLevel(message),
+      source: opts?.source ?? inferLogSource(message),
+      message,
+    };
+    this.logBuffer.push(entry);
+    if (this.logBuffer.length > MAX_LOG_ENTRIES) {
+      this.logBuffer.splice(0, this.logBuffer.length - MAX_LOG_ENTRIES);
     }
+    this.broadcastSse('log', entry);
+    return entry;
+  }
+
+  getLogs(opts?: { limit?: number; level?: string; q?: string }): ControlLogEntry[] {
+    const limit = Math.min(MAX_LOG_ENTRIES, Math.max(1, opts?.limit ?? 150));
+    const level = opts?.level?.trim().toLowerCase();
+    const q = opts?.q?.trim().toLowerCase();
+    let entries = this.logBuffer;
+    if (level && level !== 'all') {
+      entries = entries.filter((e) => e.level === level);
+    }
+    if (q) {
+      entries = entries.filter(
+        (e) =>
+          e.message.toLowerCase().includes(q) || e.source.toLowerCase().includes(q),
+      );
+    }
+    return entries.slice(-limit);
+  }
+
+  getRecentEvents(limit = 50): ControlEventEntry[] {
+    const clamped = Math.min(MAX_EVENT_HISTORY, Math.max(1, limit));
+    return this.eventHistory.slice(-clamped);
+  }
+
+  private broadcastSse(type: string, data: unknown): void {
+    if (this.sseClients.size === 0) return;
+    const payload = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of Array.from(this.sseClients)) {
+      if (res.destroyed || res.writableEnded) {
+        this.sseClients.delete(res);
+        continue;
+      }
+      try {
+        res.write(payload);
+      } catch {
+        this.sseClients.delete(res);
+      }
+    }
+  }
+
+  emitEvent(event: { type: string; data: unknown }): void {
+    const entry: ControlEventEntry = {
+      id: ++this.eventSeq,
+      ts: Date.now(),
+      type: event.type,
+      data: event.data,
+    };
+    this.eventHistory.push(entry);
+    if (this.eventHistory.length > MAX_EVENT_HISTORY) {
+      this.eventHistory.splice(0, this.eventHistory.length - MAX_EVENT_HISTORY);
+    }
+    this.broadcastSse(event.type, event.data);
   }
 
   async start(): Promise<void> {
@@ -121,6 +229,16 @@ export class ControlPlaneServer {
       void this.handleRequest(req, res, cfg.controlPlane.token).catch((err) => {
         if (err instanceof WebhookHttpError) {
           sendJson(res, err.statusCode, { error: err.message });
+          return;
+        }
+        if (err instanceof SyntaxError) {
+          sendJson(res, 400, { error: `Invalid JSON body: ${err.message}` });
+          return;
+        }
+        if (err instanceof ZodError) {
+          sendJson(res, 400, {
+            error: err.issues.map((i) => `${i.path.join('.') || 'payload'}: ${i.message}`).join('; '),
+          });
           return;
         }
         sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -137,9 +255,28 @@ export class ControlPlaneServer {
         resolve();
       });
     });
+
+    this.sseHeartbeat = setInterval(() => {
+      for (const res of Array.from(this.sseClients)) {
+        if (res.destroyed || res.writableEnded) {
+          this.sseClients.delete(res);
+          continue;
+        }
+        try {
+          res.write(': ping\n\n');
+        } catch {
+          this.sseClients.delete(res);
+        }
+      }
+    }, SSE_HEARTBEAT_MS);
+    this.sseHeartbeat.unref?.();
   }
 
   async stop(): Promise<void> {
+    if (this.sseHeartbeat) {
+      clearInterval(this.sseHeartbeat);
+      this.sseHeartbeat = null;
+    }
     for (const res of this.sseClients) {
       res.end();
     }
@@ -189,6 +326,10 @@ export class ControlPlaneServer {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
         'x-frame-options': 'DENY',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+        'content-security-policy':
+          "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:",
       });
       res.end(renderDashboardHtml());
       return;
@@ -230,10 +371,25 @@ export class ControlPlaneServer {
         'content-type': 'text/event-stream',
         'cache-control': 'no-cache',
         connection: 'keep-alive',
+        'x-accel-buffering': 'no',
       });
       res.write('event: ready\ndata: {"ok":true}\n\n');
       this.sseClients.add(res);
       req.on('close', () => this.sseClients.delete(res));
+      return;
+    }
+
+    if (path === '/api/v1/events/recent' && method === 'GET') {
+      const limit = Number(url.searchParams.get('limit') ?? 50) || 50;
+      sendJson(res, 200, { events: this.getRecentEvents(limit) });
+      return;
+    }
+
+    if (path === '/api/v1/logs' && method === 'GET') {
+      const limit = Number(url.searchParams.get('limit') ?? 150) || 150;
+      const level = url.searchParams.get('level') ?? undefined;
+      const q = url.searchParams.get('q') ?? undefined;
+      sendJson(res, 200, { logs: this.getLogs({ limit, level, q }) });
       return;
     }
 
@@ -379,6 +535,64 @@ export class ControlPlaneServer {
         return;
       }
 
+      if (sub === 'memory/notes' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const scope = body.scope === 'user' ? 'user' : body.scope === 'memory' ? 'memory' : null;
+        const key = typeof body.key === 'string' ? body.key.trim() : '';
+        const content = typeof body.content === 'string' ? body.content.trim() : '';
+        const category = typeof body.category === 'string' && body.category.trim() ? body.category.trim() : 'general';
+        const salience =
+          typeof body.salience === 'number' && Number.isFinite(body.salience)
+            ? Math.max(0, Math.min(1, body.salience))
+            : 0.7;
+        if (!scope || !key || !content) {
+          sendJson(res, 400, { error: 'Fields "scope" (memory|user), "key", and "content" are required' });
+          return;
+        }
+        registry.getBot(botId);
+        const store = this.options.sessionStore.getStore(botId);
+        const note = store.upsertMemoryNote({ scope, category, key, content, salience });
+        syncBotMemoryMarkdown(botId, store, {
+          customHome: this.options.customHome,
+          commitGit: true,
+          commitMessage: `[console] Upsert ${scope} note "${key}"`,
+        });
+        const health = analyzeMemoryHealth(botId, store, { customHome: this.options.customHome });
+        const identity = registry.readIdentityFiles(botId);
+        this.emitEvent({ type: 'memory_updated', data: { botId, action: 'upsert', scope, key } });
+        sendJson(res, 200, { note, health, identity });
+        return;
+      }
+
+      const noteDelMatch = /^memory\/notes\/(memory|user)\/(.+)$/.exec(sub);
+      if (noteDelMatch && method === 'DELETE') {
+        const scope = noteDelMatch[1] as 'memory' | 'user';
+        let keyOrId = noteDelMatch[2];
+        try {
+          keyOrId = decodeURIComponent(keyOrId);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid URL-encoded note key' });
+          return;
+        }
+        registry.getBot(botId);
+        const store = this.options.sessionStore.getStore(botId);
+        const deleted = store.deleteMemoryNote(keyOrId, scope);
+        if (!deleted) {
+          sendJson(res, 404, { error: `Memory note "${keyOrId}" not found in scope "${scope}"` });
+          return;
+        }
+        syncBotMemoryMarkdown(botId, store, {
+          customHome: this.options.customHome,
+          commitGit: true,
+          commitMessage: `[console] Delete ${scope} note "${keyOrId}"`,
+        });
+        const health = analyzeMemoryHealth(botId, store, { customHome: this.options.customHome });
+        const identity = registry.readIdentityFiles(botId);
+        this.emitEvent({ type: 'memory_updated', data: { botId, action: 'delete', scope, key: keyOrId } });
+        sendJson(res, 200, { deleted: true, health, identity });
+        return;
+      }
+
       if (sub === 'memory/compact' && method === 'POST') {
         const body = await readJsonBody(req);
         const dryRun = Boolean(body.dryRun);
@@ -457,10 +671,52 @@ export class ControlPlaneServer {
         return;
       }
 
-      const hookDelMatch = /^hooks\/([a-z0-9_-]+)$/.exec(sub);
-      if (hookDelMatch && method === 'DELETE') {
-        registry.removeWebhook(botId, hookDelMatch[1]);
-        sendJson(res, 200, { deleted: true, hookId: hookDelMatch[1] });
+      const hookItemMatch = /^hooks\/([a-z0-9_-]+)$/.exec(sub);
+      if (hookItemMatch && method === 'PATCH') {
+        const hookId = hookItemMatch[1];
+        const body = await readJsonBody(req);
+        let updatedEndpoint: BotConfig['webhooks'][number] | null = null;
+        const updatedBot = registry.updateBot(botId, (bot) => {
+          const idx = bot.webhooks.findIndex((w) => w.id === hookId);
+          if (idx === -1) {
+            throw new WebhookHttpError(404, `Webhook "${hookId}" not found on bot "${botId}"`);
+          }
+          const existing = bot.webhooks[idx];
+          let secretRef = existing.secret;
+          if (typeof body.secret === 'string' && body.secret.trim()) {
+            const rawSecret = body.secret.trim();
+            if (rawSecret.startsWith('env:')) {
+              secretRef = rawSecret;
+            } else {
+              const envKey = `WEBHOOK_SECRET_${botId}_${hookId}`
+                .toUpperCase()
+                .replace(/[^A-Z0-9_]/g, '_');
+              secretRef = upsertHomeEnvSecret(envKey, rawSecret, this.options.customHome);
+            }
+          }
+          const parsed = WebhookEndpointSchema.parse({
+            ...existing,
+            ...body,
+            id: existing.id,
+            secret: secretRef,
+          });
+          updatedEndpoint = parsed;
+          const nextHooks = [...bot.webhooks];
+          nextHooks[idx] = parsed;
+          return { ...bot, webhooks: nextHooks };
+        });
+        sendJson(res, 200, {
+          webhook: updatedEndpoint
+            ? { ...(updatedEndpoint as BotConfig['webhooks'][number]), secret: redactSecretRef((updatedEndpoint as BotConfig['webhooks'][number]).secret) }
+            : null,
+          bot: redactBotForApi(updatedBot),
+        });
+        return;
+      }
+
+      if (hookItemMatch && method === 'DELETE') {
+        registry.removeWebhook(botId, hookItemMatch[1]);
+        sendJson(res, 200, { deleted: true, hookId: hookItemMatch[1] });
         return;
       }
 
@@ -529,11 +785,32 @@ export class ControlPlaneServer {
           return;
         }
         const body = await readJsonBody(req);
-        if (typeof body.enabled !== 'boolean') {
-          sendJson(res, 400, { error: 'Missing boolean field "enabled"' });
+        const patch: UpdateCronJobInput = {};
+        if (typeof body.name === 'string') patch.name = body.name;
+        if (typeof body.schedule === 'string') patch.schedule = body.schedule;
+        if (typeof body.timezone === 'string') patch.timezone = body.timezone;
+        if (typeof body.jobType === 'string') patch.jobType = body.jobType as CronJobType;
+        if (typeof body.prompt === 'string') patch.prompt = body.prompt;
+        if (body.model === null || typeof body.model === 'string') patch.model = body.model;
+        if (body.preflightCmd === null || typeof body.preflightCmd === 'string') {
+          patch.preflightCmd = body.preflightCmd;
+        }
+        if (body.silentToken === null || typeof body.silentToken === 'string') {
+          patch.silentToken = body.silentToken;
+        }
+        if (typeof body.channelId === 'string') patch.channelId = body.channelId;
+        if (typeof body.chatId === 'string') patch.chatId = body.chatId;
+        if (body.chatType === 'group' || body.chatType === 'p2p') patch.chatType = body.chatType;
+        if (body.threadId === null || typeof body.threadId === 'string') {
+          patch.threadId = body.threadId;
+        }
+        if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+
+        if (Object.keys(patch).length === 0) {
+          sendJson(res, 400, { error: 'No valid cron job fields provided to update' });
           return;
         }
-        const job = this.options.scheduler.setJobEnabled(botId, cronJobMatch[1], body.enabled);
+        const job = this.options.scheduler.updateJob(botId, cronJobMatch[1], patch);
         sendJson(res, 200, { job });
         return;
       }
