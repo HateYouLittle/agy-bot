@@ -8,6 +8,7 @@ import { WeixinChannelAdapter } from '../../src/channels/weixin/weixin-adapter.j
 import {
   aesEcbPaddedSize,
   createWeixinApi,
+  encryptWeixinAesEcb,
   type WeixinApi,
   type WeixinMessage,
 } from '../../src/channels/weixin/weixin-api.js';
@@ -509,7 +510,7 @@ describe('Weixin inbound voice, quotes and video', () => {
     expect(byTime.isReplyToBot).toBe(true);
   });
 
-  it('replies politely to pure video messages and records a warning', async () => {
+  it('replies politely to video messages with no downloadable media and records a warning', async () => {
     const { adapter, handlers } = await createTestAdapter();
     await deliverInbound(
       adapter,
@@ -520,7 +521,155 @@ describe('Weixin inbound voice, quotes and video', () => {
     expect(handlers.onMessage).toHaveBeenCalledTimes(1);
     const inbound = handlers.onMessage.mock.calls[0][0] as InboundMessage;
     expect(inbound.text).toContain('收到视频消息');
-    expect(inbound.warnings?.some((warning) => warning.includes('暂不支持解析入站视频流'))).toBe(true);
+    expect(inbound.warnings?.some((warning) => warning.includes('视频消息未包含可下载的媒体流'))).toBe(true);
+  });
+
+  it('downloads inbound video, untranscribed voice audio, and quoted ref_msg image attachments via AES-128-ECB', async () => {
+    const dir = makeTempDir('agy-wx-rich-media-');
+    const aesKey = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
+    const mp4Bytes = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18]),
+      Buffer.from('ftypisom', 'ascii'),
+      Buffer.from([0x00, 0x00, 0x02, 0x00]),
+    ]);
+    const silkBytes = Buffer.concat([Buffer.from('#!SILK_V3', 'ascii'), Buffer.from([1, 2, 3, 4])]);
+
+    const encVideo = encryptWeixinAesEcb(mp4Bytes, aesKey);
+    const encVoice = encryptWeixinAesEcb(silkBytes, aesKey);
+    const encQuotedImg = encryptWeixinAesEcb(PNG_BYTES, aesKey);
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('vid_param')) return new Response(new Uint8Array(encVideo), { status: 200 });
+      if (url.includes('voice_param')) return new Response(new Uint8Array(encVoice), { status: 200 });
+      if (url.includes('quote_img_param')) {
+        return new Response(new Uint8Array(encQuotedImg), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const api = createWeixinApi({ fetchImpl });
+    const msg: WeixinMessage = {
+      message_id: 'rich-1',
+      from_user_id: 'owner',
+      message_type: 1,
+      item_list: [
+        {
+          type: 1,
+          text_item: { text: '看看引用的图和这个视频' },
+          ref_msg: {
+            title: '历史图片',
+            message_item: {
+              type: 2,
+              image_item: {
+                aeskey: aesKey.toString('hex'),
+                media: { encrypt_query_param: 'quote_img_param' },
+              },
+            },
+          },
+        },
+        {
+          type: 5,
+          video_item: {
+            aeskey: aesKey.toString('hex'),
+            media: { encrypt_query_param: 'vid_param' },
+            video_size: encVideo.byteLength,
+          },
+        },
+        {
+          type: 3,
+          voice_item: {
+            // No transcript -> should download raw audio
+            aeskey: aesKey.toString('hex'),
+            media: { encrypt_query_param: 'voice_param' },
+          },
+        },
+        {
+          type: 3,
+          voice_item: {
+            // Already has transcript -> should skip raw audio download
+            text: '已有转写文本',
+            aeskey: aesKey.toString('hex'),
+            media: { encrypt_query_param: 'should_not_fetch' },
+          },
+        },
+      ],
+    };
+
+    const res = await downloadWeixinInboundMedia(api, msg, TARGET, dir);
+    expect(res.warnings).toEqual([]);
+    expect(res.attachments).toHaveLength(3);
+
+    const videoAtt = res.attachments.find((a) => a.mediaKind === 'video');
+    expect(videoAtt).toBeDefined();
+    expect(videoAtt?.fileName).toBe('video.mp4');
+    expect(videoAtt?.mimeType).toBe('video/mp4');
+    expect(readFileSync(videoAtt!.localPath)).toEqual(mp4Bytes);
+
+    const audioAtt = res.attachments.find((a) => a.mediaKind === 'audio');
+    expect(audioAtt).toBeDefined();
+    expect(audioAtt?.fileName).toBe('voice.silk');
+    expect(audioAtt?.mimeType).toBe('audio/silk');
+    expect(readFileSync(audioAtt!.localPath)).toEqual(silkBytes);
+
+    const quotedImgAtt = res.attachments.find((a) => a.source === 'quote');
+    expect(quotedImgAtt).toBeDefined();
+    expect(quotedImgAtt?.kind).toBe('image');
+    expect(quotedImgAtt?.fileName).toBe('quote-image.png');
+    expect(quotedImgAtt?.base64Data).toBe(PNG_BYTES.toString('base64'));
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it('sends .mp4 artifacts via native sendVideo (media_type=2, type=5) and falls back to sendFile on error', async () => {
+    const dir = makeTempDir('agy-wx-out-video-');
+    const mp4Path = join(dir, 'clip.mp4');
+    writeFileSync(mp4Path, Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]));
+
+    const state = new WeixinChannelStateStore(join(dir, 'state.json'));
+    await state.recordContextToken('owner', 'ctx-vid', 1, Date.now());
+    const budget = new WeixinSendBudget(8);
+    budget.reset('owner', 8);
+
+    // 1. Native sendVideo success path
+    const sendVideo = vi.fn(async () => ({ messageId: 'vid-msg-1' }));
+    const sendFile = vi.fn(async () => ({ messageId: 'file-msg-1' }));
+    const mockApi = {
+      sendImage: vi.fn(async () => ({ messageId: 'img-1' })),
+      sendFile,
+      sendVideo,
+      sendText: vi.fn(async () => ({ providerMessageIds: ['txt-1'] })),
+    };
+
+    await sendWeixinArtifact({
+      api: mockApi,
+      baseUrl: 'https://ilinkai.weixin.qq.com/',
+      token: 'tok',
+      target: TARGET,
+      artifact: { filePath: mp4Path, fileName: 'clip.mp4', kind: 'file' },
+      state,
+      budget,
+    });
+    expect(sendVideo).toHaveBeenCalledTimes(1);
+    expect(sendFile).not.toHaveBeenCalled();
+
+    // 2. Graceful fallback to sendFile if sendVideo fails
+    const failingVideo = vi.fn(async () => {
+      throw new Error('video rejected');
+    });
+    const logs: string[] = [];
+    await sendWeixinArtifact({
+      api: { ...mockApi, sendVideo: failingVideo },
+      baseUrl: 'https://ilinkai.weixin.qq.com/',
+      token: 'tok',
+      target: TARGET,
+      artifact: { filePath: mp4Path, fileName: 'clip.mp4', kind: 'file' },
+      state,
+      budget,
+      onLog: (m) => logs.push(m),
+    });
+    expect(failingVideo).toHaveBeenCalledTimes(1);
+    expect(sendFile).toHaveBeenCalledTimes(1);
+    expect(logs.some((l) => l.includes('falling back to sendFile'))).toBe(true);
   });
 });
 

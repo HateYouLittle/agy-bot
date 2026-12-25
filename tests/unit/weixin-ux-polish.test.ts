@@ -9,6 +9,7 @@ import type { WeixinPoller } from '../../src/channels/weixin/weixin-poller.js';
 import {
   defangWeixinFalseLinks,
   deliverChunkedReply,
+  escapeWeixinNativeUnderscores,
   renderWeixinMarkdown,
   splitWeixinBubbles,
   WeixinPaginationStore,
@@ -187,6 +188,30 @@ describe('Weixin mobile UX rendering & defanging', () => {
     const stripLocalOut = renderWeixinMarkdown(md, { linkMode: 'strip-local' });
     expect(stripLocalOut).toContain('[GitHub](https://github.com/HateYouLittle/agy-bot)');
     expect(stripLocalOut).not.toContain('file:///');
+  });
+
+  it('escapes bare intraword underscores in native mode without corrupting code spans, URLs, emails, or italic emphasis', () => {
+    const md = [
+      '正文里的 context_token 和 DEFAULT_TIMEOUT_MS 以及 foo__bar 都要保留下划线。',
+      '真正的 _斜体强调_ 保持不变，`inline_snake_case` 与 https://example.com/foo_bar 和 user_name@example.com 都不变。',
+      '',
+      '```ts',
+      'const raw_var = "keep_me";',
+      '```',
+    ].join('\n');
+
+    const out = renderWeixinMarkdown(md, { renderMode: 'native', linkMode: 'strip-local' });
+    expect(out).toContain('context\\_token');
+    expect(out).toContain('DEFAULT\\_TIMEOUT\\_MS');
+    expect(out).toContain('foo\\_\\_bar');
+    expect(out).toContain('_斜体强调_');
+    expect(out).toContain('`inline_snake_case`');
+    expect(out).toContain('https://example.com/foo_bar');
+    expect(out).toContain('user_name@example.com');
+    expect(out).toContain('const raw_var = "keep_me";');
+    expect(escapeWeixinNativeUnderscores('[my_link](https://example.com/a_b) and a_b')).toBe(
+      '[my_link](https://example.com/a_b) and a\\_b',
+    );
   });
 
   it('adapts table rendering via tableMode (auto follows renderMode, native keeps all, card converts all)', () => {
@@ -430,9 +455,9 @@ describe('WeixinStreamHandle non-blocking stopTyping, /wx config, natural 继续
     await deliver(inboundText('继续'));
     expect(onMessage).toHaveBeenCalledTimes(1);
 
-    // 3. Mobile sendUsageCard formatting
-    await adapter.sendUsageCard(TARGET, {
-      status: 'SUCCESS',
+    // 3. Mobile sendUsageCard & sendMenuCard formatting (native Markdown table + plain fallback)
+    const sampleUsage = {
+      status: 'SUCCESS' as const,
       groups: [
         {
           name: 'Gemini Models',
@@ -454,11 +479,40 @@ describe('WeixinStreamHandle non-blocking stopTyping, /wx config, natural 继续
           ],
         },
       ],
+    };
+    await adapter.sendUsageCard(TARGET, sampleUsage);
+    const nativeUsageMsg = mock.sendTextCalls.at(-1)?.text ?? '';
+    expect(nativeUsageMsg).toContain('### 订阅额度速览');
+    expect(nativeUsageMsg).toContain('| 窗口 | 剩余 | 重置 |');
+    expect(nativeUsageMsg).toContain('| 每周额度 | 🟢 `85%` |');
+    expect(nativeUsageMsg).toContain('| 5 小时额度 | 🔴 `15%` |');
+
+    const beforeMenuCount = mock.sendTextCalls.length;
+    await adapter.sendMenuCard(TARGET, {
+      botId: 'bot-1',
+      botName: 'Test Bot',
+      sessionId: 'abcdef123456',
+      sessionTitle: '微信测试',
+      approvalPolicy: 'turbo',
+      configOptions: [{ id: 'model', name: 'Model', currentValue: 'gemini-4-neon', options: [] }],
+      memoryCount: 12,
+      skillCount: 4,
+      pendingProposals: 1,
     });
-    const usageMsg = mock.sendTextCalls.at(-1)?.text ?? '';
-    expect(usageMsg).toContain('▎ 订阅额度速览');
-    expect(usageMsg).toContain('🟢 每周额度：85%');
-    expect(usageMsg).toContain('🔴 5 小时额度：15%');
+    const nativeMenuMsg = mock.sendTextCalls
+      .slice(beforeMenuCount)
+      .map((c) => c.text)
+      .join('\n\n');
+    expect(nativeMenuMsg).toContain('### Test Bot 快捷菜单');
+    expect(nativeMenuMsg).toContain('| 模型 | `gemini-4-neon` |');
+
+    // Switching to plain mode restores plain-text usage card
+    await deliver(inboundText('/wx mode plain'));
+    await adapter.sendUsageCard(TARGET, sampleUsage);
+    const plainUsageMsg = mock.sendTextCalls.at(-1)?.text ?? '';
+    expect(plainUsageMsg).toContain('▎ 订阅额度速览');
+    expect(plainUsageMsg).toContain('🟢 每周额度：85%');
+    expect(plainUsageMsg).toContain('🔴 5 小时额度：15%');
   });
 
   it('registers mobile short command aliases as bypass commands and exposes Weixin prompt hint', () => {

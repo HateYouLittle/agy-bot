@@ -294,9 +294,17 @@ export class WeixinChannelAdapter implements ChannelAdapter {
     const hasVideo = (message.item_list ?? []).some(
       (item) => item?.type === 5 || (item.video_item && typeof item.video_item === 'object'),
     );
-    if (!effectiveText && hasVideo && attachments.length === 0) {
-      effectiveText = '（收到视频消息，当前暂不支持解析视频内容）';
-      warnings.push('暂不支持解析入站视频流');
+    const hasVoice = (message.item_list ?? []).some(
+      (item) => item?.type === 3 || (item.voice_item && typeof item.voice_item === 'object'),
+    );
+    if (!effectiveText && attachments.length === 0) {
+      if (hasVideo) {
+        effectiveText = '（收到视频消息，未能下载视频附件）';
+        if (warnings.length === 0) warnings.push('视频消息未包含可下载的媒体流');
+      } else if (hasVoice) {
+        effectiveText = '（收到语音消息，微信未附带转写且未能下载音频）';
+        if (warnings.length === 0) warnings.push('语音消息未附带转写且未包含可下载音频流');
+      }
     }
 
     let quote: InboundMessage['quote'];
@@ -668,6 +676,32 @@ export class WeixinChannelAdapter implements ChannelAdapter {
     const effort =
       state.configOptions.find((o) => o.id === 'thought_level')?.currentValue ?? 'default';
     const mode = state.configOptions.find((o) => o.id === 'mode')?.currentValue ?? 'default';
+
+    if (this.ux.renderMode === 'native' && this.ux.tableMode !== 'card') {
+      const sessionShort = state.sessionId ? state.sessionId.slice(0, 8) : '未创建';
+      const text = [
+        `### ${state.botName} 快捷菜单`,
+        '',
+        '| 项目 | 当前值 |',
+        '| --- | --- |',
+        `| 会话 | ${state.sessionTitle} (\`${sessionShort}\`) |`,
+        `| 模型 | \`${model}\` |`,
+        `| 推理 / 模式 | \`${effort}\` / \`${mode}\` |`,
+        `| 审批策略 | \`${state.approvalPolicy}\` |`,
+        `| 记忆 / 技能 / 提案 | ${state.memoryCount} / ${state.skillCount} / ${state.pendingProposals} |`,
+        '',
+        '| 短命令 | 功能 |',
+        '| --- | --- |',
+        '| `/u` · `/s` | 额度速览 · 当前状态 |',
+        '| `/n` · `/x` | 新会话 · 停止生成 |',
+        '| `/m` · `/wx` | 快捷菜单 · 微信排版 |',
+        '| `/model` · `/effort` | 切模型 · 切思考等级 |',
+        '| `/approval` · `/evo` | 审批策略 · 自进化提案 |',
+      ].join('\n');
+      await this.sendPlainText(target, text);
+      return;
+    }
+
     const text = [
       `▎ ${state.botName} 快捷菜单`,
       '',
@@ -690,6 +724,34 @@ export class WeixinChannelAdapter implements ChannelAdapter {
 
   async sendUsageCard(target: DeliveryTarget, usage: AgyUsageResult): Promise<InteractiveCardRef> {
     const now = new Date();
+    const useNativeTable = this.ux.renderMode === 'native' && this.ux.tableMode !== 'card';
+
+    if (useNativeTable) {
+      const lines: string[] = ['### 订阅额度速览', ''];
+      if (!usage.groups || usage.groups.length === 0) {
+        lines.push(usage.response || usage.description || '暂无可用额度数据。');
+      } else {
+        for (let gIdx = 0; gIdx < usage.groups.length; gIdx += 1) {
+          const group = usage.groups[gIdx];
+          lines.push(`#### ${group.name}`, '', '| 窗口 | 剩余 | 重置 |', '| --- | --- | --- |');
+          for (const bucket of group.buckets) {
+            const level = getQuotaLevel(bucket.remaining_fraction);
+            const dot = level.color === 'green' ? '🟢' : level.color === 'orange' ? '🟡' : '🔴';
+            const label = formatBucketLabel(bucket);
+            const reset = formatCompactResetInfo(bucket, now);
+            lines.push(`| ${label} | ${dot} \`${level.pct}%\` | ${reset.primary || '—'} |`);
+          }
+          if (gIdx < usage.groups.length - 1) lines.push('');
+        }
+      }
+      const messageId = await this.sendPlainText(target, lines.join('\n'));
+      return {
+        channelId: this.channelId,
+        messageId: messageId ?? '',
+        chatId: target.chatId,
+      };
+    }
+
     const lines: string[] = ['▎ 订阅额度速览', ''];
 
     if (!usage.groups || usage.groups.length === 0) {
@@ -761,6 +823,7 @@ export class WeixinChannelAdapter implements ChannelAdapter {
       artifact,
       state: this.state,
       budget: this.budget,
+      onLog: this.onLog,
       sendCaption: async (caption) => {
         await this.sendText(target, caption);
       },

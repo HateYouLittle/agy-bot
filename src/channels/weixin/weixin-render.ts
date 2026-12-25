@@ -76,6 +76,31 @@ function formatLocalLinkLabel(label: string, url: string): string {
   return cleanLabel;
 }
 
+/**
+ * Escape intraword underscores (e.g. `context_token`, `DEFAULT_TIMEOUT_MS`) in prose/tables so
+ * Weixin's native Markdown parser does not swallow underscores as italic emphasis, while keeping
+ * URLs, emails, Markdown link destinations, and intentional `_italic_` emphasis untouched.
+ */
+export function escapeWeixinNativeUnderscores(text: string): string {
+  if (!text || !text.includes('_')) return text;
+  const protectedTokens: string[] = [];
+  const mask = (match: string): string => {
+    protectedTokens.push(match);
+    return `\u0000ESC${protectedTokens.length - 1}\u0000`;
+  };
+  // Protect URLs, emails, and Markdown link destinations `](...)` from escaping.
+  let masked = text.replace(
+    /https?:\/\/[^\s)）\]】>]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\[\s*[^\]]*\]\([^)\s]+\)/g,
+    mask,
+  );
+  // Escape intraword underscores between ASCII alphanumerics (e.g. foo_bar, a__b, v1_2_3).
+  // Skip already-escaped underscores (`\_`).
+  masked = masked.replace(/(?<=[A-Za-z0-9])(_+)(?=[A-Za-z0-9])/g, (underscores) =>
+    underscores.replace(/_/g, '\\_'),
+  );
+  return masked.replace(/\u0000ESC(\d+)\u0000/g, (_m, idx: string) => protectedTokens[Number(idx)] ?? '');
+}
+
 /** Break false domain auto-linking on filenames while preserving real URLs and emails. */
 export function defangWeixinFalseLinks(text: string): string {
   if (!text) return '';
@@ -275,6 +300,9 @@ function renderWeixinNativeMarkdown(
   if (preventFalseLinks) {
     text = defangWeixinFalseLinks(text);
   }
+
+  // 5.5. Protect bare snake_case / UPPER_CASE identifiers from Weixin's Markdown italic parser.
+  text = escapeWeixinNativeUnderscores(text);
 
   // 6. Restore protected inline code spans and fenced code blocks verbatim.
   text = text.replace(/\u0000INLINE(\d+)\u0000/g, (_m, idx: string) => inlineCodes[Number(idx)] ?? '');

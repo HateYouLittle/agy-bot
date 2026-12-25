@@ -132,6 +132,19 @@ export interface WeixinInboundFile {
   load: (options?: { signal?: AbortSignal }) => Promise<Buffer>;
 }
 
+export interface WeixinInboundVideo {
+  name: string;
+  size?: number;
+  load: (options?: { signal?: AbortSignal; maxBytes?: number }) => Promise<Buffer>;
+}
+
+export interface WeixinInboundVoice {
+  name: string;
+  transcript?: string;
+  size?: number;
+  load: (options?: { signal?: AbortSignal; maxBytes?: number }) => Promise<Buffer>;
+}
+
 export interface WeixinApi {
   beginLogin(options?: {
     localTokens?: string[];
@@ -203,8 +216,19 @@ export interface WeixinApi {
     runId?: string;
     signal?: AbortSignal;
   }): Promise<{ messageId: string }>;
+  sendVideo?(options: {
+    baseUrl: string;
+    token: string;
+    toUserId: string;
+    file: WeixinOutboundFile;
+    contextToken?: string;
+    runId?: string;
+    signal?: AbortSignal;
+  }): Promise<{ messageId: string }>;
   inboundImages(message: WeixinMessage): WeixinInboundImage[];
   inboundFiles(message: WeixinMessage): WeixinInboundFile[];
+  inboundVideos?(message: WeixinMessage): WeixinInboundVideo[];
+  inboundVoices?(message: WeixinMessage): WeixinInboundVoice[];
 }
 
 export interface WeixinOutboundFile {
@@ -493,6 +517,72 @@ export function extractWeixinFiles(
     });
   }
   return files;
+}
+
+/** Convert native iLink video items into lazily downloaded, decrypted video references. */
+export function extractWeixinVideos(
+  message: WeixinMessage | null | undefined,
+  { fetchImpl = fetch }: { fetchImpl?: typeof fetch } = {},
+): WeixinInboundVideo[] {
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+  const videos: WeixinInboundVideo[] = [];
+  for (const item of message?.item_list ?? []) {
+    const videoItem = item?.video_item;
+    if (!videoItem || typeof videoItem !== 'object') continue;
+    const media = asRecord(videoItem.media);
+    if (!nonEmptyString(media.encrypt_query_param) && !nonEmptyString(media.full_url)) continue;
+    const declaredSize = Number(videoItem.video_size ?? videoItem.len);
+    videos.push({
+      name:
+        nonEmptyString(videoItem.file_name) ??
+        (videos.length === 0 ? 'video' : `video-${videos.length + 1}`),
+      ...(Number.isFinite(declaredSize) && declaredSize >= 0 ? { size: declaredSize } : {}),
+      load: async ({ signal, maxBytes } = {}) => {
+        signal?.throwIfAborted();
+        const key = parseWeixinImageAesKey(videoItem);
+        const url = weixinImageDownloadUrl(videoItem.media);
+        const ciphertext = await fetchWeixinCiphertext(fetchImpl, url, {
+          signal,
+          maxBytes: maxBytes !== undefined ? maxBytes + 16 : undefined,
+        });
+        return decryptWeixinImage(ciphertext, key);
+      },
+    });
+  }
+  return videos;
+}
+
+/** Convert native iLink voice items into lazily downloaded, decrypted audio references. */
+export function extractWeixinVoices(
+  message: WeixinMessage | null | undefined,
+  { fetchImpl = fetch }: { fetchImpl?: typeof fetch } = {},
+): WeixinInboundVoice[] {
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
+  const voices: WeixinInboundVoice[] = [];
+  for (const item of message?.item_list ?? []) {
+    const voiceItem = item?.voice_item;
+    if (!voiceItem || typeof voiceItem !== 'object') continue;
+    const media = asRecord(voiceItem.media);
+    if (!nonEmptyString(media.encrypt_query_param) && !nonEmptyString(media.full_url)) continue;
+    const transcript = nonEmptyString(voiceItem.text) ?? undefined;
+    const declaredSize = Number(voiceItem.size ?? voiceItem.len);
+    voices.push({
+      name: voices.length === 0 ? 'voice' : `voice-${voices.length + 1}`,
+      ...(transcript ? { transcript } : {}),
+      ...(Number.isFinite(declaredSize) && declaredSize >= 0 ? { size: declaredSize } : {}),
+      load: async ({ signal, maxBytes } = {}) => {
+        signal?.throwIfAborted();
+        const key = parseWeixinImageAesKey(voiceItem);
+        const url = weixinImageDownloadUrl(voiceItem.media);
+        const ciphertext = await fetchWeixinCiphertext(fetchImpl, url, {
+          signal,
+          maxBytes: maxBytes !== undefined ? maxBytes + 16 : undefined,
+        });
+        return decryptWeixinImage(ciphertext, key);
+      },
+    });
+  }
+  return voices;
 }
 
 function isWeixinHost(hostname: string): boolean {
@@ -891,7 +981,7 @@ export function createWeixinApi({
       signal?: AbortSignal;
     },
     { mediaType, createItem }: {
-      mediaType: 1 | 3;
+      mediaType: 1 | 2 | 3;
       createItem: (input: {
         file: WeixinOutboundFile;
         media: Record<string, unknown>;
@@ -1027,6 +1117,14 @@ export function createWeixinApi({
 
     inboundFiles(message: WeixinMessage): WeixinInboundFile[] {
       return extractWeixinFiles(message, { fetchImpl });
+    },
+
+    inboundVideos(message: WeixinMessage): WeixinInboundVideo[] {
+      return extractWeixinVideos(message, { fetchImpl });
+    },
+
+    inboundVoices(message: WeixinMessage): WeixinInboundVoice[] {
+      return extractWeixinVoices(message, { fetchImpl });
     },
 
     async beginLogin({
@@ -1263,6 +1361,19 @@ export function createWeixinApi({
           image_item: {
             media,
             mid_size: ciphertextSize,
+          },
+        }),
+      });
+    },
+
+    async sendVideo(request): Promise<{ messageId: string }> {
+      return await sendArtifact(request, {
+        mediaType: 2,
+        createItem: ({ media, ciphertextSize }) => ({
+          type: 5,
+          video_item: {
+            media,
+            video_size: ciphertextSize,
           },
         }),
       });
