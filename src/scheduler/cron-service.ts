@@ -836,11 +836,14 @@ export class SchedulerService {
         customHome: this.options.customHome,
       });
     }
+    const bot = new BotRegistry(this.options.customHome).getBot(botId);
+    const allowHeadlessTools = bot.runtime.approvalPolicy !== 'strict';
     const result = await runHeadlessStructured({
       botId,
       prompt,
       model,
-      mode: 'plan',
+      mode: allowHeadlessTools ? 'accept-edits' : 'plan',
+      skipPermissions: allowHeadlessTools,
       timeoutMs: 180_000,
       customHome: this.options.customHome,
     });

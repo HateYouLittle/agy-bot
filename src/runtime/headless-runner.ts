@@ -17,8 +17,33 @@ export interface RunHeadlessOptions {
   jsonSchema?: Record<string, unknown>;
   model?: string;
   mode?: 'plan' | 'accept-edits' | 'auto';
+  skipPermissions?: boolean;
   timeoutMs?: number;
   customHome?: string;
+}
+
+export function buildHeadlessArgs(options: RunHeadlessOptions): string[] {
+  const args = [
+    '-p',
+    options.prompt,
+    '--output-format',
+    'json',
+    '--disable-slash-commands',
+  ];
+  const effectiveMode = options.mode ?? (options.skipPermissions ? 'accept-edits' : 'plan');
+  if (effectiveMode) {
+    args.push('--mode', effectiveMode);
+  }
+  if (options.skipPermissions) {
+    args.push('--dangerously-skip-permissions');
+  }
+  if (options.model) {
+    args.push('--model', options.model);
+  }
+  if (options.jsonSchema) {
+    args.push('--json-schema', JSON.stringify(options.jsonSchema));
+  }
+  return args;
 }
 
 export async function runHeadlessStructured<T = unknown>(
@@ -27,22 +52,7 @@ export async function runHeadlessStructured<T = unknown>(
   const globalConfig = loadGlobalConfig(options.customHome);
   const agyBin = detectAgyBinary(globalConfig.agyBinary);
   const botPaths = getBotPaths(options.botId, options.customHome);
-
-  const args = [
-    '-p',
-    options.prompt,
-    '--output-format',
-    'json',
-    '--disable-slash-commands',
-    '--mode',
-    options.mode ?? 'plan',
-  ];
-  if (options.model) {
-    args.push('--model', options.model);
-  }
-  if (options.jsonSchema) {
-    args.push('--json-schema', JSON.stringify(options.jsonSchema));
-  }
+  const args = buildHeadlessArgs(options);
 
   return await new Promise<HeadlessJsonResult<T>>((resolve, reject) => {
     const proc = spawn(agyBin, args, {

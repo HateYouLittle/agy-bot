@@ -16,6 +16,7 @@ import {
 import { validateArtifactPath } from '../../src/mcp/hermes-mcp-server.js';
 import { AcpClient } from '../../src/runtime/acp-client.js';
 import { BotRuntimePool } from '../../src/runtime/bot-runtime-pool.js';
+import { buildHeadlessArgs } from '../../src/runtime/headless-runner.js';
 import { BusyTurnDispatcher } from '../../src/semantic/busy-dispatcher.js';
 import { ChannelManager, type ChannelAdapter } from '../../src/semantic/channel-adapter.js';
 import { SessionStore } from '../../src/semantic/session-store.js';
@@ -281,5 +282,23 @@ describe('Security, Concurrency & Resource Hardening Audit', () => {
     releaseFirst();
     await first.done;
     expect(executed).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  it('builds headless args with --dangerously-skip-permissions only when explicitly enabled', () => {
+    const safeArgs = buildHeadlessArgs({ botId: 'b1', prompt: 'reflect' });
+    expect(safeArgs).toContain('--mode');
+    expect(safeArgs[safeArgs.indexOf('--mode') + 1]).toBe('plan');
+    expect(safeArgs).not.toContain('--dangerously-skip-permissions');
+
+    const cronArgs = buildHeadlessArgs({
+      botId: 'b1',
+      prompt: 'check calendar',
+      skipPermissions: true,
+      model: 'gemini-helium-medium',
+    });
+    expect(cronArgs[cronArgs.indexOf('--mode') + 1]).toBe('accept-edits');
+    expect(cronArgs).toContain('--dangerously-skip-permissions');
+    expect(cronArgs).toContain('--model');
+    expect(cronArgs[cronArgs.indexOf('--model') + 1]).toBe('gemini-helium-medium');
   });
 });
