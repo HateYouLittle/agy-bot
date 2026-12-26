@@ -688,7 +688,11 @@ export function renderDashboardHtml(): string {
                 <span class="chip" data-scope="memory">MEMORY</span>
                 <span class="chip" data-scope="user">USER</span>
               </div>
-              <input id="memory-search-input" placeholder="按 key / 分类 / 内容过滤..." style="width:220px" />
+              <input id="memory-search-input" placeholder="按 key / 分类 / 内容过滤..." style="width:200px" />
+              <select id="memory-sort-select" style="width:auto">
+                <option value="salience">按权重排序</option>
+                <option value="length">按字数降序</option>
+              </select>
               <button class="sm primary" id="add-note-btn">➕ 新增记忆</button>
             </span>
           </h3>
@@ -1305,18 +1309,23 @@ export function renderDashboardHtml(): string {
 
   function renderMemoryNotes() {
     const q = ($('memory-search-input').value || '').trim().toLowerCase();
+    const sortBy = $('memory-sort-select')?.value || 'salience';
     const list = state.memoryNotes.filter((n) => {
       if (state.memoryScopeFilter !== 'all' && n.scope !== state.memoryScopeFilter) return false;
       if (q && !(n.key + ' ' + n.category + ' ' + n.content).toLowerCase().includes(q)) return false;
       return true;
-    });
+    }).slice().sort((a, b) =>
+      sortBy === 'length'
+        ? (b.content?.length || 0) - (a.content?.length || 0)
+        : (b.salience - a.salience) || (b.updatedAt - a.updatedAt)
+    );
     $('memory-notes-list').innerHTML = list.length
       ? list.map((n) =>
           '<div class="row">' +
             '<div style="flex:1;min-width:220px">' +
               '<div><strong>' + esc(n.key) + '</strong> ' +
                 '<span class="pill ' + (n.scope === 'user' ? 'info' : '') + '">' + esc(n.scope + '/' + n.category) + '</span> ' +
-                '<span class="muted mono">salience=' + Number(n.salience).toFixed(2) + ' · hits=' + (n.accessCount || 0) + '</span></div>' +
+                '<span class="muted mono">' + (n.content?.length || 0) + 'ch · salience=' + Number(n.salience).toFixed(2) + ' · hits=' + (n.accessCount || 0) + '</span></div>' +
               '<div class="muted" style="margin-top:4px;white-space:pre-wrap">' + esc(n.content) + '</div>' +
             '</div>' +
             '<div style="display:flex;gap:6px">' +
@@ -1716,6 +1725,7 @@ export function renderDashboardHtml(): string {
     renderMemoryNotes();
   };
   $('memory-search-input').oninput = renderMemoryNotes;
+  $('memory-sort-select').onchange = renderMemoryNotes;
 
   $('add-note-btn').onclick = () => openNoteModal(null);
   $('note-salience').oninput = (e) => { $('note-salience-val').textContent = Number(e.target.value).toFixed(2); };

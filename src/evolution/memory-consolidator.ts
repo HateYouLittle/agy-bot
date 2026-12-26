@@ -100,6 +100,7 @@ export interface MemoryCompactionResult {
   botId: string;
   dryRun: boolean;
   summary: string;
+  passes?: number;
   beforeCount: number;
   afterCount: number;
   beforeMemoryChars: number;
@@ -262,6 +263,7 @@ export function buildMemoryCompactionPrompt(params: {
   decayDays: number;
   notes: MemoryNoteRecord[];
   nowMs?: number;
+  strictBudgetPass?: boolean;
 }): string {
   const now = params.nowMs ?? Date.now();
   const langRule =
@@ -269,27 +271,56 @@ export function buildMemoryCompactionPrompt(params: {
       ? `Write "summary", "reason", and merged "content" in ${params.language}.`
       : 'Match the dominant language already used in the notes (respecting any preferred_language note in scope=user). Keep keys, categories, file paths, commands, and identifiers in ASCII/original form.';
 
+  const memNotes = params.notes
+    .filter((n) => n.scope === 'memory')
+    .sort((a, b) => b.salience - a.salience || b.updatedAt - a.updatedAt);
+  const userNotes = params.notes
+    .filter((n) => n.scope === 'user')
+    .sort((a, b) => b.salience - a.salience || b.updatedAt - a.updatedAt);
+  const memEst = estimateRenderedBudget(memNotes, params.memoryMaxChars);
+  const userEst = estimateRenderedBudget(userNotes, params.userMaxChars);
+
+  const memoryTargetChars = Math.floor(params.memoryMaxChars * 0.7);
+  const memorySafeCeiling = Math.floor(params.memoryMaxChars * 0.88);
+  const userTargetChars = Math.floor(params.userMaxChars * 0.75);
+  const memExcess = Math.max(0, memEst.rawChars - memoryTargetChars);
+
+  const coreNoteCap = params.strictBudgetPass ? 360 : 450;
+  const normalNoteCap = params.strictBudgetPass ? 200 : 260;
+
   const notesDump = params.notes
     .map((n) => {
       const ageDays = Math.max(0, Math.floor((now - n.updatedAt) / 86_400_000));
+      const oversized =
+        n.scope === 'memory' && n.content.length > (n.salience >= 0.9 ? coreNoteCap : normalNoteCap)
+          ? ' [OVERSIZED]'
+          : '';
       return [
-        `[${n.scope}/${n.category}] key="${n.key}" salience=${n.salience.toFixed(2)} access=${n.accessCount} age=${ageDays}d`,
+        `[${n.scope}/${n.category}] key="${n.key}" len=${n.content.length}ch salience=${n.salience.toFixed(2)} access=${n.accessCount} age=${ageDays}d${oversized}`,
         `  ${n.content}`,
       ].join('\n');
     })
     .join('\n\n');
 
-  return `You are the long-term memory consolidation & governance engine for bot "${params.botName}" (${params.botId}).
-Your job is to deduplicate, merge overlapping/superseded entries, tighten verbose prose, and remove obsolete notes so MEMORY.md fits comfortably within ${params.memoryMaxChars} characters (target <= ${Math.floor(params.memoryMaxChars * 0.65)} chars) and USER.md fits within ${params.userMaxChars} characters — WITHOUT losing any durable facts, credentials references, repo paths, user preferences, or critical lessons.
+  const strictBanner = params.strictBudgetPass
+    ? `\n⚠️ PASS 2 — STRICT BUDGET CONVERGENCE REQUIRED:\nThe previous pass STILL left MEMORY.md at ${memEst.rawChars}/${params.memoryMaxChars} chars (${memEst.omittedCount} truncated). You MUST aggressively rewrite EVERY [OVERSIZED] note and merge remaining same-subsystem notes until total rendered MEMORY.md is STRICTLY <= ${memoryTargetChars} chars (hard ceiling ${memorySafeCeiling} chars). Do NOT return an empty no-op while over budget!\n`
+    : '';
 
+  return `You are the long-term memory consolidation & governance engine for bot "${params.botName}" (${params.botId}).
+Your job is to deduplicate, merge overlapping/superseded entries, tighten verbose prose, and remove obsolete notes so MEMORY.md fits comfortably within ${params.memoryMaxChars} characters (target <= ${memoryTargetChars} chars, hard ceiling <= ${memorySafeCeiling} chars) and USER.md fits within ${params.userMaxChars} characters (target <= ${userTargetChars} chars) — WITHOUT losing any durable facts, credential references, repo paths, user preferences, or critical invariants.
+
+Current Budget Status:
+- MEMORY.md: ${memNotes.length} notes, ${memEst.rawChars} / ${params.memoryMaxChars} chars (${Math.round((memEst.rawChars / params.memoryMaxChars) * 100)}%, ${memEst.omittedCount} truncated).${memExcess > 0 ? ` MUST trim at least ~${memExcess} chars.` : ''}
+- USER.md: ${userNotes.length} notes, ${userEst.rawChars} / ${params.userMaxChars} chars (${Math.round((userEst.rawChars / params.userMaxChars) * 100)}%, ${userEst.omittedCount} truncated).${strictBanner}
 Strict Rules:
-1. MERGE OVERLAPPING ENTRIES: When multiple notes describe progressive milestones of the same project/feature (e.g., an older "not yet committed" note superseded by a newer committed/released note), merge all still-valid facts into ONE authoritative note (reusing the best existing key) and list the superseded duplicate keys in "deletes".
-2. RESOLVE CONFLICTS IN FAVOR OF NEWER/MORE SPECIFIC FACTS: Never keep contradictory claims (e.g. "uncommitted" alongside a newer commit SHA that already shipped it).
-3. PRESERVE HIGH-VALUE DURABLE DETAILS: Keep exact repo paths, URLs, service names, verification commands, user preferences, schedules, identities, and active constraints. Tighten redundant wording instead of dropping critical specifics.
-4. DECAY STALE ONE-OFFS: Notes older than ${params.decayDays} days with low salience (<0.70) describing transient one-off debugging sessions can be deleted or downgraded if their durable lesson is already captured elsewhere.
-5. CONSERVATIVE WITH scope="user": Only touch "user" notes if there are clear duplicates or contradictions; preserve preferences, identity, and workflow context carefully.
-6. ONLY EMIT CHANGES: Notes that are already clean and non-redundant do NOT need to be repeated in "upserts". Only emit keys you are updating/merging in "upserts" and keys you are removing in "deletes". Never put the same (scope, key) in both "upserts" and "deletes".
-7. ${langRule}
+1. MERGE SAME-SUBJECT & OVERLAPPING ENTRIES: Consolidate sibling notes covering the same repository, host/infra cluster, migration, or feature (e.g. separate notes for repo overview, recent commits, channel binding, and restart rules) into ONE authoritative note (reusing the best existing key) and list superseded keys in "deletes".
+2. ENFORCE COMPACT PER-NOTE LENGTHS: Keep top core project/infra notes <= ${coreNoteCap} chars and ordinary notes <= ${normalNoteCap} chars. Rewrite every [OVERSIZED] note into dense, telegraphic notation.
+3. STRIP CHANGELOG BLOAT, KEEP POINTERS + INVARIANTS: Remove historical commit SHA lists, old PR numbers, and step-by-step completed migration logs that already live in git log, docs/, or infrastructure ledgers. Retain ONLY: current release/state, exact paths/URLs/service names, verification commands, active pitfalls/invariants, and file path pointers to full docs.
+4. RESOLVE CONFLICTS IN FAVOR OF NEWER/MORE SPECIFIC FACTS: Never keep contradictory claims (e.g. "uncommitted" alongside a newer shipped state).
+5. DECAY STALE ONE-OFFS: Notes older than ${params.decayDays} days with low salience (<0.70) describing transient one-off debugging sessions can be deleted if their durable lesson is already captured elsewhere.
+6. CONSERVATIVE WITH scope="user": Only touch "user" notes if there are clear duplicates, contradictions, or USER.md itself exceeds budget.
+7. ONLY EMIT CHANGES: Notes that are already concise (not [OVERSIZED]) and non-redundant do NOT need to be repeated in "upserts". Never put the same (scope, key) in both "upserts" and "deletes".
+8. ${langRule}
 
 Current SQLite Memory Store (${params.notes.length} notes total):
 ${notesDump}`;
@@ -325,6 +356,7 @@ export async function compactBotMemory(
     dryRun?: boolean;
     force?: boolean;
     model?: string;
+    maxPasses?: number;
     nowMs?: number;
     runHeadless?: typeof runHeadlessStructured;
   },
@@ -341,6 +373,7 @@ export async function compactBotMemory(
       botId,
       dryRun: Boolean(options?.dryRun),
       summary: '记忆条目过少，无需合并整理。',
+      passes: 0,
       beforeCount: allNotes.length,
       afterCount: allNotes.length,
       beforeMemoryChars: beforeHealth.memoryTotalRawChars,
@@ -361,59 +394,127 @@ export async function compactBotMemory(
       : bot.runtime.defaultModel?.trim()) ||
     undefined;
 
-  const prompt = buildMemoryCompactionPrompt({
-    botId: bot.id,
-    botName: bot.name,
-    language: bot.evolution.language,
-    memoryMaxChars: beforeHealth.memoryMaxChars,
-    userMaxChars: beforeHealth.userMaxChars,
-    decayDays: beforeHealth.decayDays,
-    notes: allNotes,
-    nowMs: options?.nowMs,
-  });
-
   const runner = options?.runHeadless ?? runHeadlessStructured;
-  const raw = await runner<unknown>({
-    botId,
-    prompt,
-    jsonSchema: MEMORY_COMPACTION_JSON_SCHEMA,
-    model: resolvedModel,
-    customHome: options?.customHome,
-  });
-
-  const parsed = MemoryCompactionOutputSchema.parse(raw.structured_output ?? {});
-
-  // Build lookup sets and resolve any self-conflicting (scope, key) entries in favor of upsert
-  const existingKeys = new Set(allNotes.map((n) => `${n.scope}:${n.key}`));
-  const upsertSet = new Set<string>();
-  const validUpserts: MemoryCompactionOutput['upserts'] = [];
-  for (const u of parsed.upserts) {
-    const key = u.key.trim();
-    const content = u.content.trim();
-    if (!key || !content) continue;
-    const composite = `${u.scope}:${key}`;
-    if (upsertSet.has(composite)) continue;
-    upsertSet.add(composite);
-    validUpserts.push({ ...u, key, content, category: u.category.trim() || 'general' });
+  const maxPasses = Math.max(1, Math.min(3, options?.maxPasses ?? 2));
+  const now = options?.nowMs ?? Date.now();
+  const originalMap = new Map<string, MemoryNoteRecord>();
+  const workingMap = new Map<string, MemoryNoteRecord>();
+  for (const n of allNotes) {
+    const composite = `${n.scope}:${n.key}`;
+    originalMap.set(composite, n);
+    workingMap.set(composite, n);
   }
 
-  const validDeletes: Array<{ scope: 'memory' | 'user'; key: string; reason: string }> = [];
+  const finalUpserts = new Map<string, MemoryCompactionOutput['upserts'][number]>();
+  const deleteReasons = new Map<string, { scope: 'memory' | 'user'; key: string; reason: string }>();
   const skippedDeletes: string[] = [];
-  const seenDeletes = new Set<string>();
-  for (const d of parsed.deletes) {
-    const key = d.key.trim();
-    const composite = `${d.scope}:${key}`;
-    if (!key || seenDeletes.has(composite)) continue;
-    seenDeletes.add(composite);
-    if (upsertSet.has(composite) || !existingKeys.has(composite)) {
-      skippedDeletes.push(composite);
-      continue;
+  const passSummaries: string[] = [];
+  let passesRun = 0;
+
+  const evaluateWorking = () => {
+    const list = Array.from(workingMap.values());
+    const mem = estimateRenderedBudget(
+      list.filter((n) => n.scope === 'memory').sort((a, b) => b.salience - a.salience || b.updatedAt - a.updatedAt),
+      beforeHealth.memoryMaxChars,
+    );
+    const user = estimateRenderedBudget(
+      list.filter((n) => n.scope === 'user').sort((a, b) => b.salience - a.salience || b.updatedAt - a.updatedAt),
+      beforeHealth.userMaxChars,
+    );
+    return { list, mem, user };
+  };
+
+  for (let pass = 1; pass <= maxPasses; pass += 1) {
+    passesRun = pass;
+    const currentNotes = Array.from(workingMap.values()).sort(
+      (a, b) => a.scope.localeCompare(b.scope) || b.salience - a.salience || b.updatedAt - a.updatedAt,
+    );
+    const prompt = buildMemoryCompactionPrompt({
+      botId: bot.id,
+      botName: bot.name,
+      language: bot.evolution.language,
+      memoryMaxChars: beforeHealth.memoryMaxChars,
+      userMaxChars: beforeHealth.userMaxChars,
+      decayDays: beforeHealth.decayDays,
+      notes: currentNotes,
+      nowMs: options?.nowMs,
+      strictBudgetPass: pass > 1,
+    });
+
+    const raw = await runner<unknown>({
+      botId,
+      prompt,
+      jsonSchema: MEMORY_COMPACTION_JSON_SCHEMA,
+      model: resolvedModel,
+      customHome: options?.customHome,
+    });
+    const parsed = MemoryCompactionOutputSchema.parse(raw.structured_output ?? {});
+    if (parsed.summary?.trim()) {
+      passSummaries.push(parsed.summary.trim());
     }
-    validDeletes.push({ scope: d.scope, key, reason: d.reason.trim() });
+
+    const passUpsertSet = new Set<string>();
+    let passChanged = false;
+    for (const u of parsed.upserts) {
+      const key = u.key.trim();
+      const content = u.content.trim();
+      if (!key || !content) continue;
+      const composite = `${u.scope}:${key}`;
+      if (passUpsertSet.has(composite)) continue;
+      passUpsertSet.add(composite);
+
+      const category = u.category.trim() || 'general';
+      const normalized = { ...u, key, content, category };
+      const prev = workingMap.get(composite);
+      workingMap.set(composite, {
+        id: prev?.id ?? 'compacted',
+        scope: u.scope,
+        category,
+        key,
+        content,
+        salience: u.salience,
+        accessCount: (prev?.accessCount ?? 0) + 1,
+        sourceSessionId: prev?.sourceSessionId ?? null,
+        createdAt: prev?.createdAt ?? now,
+        updatedAt: now,
+      });
+      finalUpserts.set(composite, normalized);
+      deleteReasons.delete(composite);
+      passChanged = true;
+    }
+
+    const passDeleteSet = new Set<string>();
+    for (const d of parsed.deletes) {
+      const key = d.key.trim();
+      const composite = `${d.scope}:${key}`;
+      if (!key || passDeleteSet.has(composite)) continue;
+      passDeleteSet.add(composite);
+      if (passUpsertSet.has(composite) || !workingMap.has(composite)) {
+        skippedDeletes.push(composite);
+        continue;
+      }
+      workingMap.delete(composite);
+      finalUpserts.delete(composite);
+      if (originalMap.has(composite)) {
+        deleteReasons.set(composite, { scope: d.scope, key, reason: d.reason.trim() });
+      }
+      passChanged = true;
+    }
+
+    const proj = evaluateWorking();
+    const stillOverMemory = proj.mem.rawChars > Math.floor(beforeHealth.memoryMaxChars * 0.9);
+    const stillOverUser = proj.user.rawChars > Math.floor(beforeHealth.userMaxChars * 0.9);
+    if ((!stillOverMemory && !stillOverUser) || !passChanged) {
+      break;
+    }
   }
+
+  const validUpserts = Array.from(finalUpserts.values());
+  const validDeletes = Array.from(deleteReasons.values());
+  const combinedSummary = passSummaries.join(' / ');
 
   // Safety guardrail: prevent accidental mass wipe unless explicitly forced
-  const newKeysCreated = validUpserts.filter((u) => !existingKeys.has(`${u.scope}:${u.key}`)).length;
+  const newKeysCreated = validUpserts.filter((u) => !originalMap.has(`${u.scope}:${u.key}`)).length;
   const netAfterCount = allNotes.length - validDeletes.length + newKeysCreated;
   const maxAllowedNetDrop = Math.max(2, Math.floor(allNotes.length * 0.65));
   const netDrop = allNotes.length - netAfterCount;
@@ -421,7 +522,8 @@ export async function compactBotMemory(
     return {
       botId,
       dryRun: Boolean(options?.dryRun),
-      summary: parsed.summary || '整理方案触发安全护栏，已中止写入。',
+      summary: combinedSummary || '整理方案触发安全护栏，已中止写入。',
+      passes: passesRun,
       beforeCount: allNotes.length,
       afterCount: allNotes.length,
       beforeMemoryChars: beforeHealth.memoryTotalRawChars,
@@ -436,49 +538,18 @@ export async function compactBotMemory(
   }
 
   if (options?.dryRun) {
-    // Simulate projected note sizes without mutating SQLite
-    const simulated = new Map<string, MemoryNoteRecord>();
-    for (const n of allNotes) {
-      simulated.set(`${n.scope}:${n.key}`, n);
-    }
-    for (const d of validDeletes) {
-      simulated.delete(`${d.scope}:${d.key}`);
-    }
-    const now = options?.nowMs ?? Date.now();
-    for (const u of validUpserts) {
-      const prev = simulated.get(`${u.scope}:${u.key}`);
-      simulated.set(`${u.scope}:${u.key}`, {
-        id: prev?.id ?? 'dry-run',
-        scope: u.scope,
-        category: u.category,
-        key: u.key,
-        content: u.content,
-        salience: u.salience,
-        accessCount: (prev?.accessCount ?? 0) + 1,
-        sourceSessionId: prev?.sourceSessionId ?? null,
-        createdAt: prev?.createdAt ?? now,
-        updatedAt: now,
-      });
-    }
-    const simList = Array.from(simulated.values());
-    const simMem = estimateRenderedBudget(
-      simList.filter((n) => n.scope === 'memory').sort((a, b) => b.salience - a.salience),
-      beforeHealth.memoryMaxChars,
-    );
-    const simUser = estimateRenderedBudget(
-      simList.filter((n) => n.scope === 'user').sort((a, b) => b.salience - a.salience),
-      beforeHealth.userMaxChars,
-    );
+    const proj = evaluateWorking();
     return {
       botId,
       dryRun: true,
-      summary: parsed.summary || '预演完成（未修改记忆库）。',
+      summary: combinedSummary || '预演完成（未修改记忆库）。',
+      passes: passesRun,
       beforeCount: allNotes.length,
-      afterCount: simList.length,
+      afterCount: proj.list.length,
       beforeMemoryChars: beforeHealth.memoryTotalRawChars,
-      afterMemoryChars: simMem.rawChars,
+      afterMemoryChars: proj.mem.rawChars,
       beforeUserChars: beforeHealth.userTotalRawChars,
-      afterUserChars: simUser.rawChars,
+      afterUserChars: proj.user.rawChars,
       upsertedKeys: validUpserts.map((u) => u.key),
       deletedKeys: validDeletes,
       skippedDeletes,
@@ -490,7 +561,8 @@ export async function compactBotMemory(
     return {
       botId,
       dryRun: false,
-      summary: parsed.summary || '长期记忆已足够紧凑，无需变更。',
+      summary: combinedSummary || '长期记忆已足够紧凑，无需变更。',
+      passes: passesRun,
       beforeCount: allNotes.length,
       afterCount: allNotes.length,
       beforeMemoryChars: beforeHealth.memoryTotalRawChars,
@@ -549,7 +621,7 @@ export async function compactBotMemory(
     commitGit: false,
   });
   const gitCommit = git.snapshot(
-    `[memory] Compact memory (${validUpserts.length} merged, ${appliedDeletes.length} pruned)`,
+    `[memory] Compact memory (${validUpserts.length} merged, ${appliedDeletes.length} pruned, ${passesRun} pass${passesRun > 1 ? 'es' : ''})`,
   );
 
   const afterHealth = analyzeMemoryHealth(botId, store, {
@@ -560,7 +632,8 @@ export async function compactBotMemory(
   return {
     botId,
     dryRun: false,
-    summary: parsed.summary || '已完成长期记忆去重合并与瘦身。',
+    summary: combinedSummary || '已完成长期记忆去重合并与瘦身。',
+    passes: passesRun,
     beforeCount: allNotes.length,
     afterCount: afterHealth.totalCount,
     beforeMemoryChars: beforeHealth.memoryTotalRawChars,

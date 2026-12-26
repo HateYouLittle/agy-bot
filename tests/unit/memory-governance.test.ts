@@ -276,6 +276,93 @@ describe('Memory Governance & Consolidation', () => {
     }
   });
 
+  it('automatically runs a strict 2nd pass when pass 1 still exceeds 90% of memory budget', async () => {
+    const { home } = setupBot(1000);
+    const store = BotSqliteStore.forBot('mem-bot', home);
+    try {
+      for (let i = 1; i <= 4; i += 1) {
+        store.upsertMemoryNote({
+          scope: 'memory',
+          category: 'project',
+          key: `mega_${i}`,
+          content: `Verbose project changelog ${i}: ${'a'.repeat(320)}`,
+          salience: 0.9 - i * 0.05,
+        });
+      }
+
+      const seenPrompts: string[] = [];
+      const res = await compactBotMemory('mem-bot', store, {
+        customHome: home,
+        runHeadless: async (opts) => {
+          seenPrompts.push(opts.prompt);
+          if (seenPrompts.length === 1) {
+            // Pass 1 trims one note slightly, still > 900 chars total
+            return {
+              conversation_id: 'c1',
+              status: 'SUCCESS',
+              response: '{}',
+              structured_output: {
+                summary: '第一轮初步合并',
+                upserts: [
+                  {
+                    scope: 'memory',
+                    category: 'project',
+                    key: 'mega_1',
+                    content: `Still long note 1: ${'b'.repeat(280)}`,
+                    salience: 0.9,
+                  },
+                ],
+                deletes: [{ scope: 'memory', key: 'mega_4', reason: 'merged' }],
+              },
+            };
+          }
+          // Pass 2 strictly compresses remaining oversized notes below 70%
+          return {
+            conversation_id: 'c2',
+            status: 'SUCCESS',
+            response: '{}',
+            structured_output: {
+              summary: '第二轮严格预算瘦身',
+              upserts: [
+                {
+                  scope: 'memory',
+                  category: 'project',
+                  key: 'mega_1',
+                  content: 'Compact summary 1',
+                  salience: 0.9,
+                },
+                {
+                  scope: 'memory',
+                  category: 'project',
+                  key: 'mega_2',
+                  content: 'Compact summary 2',
+                  salience: 0.85,
+                },
+                {
+                  scope: 'memory',
+                  category: 'project',
+                  key: 'mega_3',
+                  content: 'Compact summary 3',
+                  salience: 0.8,
+                },
+              ],
+              deletes: [],
+            },
+          };
+        },
+      });
+
+      expect(seenPrompts).toHaveLength(2);
+      expect(seenPrompts[0]).toContain('[OVERSIZED]');
+      expect(seenPrompts[1]).toContain('PASS 2');
+      expect(res.passes).toBe(2);
+      expect(res.afterMemoryChars).toBeLessThan(900);
+      expect(store.listMemoryNotes('memory')).toHaveLength(3);
+    } finally {
+      store.close();
+    }
+  });
+
   it('handles /memory stats and /memory compact --dry-run via CommandRouter', async () => {
     const { home } = setupBot(2000);
     const sessionStore = new SessionStore(home);
