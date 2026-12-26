@@ -120,6 +120,9 @@ function redactBotForApi(bot: BotConfig): BotConfig {
       }
       return { ...ch, botToken: redactSecretRef(ch.botToken) };
     }),
+    hindsight: bot.hindsight.apiKey
+      ? { ...bot.hindsight, apiKey: redactSecretRef(bot.hindsight.apiKey) }
+      : bot.hindsight,
     webhooks: bot.webhooks.map((w) => ({
       ...w,
       secret: redactSecretRef(w.secret),
@@ -454,12 +457,14 @@ export class ControlPlaneServer {
         const body = await readJsonBody(req);
         const runtimePatch = (body.runtime ?? {}) as Record<string, unknown>;
         const evolutionPatch = (body.evolution ?? {}) as Record<string, unknown>;
+        const hindsightPatch = (body.hindsight ?? {}) as Record<string, unknown>;
         const updated = registry.updateBot(botId, (bot) => ({
           ...bot,
           ...(typeof body.name === 'string' ? { name: body.name } : {}),
           ...(typeof body.description === 'string' ? { description: body.description } : {}),
           runtime: { ...bot.runtime, ...runtimePatch },
           evolution: { ...bot.evolution, ...evolutionPatch },
+          hindsight: { ...bot.hindsight, ...hindsightPatch },
         }));
         sendJson(res, 200, { bot: redactBotForApi(updated) });
         return;

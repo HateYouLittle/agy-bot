@@ -166,6 +166,25 @@ export const WebhookEndpointSchema = z.object({
 });
 export type WebhookEndpointConfig = z.infer<typeof WebhookEndpointSchema>;
 
+export const HindsightConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  baseUrl: z.string().url().default('http://127.0.0.1:9177'),
+  bankId: z.string().min(1).default('default'),
+  /** Optional raw secret or env:VAR_NAME for authenticated Hindsight endpoints */
+  apiKey: z.string().min(1).optional(),
+  /** Automatically recall relevant graph memories before each user turn */
+  autoRecall: z.boolean().default(true),
+  recallBudget: z.enum(['low', 'mid', 'high']).default('low'),
+  recallMaxTokens: z.number().int().min(128).max(4096).default(600),
+  recallMaxChars: z.number().int().min(200).max(4000).default(1400),
+  /** Automatically retain completed turns asynchronously in background */
+  autoRetain: z.boolean().default(true),
+  retainMinChars: z.number().int().min(10).max(2000).default(40),
+  /** Fail-open HTTP timeout so turns are never blocked if Hindsight is unavailable */
+  timeoutMs: z.number().int().min(500).max(30000).default(4000),
+});
+export type HindsightConfig = z.infer<typeof HindsightConfigSchema>;
+
 export const BotConfigSchema = z.object({
   id: BotIdSchema,
   name: z.string().min(1),
@@ -207,6 +226,7 @@ export const BotConfigSchema = z.object({
     })
     .default({}),
   quotaAlert: QuotaAlertConfigSchema.default({}),
+  hindsight: HindsightConfigSchema.default({}),
   webhooks: z.array(WebhookEndpointSchema).default([]),
   channels: z.array(ChannelBindingSchema).default([]),
 });

@@ -1169,10 +1169,16 @@ export function renderDashboardHtml(): string {
       '<span class="pill ' + (c.connected ? 'ok' : 'danger') + '">' + esc(c.type) + ' · ' + esc(c.id) + ' (' + esc(c.state) + ')</span>'
     ).join(' ') || '<span class="muted">无活跃渠道</span>';
 
+    const hs = bot.hindsight;
+    const hsText = hs?.enabled
+      ? 'bank=' + hs.bankId + ' (recall=' + Boolean(hs.autoRecall) + ', retain=' + Boolean(hs.autoRetain) + ')'
+      : '未启用';
+
     $('overview-bot-info').innerHTML =
       '<div class="row"><span>名称 / ID</span><span class="mono">' + esc(bot.name) + ' / ' + esc(bot.id) + '</span></div>' +
       '<div class="row"><span>默认模型 / 思考 / 模式</span><span class="mono">' + esc(bot.runtime.defaultModel || 'auto') + ' / ' + esc(bot.runtime.defaultEffort || 'auto') + ' / ' + esc(bot.runtime.defaultMode) + '</span></div>' +
       '<div class="row"><span>审批策略 / 反思模型</span><span class="mono">' + esc(bot.runtime.approvalPolicy) + ' / ' + esc(bot.evolution.reflectionModel) + '</span></div>' +
+      '<div class="row"><span>Hindsight 语义图谱</span><span class="mono">' + esc(hsText) + '</span></div>' +
       '<div class="row"><span>隔离模式 / 本地 MCP</span><span class="mono">shield=' + Boolean(bot.isolation?.shieldHostGeminiConfig) + ' · ' + Object.keys(bot.isolation?.localMcpServers || {}).length + ' MCP</span></div>' +
       '<div class="row"><span>在线渠道</span><div style="display:flex;flex-wrap:wrap;gap:6px">' + chHtml + '</div></div>';
   }

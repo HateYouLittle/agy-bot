@@ -4,6 +4,7 @@ import { BotRegistry } from '../bots/bot-registry.js';
 import { getBotPaths } from '../config/paths.js';
 import type { BotConfig } from '../config/schema.js';
 import { syncBotMemoryMarkdown } from '../memory/markdown-sync.js';
+import { retainHindsightTurn } from '../memory/hindsight-client.js';
 import type { EvolutionProposalRecord } from '../memory/sqlite-store.js';
 import { runHeadlessStructured } from '../runtime/headless-runner.js';
 import type { ChannelAdapter, ChannelManager } from '../semantic/channel-adapter.js';
@@ -256,6 +257,27 @@ export class EvolutionEngine {
 
   handleTurnCompleted(payload: TurnCompletedHookPayload): void {
     const bot = new BotRegistry(this.options.customHome).getBot(payload.botId);
+
+    // Fire-and-forget semantic graph retention to Hindsight when enabled
+    if (bot.hindsight.enabled && bot.hindsight.autoRetain) {
+      void retainHindsightTurn(bot.hindsight, {
+        botId: payload.botId,
+        sessionId: payload.sessionId,
+        chatKey: payload.chatKey,
+        userText: payload.userText,
+        assistantText: payload.assistantText,
+      })
+        .then((res) => {
+          if (res.retained) {
+            this.options.onEvent?.({
+              type: 'hindsight_retained',
+              data: { botId: payload.botId, bankId: bot.hindsight.bankId, sessionId: payload.sessionId },
+            });
+          }
+        })
+        .catch(() => undefined);
+    }
+
     if (!bot.evolution.reflectAfterComplexTurn) return;
     if (payload.toolCallCount < bot.evolution.complexTurnToolThreshold) return;
     if (this.inFlight.has(payload.botId)) return;

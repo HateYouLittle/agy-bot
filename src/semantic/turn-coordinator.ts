@@ -4,6 +4,7 @@ import { detectSkillNamesFromToolEvent } from '../bots/skill-auditor.js';
 import { ensureIsolatedDirPermissions } from '../bots/workspace-sync.js';
 import { getBotPaths } from '../config/paths.js';
 import type { MemoryCompactionResult } from '../evolution/memory-consolidator.js';
+import { formatHindsightRecallBlock, recallHindsight } from '../memory/hindsight-client.js';
 import type { BroadcastMessageRecord } from '../memory/sqlite-store.js';
 import type { AcpClient } from '../runtime/acp-client.js';
 import type {
@@ -74,8 +75,12 @@ interface PendingInteraction {
 export function buildInboundPromptBlocks(
   message: InboundMessage,
   broadcastContext?: BroadcastMessageRecord | null,
+  recalledContext?: string | null,
 ): AcpContentBlock[] {
   const parts: string[] = [];
+  if (recalledContext?.trim()) {
+    parts.push(recalledContext.trim());
+  }
   if (broadcastContext) {
     const kindLabel = broadcastContext.kind === 'quota_alert' ? '订阅额度提醒' : '定时任务广播';
     const meta = broadcastContext.sourceId ? ` (ID: ${broadcastContext.sourceId})` : '';
@@ -922,7 +927,13 @@ export class TurnCoordinator {
       const broadcastCtx = message.quote?.messageId
         ? botStore.getBroadcastMessage(message.quote.messageId)
         : null;
-      const contentBlocks = buildInboundPromptBlocks(message, broadcastCtx);
+      const botCfg = new BotRegistry(this.options.customHome).getBot(botId);
+      let recalledContext = '';
+      if (botCfg.hindsight.enabled && botCfg.hindsight.autoRecall) {
+        const recalled = await recallHindsight(botCfg.hindsight, message.text).catch(() => []);
+        recalledContext = formatHindsightRecallBlock(recalled, botCfg.hindsight.recallMaxChars);
+      }
+      const contentBlocks = buildInboundPromptBlocks(message, broadcastCtx, recalledContext);
       await client.prompt(sessionId, contentBlocks);
 
       // If user sent /steer notes during execution, run follow-up prompt in same turn loop
