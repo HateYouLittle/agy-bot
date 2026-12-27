@@ -38,7 +38,7 @@ export interface BotPoolStatusEntry {
 
 export interface BotRuntimePoolOptions {
   customHome?: string;
-  controlUrl?: string;
+  controlUrl?: string | (() => string | undefined);
   controlToken?: string;
   idleSweepIntervalMs?: number;
   crashLoopThreshold?: number;
@@ -64,6 +64,8 @@ export class BotRuntimePool {
   private readonly totalCrashes = new Map<string, number>();
   private readonly cooldownUntil = new Map<string, number>();
   private readonly manualStops = new WeakSet<AcpClient>();
+  private readonly botStopGen = new Map<string, number>();
+  private globalStopGen = 0;
   private reaperTimer: NodeJS.Timeout | null = null;
   private sweeping = false;
 
@@ -92,6 +94,11 @@ export class BotRuntimePool {
       this.touch(botId);
       return client;
     }
+
+    const startBotGen = this.botStopGen.get(botId) ?? 0;
+    const startGlobalGen = this.globalStopGen;
+    const isStale = () =>
+      startBotGen !== (this.botStopGen.get(botId) ?? 0) || startGlobalGen !== this.globalStopGen;
 
     const startup = (async (): Promise<AcpClient> => {
       let client: AcpClient;
@@ -122,6 +129,12 @@ export class BotRuntimePool {
         idleTimeoutMs = bot.runtime.idleTimeoutMs;
       }
 
+      if (isStale()) {
+        this.manualStops.add(client);
+        await client.stop().catch(() => undefined);
+        throw new Error(`Bot "${botId}" startup aborted by stop`);
+      }
+
       client.on('exit', (info?: { code?: number | null; signal?: NodeJS.Signals | null }) => {
         const isManual = this.manualStops.has(client);
         if (this.clients.get(botId) === client) {
@@ -134,6 +147,11 @@ export class BotRuntimePool {
       });
 
       await client.start();
+      if (isStale()) {
+        this.manualStops.add(client);
+        await client.stop().catch(() => undefined);
+        throw new Error(`Bot "${botId}" startup aborted by stop`);
+      }
       this.clients.set(botId, client);
       this.clientIdleTimeoutMs.set(botId, idleTimeoutMs);
       this.touch(botId);
@@ -203,9 +221,9 @@ export class BotRuntimePool {
     this.sweeping = true;
     const reaped: string[] = [];
     try {
-      const ts = nowMs ?? this.now();
       const entries = Array.from(this.clients.entries());
       for (const [botId, client] of entries) {
+        if (this.clients.get(botId) !== client) continue;
         if (!client.isRunning) {
           this.clients.delete(botId);
           this.clientIdleTimeoutMs.delete(botId);
@@ -217,8 +235,10 @@ export class BotRuntimePool {
         const idleTimeoutMs = this.resolveIdleTimeoutMs(botId);
         if (!idleTimeoutMs || idleTimeoutMs <= 0) continue;
 
+        const ts = nowMs ?? this.now();
         const last = this.lastActivityAt.get(botId) ?? ts;
         if (ts - last >= idleTimeoutMs) {
+          if (this.clients.get(botId) !== client) continue;
           this.manualStops.add(client);
           this.clients.delete(botId);
           this.clientIdleTimeoutMs.delete(botId);
@@ -288,23 +308,40 @@ export class BotRuntimePool {
   }
 
   async stopBot(botId: string): Promise<void> {
+    this.botStopGen.set(botId, (this.botStopGen.get(botId) ?? 0) + 1);
+    const inFlight = this.starting.get(botId);
+    if (inFlight) {
+      this.starting.delete(botId);
+    }
     const client = this.clients.get(botId);
-    if (!client) return;
-    this.manualStops.add(client);
-    this.clients.delete(botId);
-    this.clientIdleTimeoutMs.delete(botId);
-    await client.stop();
+    if (client) {
+      this.manualStops.add(client);
+      this.clients.delete(botId);
+      this.clientIdleTimeoutMs.delete(botId);
+    }
+    const tasks: Array<Promise<unknown>> = [];
+    if (client) tasks.push(client.stop());
+    if (inFlight) tasks.push(inFlight.catch(() => undefined));
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
   }
 
   async stopAll(): Promise<void> {
     this.stopIdleReaper();
+    this.globalStopGen += 1;
+    const inFlight = Array.from(this.starting.values());
+    this.starting.clear();
     const all = Array.from(this.clients.values());
     for (const client of all) {
       this.manualStops.add(client);
     }
     this.clients.clear();
     this.clientIdleTimeoutMs.clear();
-    await Promise.all(all.map((c) => c.stop()));
+    await Promise.all([
+      ...all.map((c) => c.stop()),
+      ...inFlight.map((p) => p.catch(() => undefined)),
+    ]);
   }
 
   buildMcpServers(
@@ -313,8 +350,12 @@ export class BotRuntimePool {
     delegationContext?: DelegationMcpContext,
   ) {
     const bot = new BotRegistry(this.options.customHome).getBot(botId);
+    const controlUrl =
+      typeof this.options.controlUrl === 'function'
+        ? this.options.controlUrl()
+        : this.options.controlUrl;
     return new WorkspaceSync(this.options.customHome).buildAcpMcpServers(bot, {
-      controlUrl: this.options.controlUrl,
+      controlUrl,
       controlToken: this.options.controlToken,
       activeTurnChatKey,
       delegationContext,

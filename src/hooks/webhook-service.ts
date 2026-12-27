@@ -12,8 +12,12 @@ import { runHeadlessStructured } from '../runtime/headless-runner.js';
 import type { ModelRouter } from '../runtime/model-router.js';
 import { shouldSuppressCronOutput } from '../scheduler/cron-service.js';
 import type { ChannelAdapter, ChannelManager } from '../semantic/channel-adapter.js';
+import {
+  detectImageFormatFromFile,
+  isFeishuUploadableImageMime,
+} from '../semantic/image-mime.js';
 import type { SessionStore } from '../semantic/session-store.js';
-import type { DeliveryTarget } from '../semantic/types.js';
+import type { DeliveryTarget, OutboundArtifact } from '../semantic/types.js';
 
 export class WebhookHttpError extends Error {
   constructor(
@@ -51,6 +55,7 @@ export interface WebhookServiceOptions {
     prompt: string;
     model?: string;
     customHome?: string;
+    signal?: AbortSignal;
   }) => Promise<string>;
   onEvent?: (evt: { type: string; data: unknown }) => void;
   onLog?: (msg: string) => void;
@@ -349,10 +354,10 @@ export class WebhookService {
     try {
       authed = verifyWebhookAuth(hook, rawBody, headers);
     } catch (err) {
-      throw new WebhookHttpError(
-        500,
-        err instanceof Error ? err.message : 'Webhook secret configuration error',
+      this.log(
+        `[webhook:${botId}:${hookId}] secret resolution failed: ${err instanceof Error ? err.message : String(err)}`,
       );
+      throw new WebhookHttpError(500, 'Webhook secret configuration error');
     }
     if (!authed) {
       throw new WebhookHttpError(401, 'Invalid webhook signature or secret');
@@ -433,6 +438,8 @@ export class WebhookService {
     let toolCallsCount = 0;
     let taskDurationMs: number | undefined;
     let taskCancelled = false;
+    let acpCompleted = false;
+    const artifactChatKey = `webhook:${hook.id}:${task.taskId}`;
 
     try {
       if (hook.action === 'prompt') {
@@ -443,7 +450,6 @@ export class WebhookService {
 
           if (useAcp) {
             const acpRunner = this.options.runEphemeralAcp ?? runEphemeralAcpPrompt;
-            const artifactChatKey = `webhook:${hook.id}:${task.taskId}`;
             const runCall = async () =>
               await acpRunner({
                 botId,
@@ -467,6 +473,7 @@ export class WebhookService {
               ? await this.options.drainer.track(`webhook:${botId}:${hook.id}:${task.taskId}`, runCall)
               : await runCall();
 
+            acpCompleted = true;
             outputText = acpResult.text.trim();
             actualModel = acpResult.actualModel ?? null;
             fallbackReason = acpResult.fallbackReason ?? null;
@@ -484,7 +491,13 @@ export class WebhookService {
             const effectiveModel = initialRequestedModel ?? undefined;
             const runner = this.options.runPrompt
               ? this.options.runPrompt
-              : async (opts: { botId: string; prompt: string; model?: string; customHome?: string }) => {
+              : async (opts: {
+                  botId: string;
+                  prompt: string;
+                  model?: string;
+                  customHome?: string;
+                  signal?: AbortSignal;
+                }) => {
                   const allowHeadlessTools = bot.runtime.approvalPolicy !== 'strict';
                   const res = await runHeadlessStructured({
                     botId: opts.botId,
@@ -494,6 +507,7 @@ export class WebhookService {
                     skipPermissions: allowHeadlessTools,
                     timeoutMs: 180_000,
                     customHome: opts.customHome,
+                    signal: opts.signal,
                   });
                   if (res.error) throw new Error(res.error);
                   return res.response ?? '';
@@ -504,6 +518,7 @@ export class WebhookService {
                 prompt: rendered,
                 model: effectiveModel,
                 customHome: this.options.customHome,
+                signal: abortController.signal,
               });
             outputText = (
               this.options.drainer
@@ -513,7 +528,9 @@ export class WebhookService {
             actualModel = effectiveModel ?? null;
           }
 
-          if (shouldSuppressCronOutput(outputText, hook.silentToken)) {
+          if (abortController.signal.aborted) {
+            taskCancelled = true;
+          } else if (shouldSuppressCronOutput(outputText, hook.silentToken)) {
             status = 'suppressed';
           }
         } catch (err) {
@@ -540,6 +557,9 @@ export class WebhookService {
         }
       }
 
+      const pendingArtifacts =
+        acpCompleted && !taskCancelled ? store.claimPendingOutboundArtifacts(artifactChatKey) : [];
+
       let delivered = false;
       let channelId: string | undefined;
       let messageId: string | null | undefined;
@@ -549,42 +569,74 @@ export class WebhookService {
           ? `**事件**: \`${event}\` · **来源**: ${source}\n**主题**: ${subject}\n\n❌ 处理失败：${errorMsg}`
           : `**事件**: \`${event}\` · **来源**: ${source}\n**主题**: ${subject}\n\n${outputText}`;
 
-      if (status !== 'suppressed' && !taskCancelled) {
-        const route = this.resolveTarget(botId, hook);
-        if (route) {
-          try {
-            const sentId = await route.adapter.sendStatusCard(
-              route.target,
-              cardTitle,
-              cardBody.slice(0, 3800),
-            );
-            delivered = true;
-            channelId = route.adapter.channelId;
-            messageId = typeof sentId === 'string' ? sentId : null;
-            if (messageId) {
-              store.recordBroadcastMessage({
-                messageId,
-                channelId: route.adapter.channelId,
-                chatId: route.target.chatId,
-                kind: 'webhook',
-                sourceId: hook.id,
-                title: cardTitle,
-                summary: cardBody.slice(0, 2000),
-                meta: { event, source, subject, hookId: hook.id },
-              });
-            }
-          } catch (err) {
-            this.log(
-              `Webhook "${hook.id}" delivery failed: ${err instanceof Error ? err.message : String(err)}`,
-            );
-            if (!errorMsg) {
-              errorMsg = err instanceof Error ? err.message : String(err);
-            }
+      const needTextDelivery = status !== 'suppressed' && !taskCancelled;
+      const needArtifactDelivery = !taskCancelled && pendingArtifacts.length > 0;
+      const route =
+        needTextDelivery || needArtifactDelivery ? this.resolveTarget(botId, hook) : null;
+
+      if (route && needTextDelivery) {
+        try {
+          const sentId = await route.adapter.sendStatusCard(
+            route.target,
+            cardTitle,
+            cardBody.slice(0, 3800),
+          );
+          delivered = true;
+          channelId = route.adapter.channelId;
+          messageId = typeof sentId === 'string' ? sentId : null;
+          if (messageId) {
+            store.recordBroadcastMessage({
+              messageId,
+              channelId: route.adapter.channelId,
+              chatId: route.target.chatId,
+              kind: 'webhook',
+              sourceId: hook.id,
+              title: cardTitle,
+              summary: cardBody.slice(0, 2000),
+              meta: { event, source, subject, hookId: hook.id },
+            });
+          }
+        } catch (err) {
+          this.log(
+            `Webhook "${hook.id}" delivery failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          if (!errorMsg) {
+            errorMsg = err instanceof Error ? err.message : String(err);
           }
         }
       }
 
-      const summary = status === 'suppressed' ? '[NO_ALERT] suppressed' : outputText.slice(0, 800);
+      if (route && needArtifactDelivery) {
+        for (const item of pendingArtifacts) {
+          const detectedFormat = detectImageFormatFromFile(item.filePath);
+          const artifactKind: 'image' | 'file' =
+            detectedFormat && isFeishuUploadableImageMime(detectedFormat.mimeType)
+              ? 'image'
+              : 'file';
+          const artifact: OutboundArtifact = {
+            filePath: item.filePath,
+            fileName: item.filePath.split(/[\\/]/).pop() || 'artifact',
+            kind: artifactKind,
+            caption: item.caption ?? undefined,
+          };
+          try {
+            await route.adapter.sendArtifact(route.target, artifact);
+            delivered = true;
+            channelId ??= route.adapter.channelId;
+          } catch (artErr) {
+            this.log(
+              `[webhook:${botId}:${hook.id}] artifact delivery failed (${artifact.fileName}): ${artErr instanceof Error ? artErr.message : String(artErr)}`,
+            );
+          }
+        }
+      }
+
+      const summary =
+        status === 'suppressed'
+          ? pendingArtifacts.length > 0
+            ? `[NO_ALERT] suppressed text; delivered ${pendingArtifacts.length} artifact(s)`
+            : '[NO_ALERT] suppressed'
+          : outputText.slice(0, 800);
       const finishedAt = Date.now();
       store.finishTaskRun(task.taskId, {
         status: taskCancelled ? 'cancelled' : status === 'error' ? 'failed' : 'succeeded',

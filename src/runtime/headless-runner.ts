@@ -19,7 +19,16 @@ export interface RunHeadlessOptions {
   mode?: 'plan' | 'accept-edits' | 'auto';
   skipPermissions?: boolean;
   timeoutMs?: number;
+  signal?: AbortSignal;
   customHome?: string;
+}
+
+function createAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'Headless agy -p aborted');
+  err.name = 'AbortError';
+  return err;
 }
 
 export function buildHeadlessArgs(options: RunHeadlessOptions): string[] {
@@ -49,6 +58,10 @@ export function buildHeadlessArgs(options: RunHeadlessOptions): string[] {
 export async function runHeadlessStructured<T = unknown>(
   options: RunHeadlessOptions,
 ): Promise<HeadlessJsonResult<T>> {
+  if (options.signal?.aborted) {
+    throw createAbortError(options.signal);
+  }
+
   const globalConfig = loadGlobalConfig(options.customHome);
   const agyBin = detectAgyBinary(globalConfig.agyBinary);
   const botPaths = getBotPaths(options.botId, options.customHome);
@@ -62,11 +75,60 @@ export async function runHeadlessStructured<T = unknown>(
 
     let stdout = '';
     let stderr = '';
+    let settled = false;
     const timeoutMs = options.timeoutMs ?? 120_000;
+
+    const killProc = () => {
+      if (proc.exitCode !== null) return;
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      const killTimer = setTimeout(() => {
+        if (proc.exitCode === null) {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, 2000);
+      killTimer.unref?.();
+      proc.once('exit', () => clearTimeout(killTimer));
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (options.signal) {
+        options.signal.removeEventListener('abort', abortListener);
+      }
+    };
+
+    const abortListener = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killProc();
+      reject(createAbortError(options.signal));
+    };
+
     const timer = setTimeout(() => {
-      proc.kill('SIGTERM');
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killProc();
       reject(new Error(`Headless agy -p timed out after ${timeoutMs}ms`));
     }, timeoutMs);
+    timer.unref?.();
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        abortListener();
+        return;
+      }
+      options.signal.addEventListener('abort', abortListener, { once: true });
+    }
 
     proc.stdout.on('data', (d: Buffer) => {
       stdout += d.toString('utf8');
@@ -76,12 +138,16 @@ export async function runHeadlessStructured<T = unknown>(
     });
 
     proc.on('error', (err) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(err);
     });
 
     proc.on('exit', (code) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       const trimmed = stdout.trim();
       if (!trimmed) {
         reject(new Error(`agy -p exited with code ${code} and empty stdout. stderr=${stderr.slice(0, 500)}`));

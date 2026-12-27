@@ -226,10 +226,15 @@ export async function runEphemeralAcpPrompt(
     const mcpServers = options.pool.buildMcpServers(options.botId, options.activeTurnChatKey);
     const permissionHandler = createNonInteractivePermissionHandler(bot, effectiveMode);
     const questionHandler: QuestionHandler = async () => ({ action: 'cancel' });
+    let timedOut = false;
 
     while (true) {
       if (options.signal?.aborted) {
         throw createAbortError(options.signal);
+      }
+      if (timedOut || Date.now() - startedAt >= timeoutMs) {
+        timedOut = true;
+        throw new Error(`Ephemeral ACP prompt timed out after ${timeoutMs}ms`);
       }
 
       if (currentModel && !triedModels.includes(currentModel)) {
@@ -258,6 +263,8 @@ export async function runEphemeralAcpPrompt(
           } else {
             toolCallsCount += 1;
           }
+        } else if (evt.type === 'tool_call_update') {
+          hasOutputOrSideEffect = true;
         }
         options.onEvent?.(evt);
       };
@@ -269,7 +276,39 @@ export async function runEphemeralAcpPrompt(
 
       try {
         const remainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
-        const session = await client.newSession({
+        const guardTargets: Array<Promise<never>> = [];
+
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(() => {
+            timedOut = true;
+            if (sessionId) {
+              void client.cancel(sessionId).catch(() => undefined);
+            }
+            reject(new Error(`Ephemeral ACP prompt timed out after ${timeoutMs}ms`));
+          }, remainingMs);
+          timeoutHandle.unref?.();
+        });
+        guardTargets.push(timeoutPromise);
+
+        if (options.signal) {
+          const signal = options.signal;
+          const abortPromise = new Promise<never>((_, reject) => {
+            abortListener = () => {
+              if (sessionId) {
+                void client.cancel(sessionId).catch(() => undefined);
+              }
+              reject(createAbortError(signal));
+            };
+            if (signal.aborted) {
+              abortListener();
+            } else {
+              signal.addEventListener('abort', abortListener, { once: true });
+            }
+          });
+          guardTargets.push(abortPromise);
+        }
+
+        const newSessionPromise = client.newSession({
           cwd,
           mcpServers,
           _meta: {
@@ -280,6 +319,8 @@ export async function runEphemeralAcpPrompt(
             },
           },
         });
+        void newSessionPromise.catch(() => undefined);
+        const session = await Promise.race([newSessionPromise, ...guardTargets]);
         sessionId = session.sessionId;
         if (hasRegisterSessionHandlers(client)) {
           disposeHandlers = client.registerSessionHandlers(sessionId, {
@@ -304,44 +345,24 @@ export async function runEphemeralAcpPrompt(
         });
         const actualModel = readConfigValue(updatedOpts, 'model') ?? currentModel;
 
+        if (options.signal?.aborted) {
+          throw createAbortError(options.signal);
+        }
+        if (timedOut || Date.now() - startedAt >= timeoutMs) {
+          timedOut = true;
+          throw new Error(`Ephemeral ACP prompt timed out after ${timeoutMs}ms`);
+        }
+
+        const promptRemainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
         const promptPromise = client.prompt(
           sessionId,
           [{ type: 'text', text: options.prompt }],
-          remainingMs,
+          promptRemainingMs,
         );
         // Prevent unhandledRejection if timeout/abort wins the race and promptPromise rejects later
         void promptPromise.catch(() => undefined);
 
-        const raceTargets: Array<Promise<{ stopReason?: string; [key: string]: unknown }>> = [
-          promptPromise,
-        ];
-
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          timeoutHandle = setTimeout(() => {
-            void client.cancel(sessionId).catch(() => undefined);
-            reject(new Error(`Ephemeral ACP prompt timed out after ${timeoutMs}ms`));
-          }, remainingMs);
-          timeoutHandle.unref?.();
-        });
-        raceTargets.push(timeoutPromise);
-
-        if (options.signal) {
-          const signal = options.signal;
-          const abortPromise = new Promise<never>((_, reject) => {
-            abortListener = () => {
-              void client.cancel(sessionId).catch(() => undefined);
-              reject(createAbortError(signal));
-            };
-            if (signal.aborted) {
-              abortListener();
-            } else {
-              signal.addEventListener('abort', abortListener, { once: true });
-            }
-          });
-          raceTargets.push(abortPromise);
-        }
-
-        const response = await Promise.race(raceTargets);
+        const response = await Promise.race([promptPromise, ...guardTargets]);
         const durationMs = Math.max(0, Date.now() - startedAt);
         return {
           text,
@@ -356,7 +377,7 @@ export async function runEphemeralAcpPrompt(
           stopReason: typeof response?.stopReason === 'string' ? response.stopReason : undefined,
         };
       } catch (err) {
-        if (options.signal?.aborted) {
+        if (options.signal?.aborted || timedOut || Date.now() - startedAt >= timeoutMs) {
           throw err;
         }
         if (!hasOutputOrSideEffect && options.modelRouter) {

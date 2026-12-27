@@ -164,13 +164,13 @@ export class TaskLedgerStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_task_runs_status_started
-        ON task_runs(status, started_at DESC);
+        ON task_runs(bot_id, status, started_at DESC);
 
       CREATE INDEX IF NOT EXISTS idx_task_runs_parent
         ON task_runs(parent_task_id);
 
       CREATE INDEX IF NOT EXISTS idx_task_runs_kind_started
-        ON task_runs(kind, started_at DESC);
+        ON task_runs(bot_id, kind, started_at DESC);
     `);
   }
 
@@ -281,6 +281,9 @@ export class TaskLedgerStore {
   finishTask(taskId: string, outcome: FinishTaskOutcome): TaskRunRecord | null {
     const existing = this.getTask(taskId);
     if (!existing) return null;
+    if (TERMINAL_STATUSES.has(existing.status)) {
+      return existing;
+    }
 
     const finishedAt = outcome.finishedAt ?? Date.now();
     const durationMs =
@@ -304,7 +307,7 @@ export class TaskLedgerStore {
              summary = ?,
              error_message = ?,
              updated_at = ?
-         WHERE task_id = ? AND bot_id = ?`,
+         WHERE task_id = ? AND bot_id = ? AND status IN ('queued', 'running')`,
       )
       .run(
         outcome.status,
