@@ -480,6 +480,40 @@ export function renderTasksSection(): string {
         </div>`;
 }
 
+export function renderDelegationSection(): string {
+  return `<div class="card">
+          <h3><span>多 Bot 协作拓扑 (Allowlist Edges)</span><button class="sm" id="refresh-del-btn">↻ 刷新</button></h3>
+          <div id="del-graph-edges" class="muted">加载中...</div>
+        </div>
+        <div class="card">
+          <h3>当前 Bot 委派策略配置 <button class="sm primary" id="save-del-cfg-btn">💾 保存委派配置</button></h3>
+          <div style="margin-bottom:8px"><label class="checkbox-row"><input type="checkbox" id="del-enabled" /> 启用协作委派 (delegation.enabled)</label></div>
+          <div class="field"><label>允许委派的目标 Bot (allowedTargets)</label><div id="del-targets-box" class="targets-grid muted">加载中...</div></div>
+          <div class="form-grid">
+            <div class="field"><label>最大深度 (maxDepth)</label><input id="del-max-depth" type="number" min="1" max="10" value="2" /></div>
+            <div class="field"><label>并发出站 (maxConcurrentOutgoing)</label><input id="del-max-out" type="number" min="1" max="20" value="3" /></div>
+            <div class="field"><label>并发入站 (maxConcurrentIncoming)</label><input id="del-max-in" type="number" min="1" max="20" value="2" /></div>
+            <div class="field"><label>同步超时秒 (defaultSyncTimeoutSec)</label><input id="del-sync-timeout" type="number" min="5" max="3600" value="300" /></div>
+            <div class="field"><label>异步超时秒 (defaultAsyncTimeoutSec)</label><input id="del-async-timeout" type="number" min="10" max="86400" value="1800" /></div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>快速委派执行器 (Quick Delegate)</h3>
+          <div class="form-grid">
+            <div class="field"><label>目标 Bot</label><select id="qdel-target"></select></div>
+            <div class="field"><label>执行模式</label><select id="qdel-mode"><option value="sync">sync (同步等待)</option><option value="async">async (后台异步)</option></select></div>
+            <div class="field" style="display:flex;align-items:flex-end"><label class="checkbox-row"><input type="checkbox" id="qdel-continue" /> 续接最近会话 (continueLatest)</label></div>
+          </div>
+          <div class="field" style="margin-bottom:10px"><label>委派任务描述</label><textarea id="qdel-task" rows="3" placeholder="输入希望目标 Bot 执行的任务..."></textarea></div>
+          <button class="primary" id="qdel-run-btn">🚀 发起委派</button>
+          <div id="qdel-result" class="qdel-result hidden"></div>
+        </div>
+        <div class="grid">
+          <div class="card"><h3>活跃委派任务 (Active Delegations)</h3><div id="del-active-list" class="muted">加载中...</div></div>
+          <div class="card"><h3>挂起审批 / 提问 (Pending Interactions)</h3><div id="del-interactions-list" class="muted">加载中...</div></div>
+        </div>`;
+}
+
 export function renderLogsSection(): string {
   return `<div class="card">
           <h3>
@@ -507,48 +541,12 @@ export function renderLogsSection(): string {
  * Future Wave 2/3 panels can be appended via ConsoleLayoutOptions.tabs without editing layout.ts.
  */
 export const DEFAULT_CONSOLE_TABS: readonly ConsoleTabDefinition[] = [
-  {
-    id: 'overview',
-    label: '📊 总览 & 额度',
-    pageTitle: '总览 & 额度',
-    renderPanel: renderOverviewSection,
-  },
-  {
-    id: 'tasks',
-    label: '📋 任务账本',
-    pageTitle: '任务账本 & 执行追踪',
-    badgeId: 'tasks-active-badge',
-    renderPanel: renderTasksSection,
-  },
-  {
-    id: 'identity',
-    label: '🧠 记忆 & 人设',
-    pageTitle: '记忆 & 人设治理',
-    renderPanel: renderIdentitySection,
-  },
-  {
-    id: 'cron',
-    label: '⏰ 定时 & 预警',
-    pageTitle: '定时任务 & 额度预警',
-    renderPanel: renderCronSection,
-  },
-  {
-    id: 'evolution',
-    label: '🧬 进化 & 技能',
-    pageTitle: '自进化提案 & 技能审计',
-    badgeId: 'pending-badge',
-    renderPanel: renderEvolutionSection,
-  },
-  {
-    id: 'webhooks',
-    label: '🪝 Webhooks',
-    pageTitle: 'Webhooks 触发器',
-    renderPanel: renderWebhooksSection,
-  },
-  {
-    id: 'logs',
-    label: '📜 实时日志',
-    pageTitle: '实时日志 & 事件流',
-    renderPanel: renderLogsSection,
-  },
+  { id: 'overview', label: '📊 总览 & 额度', pageTitle: '总览 & 额度', renderPanel: renderOverviewSection },
+  { id: 'tasks', label: '📋 任务账本', pageTitle: '任务账本 & 执行追踪', badgeId: 'tasks-active-badge', renderPanel: renderTasksSection },
+  { id: 'delegation', label: '🤝 协作委派', pageTitle: '协作委派 & 多 Bot 拓扑', badgeId: 'delegation-active-badge', renderPanel: renderDelegationSection },
+  { id: 'identity', label: '🧠 记忆 & 人设', pageTitle: '记忆 & 人设治理', renderPanel: renderIdentitySection },
+  { id: 'cron', label: '⏰ 定时 & 预警', pageTitle: '定时任务 & 额度预警', renderPanel: renderCronSection },
+  { id: 'evolution', label: '🧬 进化 & 技能', pageTitle: '自进化提案 & 技能审计', badgeId: 'pending-badge', renderPanel: renderEvolutionSection },
+  { id: 'webhooks', label: '🪝 Webhooks', pageTitle: 'Webhooks 触发器', renderPanel: renderWebhooksSection },
+  { id: 'logs', label: '📜 实时日志', pageTitle: '实时日志 & 事件流', renderPanel: renderLogsSection },
 ];

@@ -5,7 +5,7 @@ import { GitVersioner } from '../bots/git-versioner.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
 import { auditBotSkills, formatSkillAuditMarkdown } from '../bots/skill-auditor.js';
 import { detectAgyBinary, getBotPaths, getHomePaths } from '../config/paths.js';
-import { resolveSecretValue, WebhookEndpointSchema } from '../config/schema.js';
+import { BotDelegationConfigSchema, resolveSecretValue, WebhookEndpointSchema } from '../config/schema.js';
 import { initHomeStorage, loadGlobalConfig, upsertHomeEnvSecret } from '../config/store.js';
 import { EvolutionEngine } from '../evolution/evolution-engine.js';
 import {
@@ -317,6 +317,81 @@ export function buildCli(): Command {
         mcp: opts.mcp,
       });
       console.log(`Updated mounts for "${botId}":`, JSON.stringify(updated.isolation, null, 2));
+    });
+
+  const delegationCmd = botCmd
+    .command('delegation')
+    .description('Inspect and configure multi-bot delegation policy');
+
+  delegationCmd
+    .command('show <botId>')
+    .description('Show delegation configuration for a bot')
+    .action((botId: string) => {
+      const bot = new BotRegistry(homeOf()).getBot(botId);
+      console.log(JSON.stringify({ botId: bot.id, ...bot.delegation }, null, 2));
+    });
+
+  delegationCmd
+    .command('set <botId>')
+    .description('Update and persist multi-bot delegation configuration atomically')
+    .option('--enable', 'Enable outgoing delegation')
+    .option('--disable', 'Disable outgoing delegation')
+    .option('--targets <csv>', 'Comma-separated allowlist of target bot IDs')
+    .option('--clear-targets', 'Clear allowedTargets list')
+    .option('--max-depth <n>', 'Maximum delegation call-chain depth (1-10)')
+    .option('--max-out <n>', 'Maximum concurrent outgoing delegations (1-20)')
+    .option('--max-in <n>', 'Maximum concurrent incoming delegations (1-20)')
+    .option('--sync-timeout <sec>', 'Default synchronous timeout in seconds (5-3600)')
+    .option('--async-timeout <sec>', 'Default asynchronous timeout in seconds (10-86400)')
+    .action((botId: string, opts) => {
+      if (opts.enable && opts.disable) {
+        throw new Error('Cannot specify both --enable and --disable');
+      }
+      if (opts.targets !== undefined && opts.clearTargets) {
+        throw new Error('Cannot specify both --targets and --clear-targets');
+      }
+      const parseIntFlag = (raw: unknown, flag: string, min: number, max: number): number => {
+        const parsed = Number(raw);
+        if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+          throw new Error(`${flag} must be an integer between ${min} and ${max}`);
+        }
+        return parsed;
+      };
+      const patch: Record<string, unknown> = {};
+      if (opts.enable) patch.enabled = true;
+      if (opts.disable) patch.enabled = false;
+      if (opts.clearTargets) {
+        patch.allowedTargets = [];
+      } else if (opts.targets !== undefined) {
+        patch.allowedTargets = Array.from(
+          new Set(
+            String(opts.targets)
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean),
+          ),
+        );
+      }
+      if (opts.maxDepth !== undefined) {
+        patch.maxDepth = parseIntFlag(opts.maxDepth, '--max-depth', 1, 10);
+      }
+      if (opts.maxOut !== undefined) {
+        patch.maxConcurrentOutgoing = parseIntFlag(opts.maxOut, '--max-out', 1, 20);
+      }
+      if (opts.maxIn !== undefined) {
+        patch.maxConcurrentIncoming = parseIntFlag(opts.maxIn, '--max-in', 1, 20);
+      }
+      if (opts.syncTimeout !== undefined) {
+        patch.defaultSyncTimeoutSec = parseIntFlag(opts.syncTimeout, '--sync-timeout', 5, 3600);
+      }
+      if (opts.asyncTimeout !== undefined) {
+        patch.defaultAsyncTimeoutSec = parseIntFlag(opts.asyncTimeout, '--async-timeout', 10, 86400);
+      }
+      const updated = new BotRegistry(homeOf()).updateBot(botId, (bot) => ({
+        ...bot,
+        delegation: BotDelegationConfigSchema.parse({ ...bot.delegation, ...patch }),
+      }));
+      console.log(JSON.stringify({ botId: updated.id, ...updated.delegation }, null, 2));
     });
 
   const channelCmd = botCmd.command('channel').description('Manage IM channel bindings for a bot');
@@ -1324,6 +1399,111 @@ export function buildCli(): Command {
       const text = await resp.text();
       console.log(`HTTP ${resp.status}:`, text);
       if (!resp.ok) process.exitCode = 1;
+    });
+
+  program
+    .command('delegate <fromBot> <toBot> <prompt...>')
+    .description('Delegate a task from one bot to another via the running local Control Plane API')
+    .option('--async', 'Run delegation asynchronously in the background', false)
+    .option('--continue', 'Continue the latest delegation session between these bots', false)
+    .option('--session <id>', 'Explicit delegation session ID to resume')
+    .option('--timeout <sec>', 'Override delegation timeout in seconds')
+    .action(async (fromBot: string, toBot: string, promptParts: string[], opts) => {
+      const task = promptParts.join(' ').trim();
+      if (!task) {
+        throw new Error('Delegation prompt cannot be empty');
+      }
+      const body: Record<string, unknown> = {
+        targetBotId: toBot,
+        task,
+        mode: opts.async ? 'async' : 'sync',
+      };
+      if (opts.continue) body.continueLatest = true;
+      if (opts.session !== undefined && String(opts.session).trim()) {
+        body.sessionId = String(opts.session).trim();
+      }
+      if (opts.timeout !== undefined) {
+        const timeoutSec = Number(opts.timeout);
+        if (!Number.isFinite(timeoutSec) || timeoutSec <= 0 || timeoutSec > 86_400) {
+          throw new Error('--timeout must be a positive number of seconds (<= 86400)');
+        }
+        body.timeoutSec = timeoutSec;
+      }
+      const cfg = loadGlobalConfig(homeOf());
+      if (!cfg.controlPlane.enabled) {
+        throw new Error('Control Plane is disabled in config.json');
+      }
+      const url = `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/bots/${encodeURIComponent(fromBot)}/delegate`;
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${cfg.controlPlane.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+        const text = await resp.text();
+        let data: {
+          ok?: boolean;
+          error?: string;
+          result?: {
+            taskId?: string;
+            sessionId?: string;
+            targetBotId?: string;
+            status?: string;
+            summary?: string;
+            response?: string;
+            artifacts?: Array<{ fileName?: string; delivered?: boolean }>;
+            durationMs?: number;
+            actualModel?: string;
+            fallbackReason?: string;
+            error?: string;
+          };
+        } = {};
+        try {
+          data = text ? (JSON.parse(text) as typeof data) : {};
+        } catch {
+          data = { error: text };
+        }
+        if (!resp.ok) {
+          console.error(`Delegation failed (HTTP ${resp.status}): ${data.error ?? text}`);
+          process.exitCode = 1;
+          return;
+        }
+        const r = data.result ?? {};
+        const header = [
+          `[${r.status ?? 'unknown'}]`,
+          `${fromBot} -> ${r.targetBotId ?? toBot}`,
+          r.taskId ? `task=${r.taskId}` : '',
+          r.sessionId ? `session=${r.sessionId}` : '',
+          r.actualModel ? `model=${r.actualModel}` : '',
+          r.fallbackReason ? `fallback=${r.fallbackReason}` : '',
+          typeof r.durationMs === 'number' ? `${(r.durationMs / 1000).toFixed(1)}s` : '',
+        ]
+          .filter(Boolean)
+          .join(' | ');
+        console.log(header);
+        if (r.response) console.log(r.response);
+        else if (r.summary) console.log(r.summary);
+        else if (r.error) console.error(r.error);
+        else if (r.status === 'running') {
+          console.log(`Async delegation started. Track with: agy-bot tasks show ${fromBot} ${r.taskId ?? ''}`);
+        }
+        if (r.artifacts && r.artifacts.length > 0) {
+          console.log(
+            `Artifacts (${r.artifacts.length}): ${r.artifacts.map((a) => a.fileName ?? 'artifact').join(', ')}`,
+          );
+        }
+        if (r.status === 'failed') {
+          process.exitCode = 1;
+        }
+      } catch (err) {
+        console.error(
+          `Gateway is not reachable at ${url}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        process.exitCode = 1;
+      }
     });
 
   program

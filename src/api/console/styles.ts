@@ -466,6 +466,28 @@ export const CONSOLE_STYLES = `  :root {
     color: var(--warn);
     border: 1px solid rgba(245, 158, 11, 0.35);
   }
+  .edge-list { display: flex; flex-wrap: wrap; gap: 8px; }
+  .edge-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    background: var(--accent-soft);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .edge-arrow { color: var(--accent); font-weight: 700; }
+  .targets-grid { display: flex; flex-wrap: wrap; gap: 10px 16px; padding: 8px 0 12px; }
+  .qdel-result {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--card-alt);
+  }
   @media (max-width: 860px) {
     aside.sidebar {
       position: fixed;

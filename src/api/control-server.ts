@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { ZodError } from 'zod';
+import { z, ZodError } from 'zod';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
@@ -67,6 +67,139 @@ function inferLogSource(msg: string): string {
   return m ? m[1] : 'gateway';
 }
 
+export interface DelegationTargetSummary {
+  id: string;
+  name: string;
+  description: string;
+  running: boolean;
+  activeTurns: number;
+}
+
+export interface DelegationRunRequest {
+  sourceBotId: string;
+  targetBotId: string;
+  task: string;
+  mode?: 'sync' | 'async';
+  sessionId?: string;
+  continueLatest?: boolean;
+  timeoutSec?: number;
+  callChain?: string[];
+  parentTaskId?: string;
+  sourceChatKey?: string;
+  originChannelId?: string;
+  originChatId?: string;
+  originChatType?: 'p2p' | 'group';
+  originUserId?: string;
+}
+
+export interface DelegationArtifactSummary {
+  filePath: string;
+  fileName: string;
+  caption?: string;
+  delivered: boolean;
+}
+
+export interface DelegationRunResult {
+  taskId: string;
+  sessionId?: string;
+  targetBotId: string;
+  status: string;
+  summary?: string;
+  response?: string;
+  artifacts?: DelegationArtifactSummary[];
+  durationMs?: number;
+  requestedModel?: string;
+  actualModel?: string;
+  fallbackReason?: string;
+  error?: string;
+}
+
+export interface ActiveDelegationSummary {
+  taskId: string;
+  sourceBotId: string;
+  targetBotId: string;
+  mode: 'sync' | 'async';
+  startedAt: number;
+  callChain: string[];
+}
+
+export interface DelegationControlBridge {
+  listAllowedTargets(sourceBotId: string): DelegationTargetSummary[];
+  delegate(req: DelegationRunRequest): Promise<DelegationRunResult>;
+  getTaskStatus(sourceBotId: string, taskId: string): unknown | null;
+  cancelTask(botId: string, taskId: string): Promise<boolean>;
+  listActiveDelegations(): ActiveDelegationSummary[];
+}
+
+export interface PendingInteractionSummary {
+  interactionId: string;
+  kind: 'approval' | 'question';
+  botId: string;
+  delegatedByBotId?: string;
+  taskId?: string;
+  title: string;
+  summary?: string;
+  createdAt: number;
+}
+
+export interface RespondInteractionPayload {
+  decision?: 'allow' | 'deny';
+  optionId?: string;
+  answer?: string;
+}
+
+export interface RespondInteractionResult {
+  ok: boolean;
+  error?: string;
+}
+
+const DelegationRunBodySchema = z.object({
+  sourceBotId: z.string().trim().min(1).optional(),
+  targetBotId: z.string().trim().min(1),
+  task: z.string().trim().min(1),
+  mode: z.enum(['sync', 'async']).optional(),
+  sessionId: z.string().trim().min(1).optional(),
+  continueLatest: z.boolean().optional(),
+  timeoutSec: z.number().finite().positive().max(86_400).optional(),
+  callChain: z.array(z.string().trim().min(1)).optional(),
+  parentTaskId: z.string().trim().min(1).optional(),
+  sourceChatKey: z.string().trim().min(1).optional(),
+  originChannelId: z.string().trim().min(1).optional(),
+  originChatId: z.string().trim().min(1).optional(),
+  originChatType: z.enum(['p2p', 'group']).optional(),
+  originUserId: z.string().trim().min(1).optional(),
+});
+
+const RespondInteractionBodySchema = z.object({
+  decision: z.enum(['allow', 'deny']).optional(),
+  optionId: z.string().trim().min(1).optional(),
+  answer: z.string().optional(),
+});
+
+function mapDelegationErrorStatus(err: unknown): number {
+  if (err && typeof err === 'object' && 'statusCode' in err) {
+    const code = (err as { statusCode?: unknown }).statusCode;
+    if (typeof code === 'number' && code >= 400 && code < 600) return code;
+  }
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (msg.includes('draining') || msg.includes('not configured') || msg.includes('unavailable')) {
+    return 503;
+  }
+  if (msg.includes('not allowed') || msg.includes('not enabled') || msg.includes('allowlist') || msg.includes('forbidden') || msg.includes('disabled') || msg.includes('unauthorized') || msg.includes('policy')) {
+    return 403;
+  }
+  if (msg.includes('cycle') || msg.includes('loop') || msg.includes('depth') || msg.includes('concurrent') || msg.includes('concurrency') || msg.includes('conflict') || msg.includes('limit') || msg.includes('busy')) {
+    return 409;
+  }
+  if (msg.includes('not found')) {
+    return 404;
+  }
+  if (msg.includes('required') || msg.includes('invalid') || msg.includes('missing') || msg.includes('must be')) {
+    return 400;
+  }
+  return 500;
+}
+
 export interface ControlServerOptions {
   customHome?: string;
   sessionStore: SessionStore;
@@ -77,6 +210,12 @@ export interface ControlServerOptions {
   runtimePool?: BotRuntimePool;
   drainer?: GatewayDrainer;
   watchdogService?: WatchdogService;
+  delegationBridge?: DelegationControlBridge;
+  listPendingInteractions?: () => PendingInteractionSummary[];
+  onRespondInteraction?: (
+    interactionId: string,
+    payload: RespondInteractionPayload,
+  ) => Promise<RespondInteractionResult>;
   onCancelTask?: (botId: string, taskId: string) => Promise<boolean> | boolean;
   onDrainShutdown?: () => Promise<void> | void;
   fetchUsage?: () => Promise<AgyUsageResult>;
@@ -569,6 +708,67 @@ export class ControlPlaneServer {
       return;
     }
 
+    if (path === '/api/v1/delegations/graph' && method === 'GET') {
+      const allBots = registry.listBots();
+      const bots = allBots.map((b) => ({
+        id: b.id,
+        name: b.name,
+        description: b.description,
+        delegation: b.delegation,
+      }));
+      const edges: Array<{ from: string; to: string }> = [];
+      for (const b of allBots) {
+        if (!b.delegation.enabled) continue;
+        const seen = new Set<string>();
+        for (const target of b.delegation.allowedTargets) {
+          if (seen.has(target)) continue;
+          seen.add(target);
+          edges.push({ from: b.id, to: target });
+        }
+      }
+      sendJson(res, 200, {
+        bots,
+        edges,
+        active: this.options.delegationBridge?.listActiveDelegations() ?? [],
+        pendingInteractions: this.options.listPendingInteractions?.() ?? [],
+      });
+      return;
+    }
+
+    const interactionRespondMatch = /^\/api\/v1\/interactions\/([^/]+)\/respond$/.exec(path);
+    if (interactionRespondMatch && method === 'POST') {
+      if (!this.options.onRespondInteraction) {
+        sendJson(res, 503, { error: 'Interaction response handler is not configured' });
+        return;
+      }
+      let interactionId = interactionRespondMatch[1];
+      try {
+        interactionId = decodeURIComponent(interactionId);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid URL-encoded interactionId' });
+        return;
+      }
+      const payload = RespondInteractionBodySchema.parse(await readJsonBody(req));
+      const outcome = await this.options.onRespondInteraction(interactionId, payload);
+      if (!outcome.ok) {
+        const errMsg = outcome.error ?? 'Interaction not found';
+        const status =
+          !outcome.error || /not found|missing|unknown|expired/i.test(errMsg)
+            ? 404
+            : /already|resolved|conflict/i.test(errMsg)
+              ? 409
+              : 400;
+        sendJson(res, status, { ok: false, error: errMsg });
+        return;
+      }
+      this.emitEvent({
+        type: 'interaction_responded',
+        data: { interactionId, decision: payload.decision ?? null },
+      });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     if (path === '/api/v1/bots' && method === 'GET') {
       sendJson(res, 200, { bots: registry.listBots().map(redactBotForApi) });
       return;
@@ -613,6 +813,30 @@ export class ControlPlaneServer {
           }),
         );
         sendJson(res, 200, { bot: redactBotForApi(updated) });
+        return;
+      }
+
+      if (sub === 'delegate' && method === 'POST') {
+        if (!this.options.delegationBridge) {
+          sendJson(res, 503, { error: 'Delegation bridge is not available' });
+          return;
+        }
+        if (!registry.hasBot(botId)) {
+          sendJson(res, 404, { error: `Bot "${botId}" not found` });
+          return;
+        }
+        const parsed = DelegationRunBodySchema.parse(await readJsonBody(req));
+        try {
+          const result = await this.options.delegationBridge.delegate({
+            ...parsed,
+            sourceBotId: botId,
+          });
+          sendJson(res, 200, { ok: true, result });
+        } catch (err) {
+          sendJson(res, mapDelegationErrorStatus(err), {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         return;
       }
 
@@ -1092,6 +1316,113 @@ export class ControlPlaneServer {
       }
       const result = await this.options.onReloadChannels(botId);
       sendJson(res, 200, result);
+      return;
+    }
+
+    if (path === '/api/v1/internal/delegations/targets' && method === 'GET') {
+      if (!this.options.delegationBridge) {
+        sendJson(res, 503, { error: 'Delegation bridge is not available' });
+        return;
+      }
+      const botId = (url.searchParams.get('botId') ?? '').trim();
+      if (!botId) {
+        sendJson(res, 400, { error: 'Query parameter "botId" is required' });
+        return;
+      }
+      try {
+        const targets = this.options.delegationBridge.listAllowedTargets(botId);
+        sendJson(res, 200, { targets });
+      } catch (err) {
+        sendJson(res, mapDelegationErrorStatus(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    if (path === '/api/v1/internal/delegations/run' && method === 'POST') {
+      if (!this.options.delegationBridge) {
+        sendJson(res, 503, { error: 'Delegation bridge is not available' });
+        return;
+      }
+      const parsed = DelegationRunBodySchema.parse(await readJsonBody(req));
+      if (!parsed.sourceBotId) {
+        sendJson(res, 400, { error: 'Field "sourceBotId" is required' });
+        return;
+      }
+      try {
+        const result = await this.options.delegationBridge.delegate({
+          ...parsed,
+          sourceBotId: parsed.sourceBotId,
+        });
+        sendJson(res, 200, { ok: true, result });
+      } catch (err) {
+        sendJson(res, mapDelegationErrorStatus(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    const internalDelCancelMatch = /^\/api\/v1\/internal\/delegations\/tasks\/([^/]+)\/cancel$/.exec(path);
+    if (internalDelCancelMatch && method === 'POST') {
+      if (!this.options.delegationBridge) {
+        sendJson(res, 503, { error: 'Delegation bridge is not available' });
+        return;
+      }
+      let taskId = internalDelCancelMatch[1];
+      try {
+        taskId = decodeURIComponent(taskId);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid URL-encoded taskId' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const botId = typeof body.botId === 'string' ? body.botId.trim() : '';
+      if (!botId) {
+        sendJson(res, 400, { error: 'Field "botId" is required' });
+        return;
+      }
+      try {
+        const cancelled = await this.options.delegationBridge.cancelTask(botId, taskId);
+        if (cancelled) {
+          this.emitEvent({ type: 'delegation_cancelled', data: { botId, taskId } });
+        }
+        sendJson(res, 200, { ok: true, cancelled });
+      } catch (err) {
+        sendJson(res, mapDelegationErrorStatus(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    const internalDelTaskMatch = /^\/api\/v1\/internal\/delegations\/tasks\/([^/]+)$/.exec(path);
+    if (internalDelTaskMatch && method === 'GET') {
+      if (!this.options.delegationBridge) {
+        sendJson(res, 503, { error: 'Delegation bridge is not available' });
+        return;
+      }
+      let taskId = internalDelTaskMatch[1];
+      try {
+        taskId = decodeURIComponent(taskId);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid URL-encoded taskId' });
+        return;
+      }
+      const botId = (url.searchParams.get('botId') ?? '').trim();
+      if (!botId) {
+        sendJson(res, 400, { error: 'Query parameter "botId" is required' });
+        return;
+      }
+      try {
+        const task = this.options.delegationBridge.getTaskStatus(botId, taskId);
+        sendJson(res, 200, { ok: true, task });
+      } catch (err) {
+        sendJson(res, mapDelegationErrorStatus(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
       return;
     }
 

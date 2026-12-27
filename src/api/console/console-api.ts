@@ -49,6 +49,7 @@ export function buildCoreSection(tabs: readonly Pick<ConsoleTabDefinition, 'id' 
     tasks: [],
     taskActiveFilter: 'all',
     taskKindFilter: 'all',
+    delegationGraph: { bots: [], edges: [], active: [], pendingInteractions: [] },
     watchdogData: null,
     drainState: 'running',
     logs: [],
@@ -107,6 +108,193 @@ export function buildCoreSection(tabs: readonly Pick<ConsoleTabDefinition, 'id' 
     }
     return data;
   }`;
+}
+
+export function buildDelegationSection(): string {
+  return `  // ── Multi-Bot Collaboration & Delegation ──────────────────────────────────
+
+  function updateDelegationBadge(count) {
+    const b = $('delegation-active-badge');
+    if (!b) return;
+    if (count > 0) { b.textContent = String(count); b.classList.remove('hidden'); }
+    else { b.classList.add('hidden'); }
+  }
+
+  async function loadDelegation() {
+    const data = await api('/api/v1/delegations/graph');
+    state.delegationGraph = {
+      bots: data.bots || [],
+      edges: data.edges || [],
+      active: data.active || [],
+      pendingInteractions: data.pendingInteractions || [],
+    };
+    const badgeCount = state.delegationGraph.active.length + state.delegationGraph.pendingInteractions.length;
+    updateDelegationBadge(badgeCount);
+    renderDelegationEdges();
+    fillDelegationConfigForm();
+    renderDelegationActive();
+    renderPendingInteractions();
+  }
+
+  function renderDelegationEdges() {
+    const box = $('del-graph-edges');
+    if (!box) return;
+    const edges = state.delegationGraph.edges || [];
+    if (!edges.length) {
+      box.innerHTML = '暂无启用的委派白名单边（请在下方为 Bot 开启并勾选 allowedTargets）。';
+      return;
+    }
+    box.innerHTML = '<div class="edge-list">' + edges.map((e) =>
+      '<span class="edge-pill">' + esc(e.from) + ' <span class="edge-arrow">→</span> ' + esc(e.to) + '</span>'
+    ).join('') + '</div>';
+  }
+
+  function fillDelegationConfigForm() {
+    const allBots = state.delegationGraph.bots || state.bots || [];
+    const current = allBots.find((b) => b.id === state.botId) || state.bots.find((b) => b.id === state.botId);
+    const del = current?.delegation || {};
+    const targetsBox = $('del-targets-box');
+    const quickSel = $('qdel-target');
+    const others = allBots.filter((b) => b.id !== state.botId);
+    const allowed = new Set(del.allowedTargets || []);
+    if ($('del-enabled')) $('del-enabled').checked = Boolean(del.enabled);
+    if ($('del-max-depth')) $('del-max-depth').value = del.maxDepth ?? 2;
+    if ($('del-max-out')) $('del-max-out').value = del.maxConcurrentOutgoing ?? 3;
+    if ($('del-max-in')) $('del-max-in').value = del.maxConcurrentIncoming ?? 2;
+    if ($('del-sync-timeout')) $('del-sync-timeout').value = del.defaultSyncTimeoutSec ?? 300;
+    if ($('del-async-timeout')) $('del-async-timeout').value = del.defaultAsyncTimeoutSec ?? 1800;
+    if (targetsBox) {
+      targetsBox.innerHTML = others.length
+        ? others.map((b) =>
+            '<label class="checkbox-row"><input type="checkbox" data-del-target="' + esc(b.id) + '"' + (allowed.has(b.id) ? ' checked' : '') + ' /> ' +
+            esc(b.name + ' (' + b.id + ')') + '</label>'
+          ).join('')
+        : '暂无其他 Bot 可选。';
+    }
+    if (quickSel) {
+      const prev = quickSel.value;
+      quickSel.innerHTML = others.length
+        ? others.map((b) => '<option value="' + esc(b.id) + '">' + esc(b.name + ' (' + b.id + ')') + '</option>').join('')
+        : '<option value="">无可用目标 Bot</option>';
+      if (prev && others.some((b) => b.id === prev)) quickSel.value = prev;
+    }
+  }
+
+  function renderDelegationActive() {
+    const box = $('del-active-list');
+    if (!box) return;
+    const list = state.delegationGraph.active || [];
+    if (!list.length) {
+      box.innerHTML = '当前无活跃委派任务。';
+      return;
+    }
+    box.innerHTML = list.map((d) =>
+      '<div class="row" style="align-items:flex-start"><div style="flex:1;min-width:200px">' +
+        '<div><span class="pill info">' + esc(d.mode) + '</span> <strong>' + esc(d.sourceBotId) + ' → ' + esc(d.targetBotId) + '</strong></div>' +
+        '<div class="muted mono" style="font-size:11.5px;margin-top:3px">task=' + esc(d.taskId) + ' · chain=' + esc((d.callChain || []).join(' → ')) + '</div>' +
+        '<div class="muted" style="font-size:11px">开始于 ' + esc(fmtTime(d.startedAt)) + '</div></div>' +
+        '<button class="sm danger" data-del-cancel-bot="' + esc(d.sourceBotId) + '" data-del-cancel-task="' + esc(d.taskId) + '">取消</button></div>'
+    ).join('');
+  }
+
+  function renderPendingInteractions() {
+    const box = $('del-interactions-list');
+    if (!box) return;
+    const list = state.delegationGraph.pendingInteractions || [];
+    if (!list.length) {
+      box.innerHTML = '当前无挂起的审批或提问请求。';
+      return;
+    }
+    box.innerHTML = list.map((it) =>
+      '<div class="row" style="align-items:flex-start"><div style="flex:1;min-width:200px">' +
+        '<div><span class="pill warn">' + esc(it.kind) + '</span> <strong>' + esc(it.title) + '</strong></div>' +
+        '<div class="muted mono" style="font-size:11.5px;margin-top:3px">bot=' + esc(it.botId) + (it.delegatedByBotId ? ' · from=' + esc(it.delegatedByBotId) : '') + (it.taskId ? ' · task=' + esc(it.taskId) : '') + '</div>' +
+        (it.summary ? '<div class="muted" style="margin-top:3px">' + esc(it.summary) + '</div>' : '') + '</div>' +
+        '<div style="display:flex;gap:6px">' +
+          '<button class="sm primary" data-int-id="' + esc(it.interactionId) + '" data-int-decision="allow">允许</button>' +
+          '<button class="sm danger" data-int-id="' + esc(it.interactionId) + '" data-int-decision="deny">拒绝</button></div></div>'
+    ).join('');
+  }`;
+}
+
+export function buildDelegationBindings(): string {
+  return `  // Delegation bindings
+  $('refresh-del-btn').onclick = () => void loadDelegation();
+  $('save-del-cfg-btn').onclick = async () => {
+    try {
+      const allowedTargets = Array.from(document.querySelectorAll('#del-targets-box input[data-del-target]:checked'))
+        .map((el) => el.dataset.delTarget)
+        .filter(Boolean);
+      await api('/api/v1/bots/' + encodeURIComponent(state.botId), {
+        method: 'PATCH',
+        body: {
+          delegation: {
+            enabled: $('del-enabled').checked,
+            allowedTargets,
+            maxDepth: Math.max(1, Math.min(10, Number($('del-max-depth').value) || 2)),
+            maxConcurrentOutgoing: Math.max(1, Math.min(20, Number($('del-max-out').value) || 3)),
+            maxConcurrentIncoming: Math.max(1, Math.min(20, Number($('del-max-in').value) || 2)),
+            defaultSyncTimeoutSec: Math.max(5, Math.min(3600, Number($('del-sync-timeout').value) || 300)),
+            defaultAsyncTimeoutSec: Math.max(10, Math.min(86400, Number($('del-async-timeout').value) || 1800)),
+          },
+        },
+      });
+      toast('协作委派配置已保存');
+      await Promise.all([loadBots(), loadDelegation()]);
+    } catch (e) { toast('保存失败: ' + e.message); }
+  };
+  $('qdel-run-btn').onclick = async () => {
+    const targetBotId = $('qdel-target').value;
+    const task = $('qdel-task').value.trim();
+    const mode = $('qdel-mode').value;
+    const continueLatest = $('qdel-continue').checked;
+    const box = $('qdel-result');
+    if (!targetBotId || !task) { toast('请选择目标 Bot 并填写任务描述'); return; }
+    box.classList.remove('hidden');
+    box.innerHTML = '<span class="muted">正在发起委派...</span>';
+    try {
+      const data = await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/delegate', {
+        method: 'POST',
+        body: { targetBotId, task, mode, continueLatest },
+      });
+      const r = data.result || {};
+      const stCls = r.status === 'succeeded' ? 'ok' : r.status === 'running' ? 'info' : 'danger';
+      const meta = 'taskId=' + esc(r.taskId) + (r.sessionId ? ' · session=' + esc(r.sessionId) : '') + (r.actualModel ? ' · model=' + esc(r.actualModel) : '') + (r.durationMs ? ' · ' + Number(r.durationMs) + 'ms' : '');
+      const bodyText = r.response || r.summary || r.error || (r.status === 'running' ? '已派发后台执行，可在活跃委派列表中追踪或取消。' : '');
+      box.innerHTML = '<div><span class="pill ' + stCls + '">' + esc(r.status || 'unknown') + '</span> <strong>' + esc(state.botId) + ' → ' + esc(r.targetBotId || targetBotId) + '</strong></div>' +
+        '<div class="muted mono" style="font-size:11.5px;margin-top:4px">' + meta + '</div>' +
+        (bodyText ? '<pre class="code-box">' + esc(bodyText) + '</pre>' : '');
+      toast(r.status === 'running' ? ('已派发异步委派: ' + r.taskId) : ('委派完成: ' + r.status));
+      await loadDelegation();
+    } catch (e) {
+      box.innerHTML = '<span style="color:var(--danger)">委派失败: ' + esc(e.message) + '</span>';
+    }
+  };
+  $('del-active-list').onclick = async (e) => {
+    const btn = e.target.closest('[data-del-cancel-task]');
+    if (!btn) return;
+    const taskId = btn.dataset.delCancelTask;
+    const botId = btn.dataset.delCancelBot;
+    if (!confirm('确认取消委派任务 "' + taskId + '"？')) return;
+    try {
+      await api('/api/v1/bots/' + encodeURIComponent(botId) + '/tasks/' + encodeURIComponent(taskId) + '/cancel', { method: 'POST' });
+      toast('已取消委派任务: ' + taskId);
+      await loadDelegation();
+    } catch (err) { toast('取消失败: ' + err.message); }
+  };
+  $('del-interactions-list').onclick = async (e) => {
+    const btn = e.target.closest('[data-int-id]');
+    if (!btn) return;
+    const id = btn.dataset.intId;
+    const decision = btn.dataset.intDecision;
+    try {
+      await api('/api/v1/interactions/' + encodeURIComponent(id) + '/respond', {
+        method: 'POST', body: { decision },
+      });
+      toast('已提交审批决策: ' + decision);
+      await loadDelegation();
+    } catch (err) { toast('提交失败: ' + err.message); }
+  };`;
 }
 
 export function buildSseAndLogsSection(): string {

@@ -4,7 +4,13 @@
  * into a single inline <script> body with zero build step.
  */
 
-import { buildCoreSection, buildSseAndLogsSection, serializeForInlineScript } from './console-api.js';
+import {
+  buildCoreSection,
+  buildDelegationBindings,
+  buildDelegationSection,
+  buildSseAndLogsSection,
+  serializeForInlineScript,
+} from './console-api.js';
 import {
   buildCronQuotaSection,
   buildEvolutionSection,
@@ -30,6 +36,7 @@ function buildNavigationAndBootSection(): string {
 
   tabLoaders.overview = () => Promise.all([loadBots(), loadOverviewKpis(), loadUsage(false), loadWatchdog()]);
   tabLoaders.tasks = () => loadTasks();
+  tabLoaders.delegation = () => loadDelegation();
   tabLoaders.identity = () => loadIdentity();
   tabLoaders.cron = () => loadCronAndQuota();
   tabLoaders.evolution = () => loadEvolution();
@@ -533,6 +540,7 @@ export function renderClientScript(options: ClientScriptOptions = {}): string {
     buildSseAndLogsSection(),
     buildOverviewSection(),
     buildTasksSection(),
+    buildDelegationSection(),
     buildWatchdogSection(),
     buildMemoryIdentitySection(),
     buildCronQuotaSection(),
@@ -540,6 +548,7 @@ export function renderClientScript(options: ClientScriptOptions = {}): string {
     buildWebhooksSection(),
     buildNavigationAndBootSection(),
     buildEventBindingsSection(),
+    buildDelegationBindings(),
   ];
   if (options.extraScript) {
     parts.push(options.extraScript);
