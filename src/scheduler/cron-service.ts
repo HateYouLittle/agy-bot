@@ -4,19 +4,28 @@ import { BotRegistry } from '../bots/bot-registry.js';
 import { getBotPaths } from '../config/paths.js';
 import type { QuotaAlertConfig } from '../config/schema.js';
 import type {
+  CronExecutionMode,
   CronJobRecord,
   CronJobType,
   CronRunRecord,
 } from '../memory/sqlite-store.js';
+import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
+import { runEphemeralAcpPrompt } from '../runtime/ephemeral-acp-runner.js';
+import { DrainInProgressError, type GatewayDrainer } from '../runtime/gateway-drainer.js';
 import { runHeadlessStructured } from '../runtime/headless-runner.js';
+import type { ModelRouter } from '../runtime/model-router.js';
 import {
   fetchAgyUsage,
   formatUsageMarkdown,
   type AgyUsageResult,
 } from '../runtime/usage-fetcher.js';
 import type { ChannelAdapter, ChannelManager } from '../semantic/channel-adapter.js';
+import {
+  detectImageFormatFromFile,
+  isFeishuUploadableImageMime,
+} from '../semantic/image-mime.js';
 import type { SessionStore } from '../semantic/session-store.js';
-import type { DeliveryTarget } from '../semantic/types.js';
+import type { DeliveryTarget, OutboundArtifact } from '../semantic/types.js';
 import {
   formatScheduledTime,
   getNextRunAt,
@@ -41,6 +50,10 @@ export interface SchedulerServiceOptions {
   sessionStore: SessionStore;
   channelManager: ChannelManager;
   fetchUsage?: (botId: string) => Promise<AgyUsageResult>;
+  runtimePool?: BotRuntimePool;
+  modelRouter?: ModelRouter;
+  drainer?: GatewayDrainer;
+  runEphemeralAcp?: typeof runEphemeralAcpPrompt;
   runPrompt?: (opts: {
     botId: string;
     prompt: string;
@@ -61,6 +74,7 @@ export interface CreateCronJobInput {
   schedule: string;
   timezone?: string;
   jobType?: CronJobType;
+  executionMode?: CronExecutionMode;
   prompt: string;
   model?: string | null;
   preflightCmd?: string | null;
@@ -77,6 +91,7 @@ export interface UpdateCronJobInput {
   schedule?: string;
   timezone?: string;
   jobType?: CronJobType;
+  executionMode?: CronExecutionMode;
   prompt?: string;
   model?: string | null;
   preflightCmd?: string | null;
@@ -176,6 +191,7 @@ export class SchedulerService {
   private timer: NodeJS.Timeout | null = null;
   private ticking = false;
   private readonly runningJobs = new Set<string>();
+  private readonly activeTaskControllers = new Map<string, AbortController>();
   private readonly lastQuotaCheckAt = new Map<string, number>();
   private readonly log: (msg: string) => void;
   private readonly nowFn: () => number;
@@ -271,6 +287,7 @@ export class SchedulerService {
       schedule,
       timezone,
       jobType,
+      executionMode: input.executionMode ?? 'acp',
       prompt: prompt || (jobType === 'usage_report' ? '推送订阅额度使用情况' : ''),
       model: input.model?.trim() || null,
       preflightCmd: input.preflightCmd?.trim() || null,
@@ -331,6 +348,7 @@ export class SchedulerService {
       schedule,
       timezone,
       jobType,
+      ...(patch.executionMode !== undefined ? { executionMode: patch.executionMode } : {}),
       prompt: prompt || (jobType === 'usage_report' ? '推送订阅额度使用情况' : existing.prompt),
       ...(patch.model !== undefined ? { model: patch.model?.trim() || null } : {}),
       ...(patch.preflightCmd !== undefined
@@ -384,6 +402,16 @@ export class SchedulerService {
       throw new Error(resolved.error ?? '定时任务不存在');
     }
     return await this.executeJob(botId, resolved.job, { manual: true });
+  }
+
+  cancelTask(botId: string, taskId: string): boolean {
+    const key = `${botId}:${taskId}`;
+    const controller = this.activeTaskControllers.get(key);
+    if (!controller || controller.signal.aborted) {
+      return false;
+    }
+    controller.abort(new Error(`Cron task ${taskId} cancelled by user`));
+    return true;
   }
 
   // ── Quota Alert Management ───────────────────────────────────────────────
@@ -514,6 +542,10 @@ export class SchedulerService {
 
   async tick(overrideNowMs?: number): Promise<{ jobsTriggered: number; quotaChecksRun: number }> {
     if (this.ticking) return { jobsTriggered: 0, quotaChecksRun: 0 };
+    if (this.options.drainer?.isDraining()) {
+      this.log('[scheduler] skipping tick while gateway is draining');
+      return { jobsTriggered: 0, quotaChecksRun: 0 };
+    }
     this.ticking = true;
     let jobsTriggered = 0;
     let quotaChecksRun = 0;
@@ -523,10 +555,18 @@ export class SchedulerService {
       const bots = new BotRegistry(this.options.customHome).listBots();
 
       for (const bot of bots) {
+        if (this.options.drainer?.isDraining()) {
+          this.log('[scheduler] stopping tick early because gateway entered drain mode');
+          break;
+        }
         const store = this.options.sessionStore.getStore(bot.id);
         const jobs = store.listCronJobs({ enabledOnly: true });
 
         for (const job of jobs) {
+          if (this.options.drainer?.isDraining()) {
+            this.log(`[scheduler] skipping remaining cron jobs for ${bot.id} while draining`);
+            break;
+          }
           if (this.runningJobs.has(`${bot.id}:${job.id}`)) continue;
 
           // Backfill nextRunAt if missing
@@ -593,6 +633,34 @@ export class SchedulerService {
 
     const startedAt = this.nowFn();
     const store = this.options.sessionStore.getStore(botId);
+    const bot = new BotRegistry(this.options.customHome).getBot(botId);
+    const explicitModel =
+      job.model && job.model.toLowerCase() !== 'auto'
+        ? job.model.trim()
+        : undefined;
+    const initialRequestedModel =
+      job.jobType === 'prompt'
+        ? explicitModel ?? bot.runtime.entrypointModels?.cron ?? bot.runtime.defaultModel ?? null
+        : null;
+
+    const task = store.createTaskRun({
+      kind: 'cron',
+      status: 'running',
+      title: job.name,
+      sourceChannelId: job.channelId,
+      sourceChatId: job.chatId,
+      requestedModel: initialRequestedModel,
+      startedAt,
+    });
+    const taskKey = `${botId}:${task.taskId}`;
+    const abortController = new AbortController();
+    this.activeTaskControllers.set(taskKey, abortController);
+
+    let actualModel: string | null = null;
+    let fallbackReason: string | null = null;
+    let toolCallsCount = 0;
+    let taskDurationMs: number | undefined;
+    let taskSessionId: string | null = null;
 
     try {
       // Optional lightweight preflight gate (zero LLM token cost when condition is not met)
@@ -622,9 +690,15 @@ export class SchedulerService {
             status: 'skipped',
             summary: skipSummary.slice(0, 600),
           });
+          store.finishTaskRun(task.taskId, {
+            status: 'succeeded',
+            durationMs: Math.max(0, finishedAt - startedAt),
+            summary: skipSummary.slice(0, 600),
+            finishedAt,
+          });
           this.options.onEvent?.({
             type: 'cron_job_finished',
-            data: { botId, jobId: job.id, status: 'skipped', delivered: false },
+            data: { botId, jobId: job.id, taskId: task.taskId, status: 'skipped', delivered: false },
           });
           return { job: updated, status: 'skipped', summary: skipSummary, delivered: false };
         }
@@ -683,12 +757,6 @@ export class SchedulerService {
         }
       } else {
         // jobType === 'prompt'
-        const bot = new BotRegistry(this.options.customHome).getBot(botId);
-        const effectiveModel =
-          job.model && job.model.toLowerCase() !== 'auto'
-            ? job.model
-            : bot.runtime.defaultModel;
-
         const effectivePrompt =
           preflightStdout && job.prompt.includes('{{preflight}}')
             ? job.prompt.replaceAll('{{preflight}}', preflightStdout)
@@ -696,8 +764,68 @@ export class SchedulerService {
               ? `${job.prompt}\n\n[Preflight Output]\n${preflightStdout}`
               : job.prompt;
 
-        const output = await this.executePrompt(botId, effectivePrompt, effectiveModel);
-        if (shouldSuppressCronOutput(output, job.silentToken)) {
+        const useAcp =
+          (job.executionMode ?? 'acp') === 'acp' &&
+          Boolean(this.options.runtimePool || this.options.runEphemeralAcp);
+        const artifactChatKey = `cron:${job.id}:${task.taskId}`;
+
+        let output = '';
+        let effectiveModel = initialRequestedModel ?? undefined;
+
+        if (useAcp) {
+          const acpRunner = this.options.runEphemeralAcp ?? runEphemeralAcpPrompt;
+          const runCall = async () =>
+            await acpRunner({
+              botId,
+              prompt: effectivePrompt,
+              pool: this.options.runtimePool as BotRuntimePool,
+              entrypoint: 'cron',
+              model: explicitModel,
+              activeTurnChatKey: artifactChatKey,
+              modelRouter: this.options.modelRouter,
+              customHome: this.options.customHome,
+              timeoutMs: 180_000,
+              signal: abortController.signal,
+              onFallback: (info) => {
+                this.log(
+                  `[cron:${botId}:${job.id}] model fallback ${info.fromModel ?? 'default'} -> ${info.toModel} (${info.reason})`,
+                );
+              },
+            });
+
+          const acpResult = this.options.drainer
+            ? await this.options.drainer.track(`cron:${botId}:${job.id}:${task.taskId}`, runCall)
+            : await runCall();
+
+          output = acpResult.text.trim();
+          actualModel = acpResult.actualModel ?? null;
+          fallbackReason = acpResult.fallbackReason ?? null;
+          toolCallsCount = acpResult.toolCallsCount ?? 0;
+          taskDurationMs = acpResult.durationMs;
+          taskSessionId = acpResult.sessionId || null;
+          effectiveModel = acpResult.actualModel ?? acpResult.requestedModel ?? effectiveModel;
+
+          store.updateTaskRun(task.taskId, {
+            sessionId: taskSessionId,
+            requestedModel: acpResult.requestedModel ?? initialRequestedModel,
+            actualModel,
+            fallbackReason,
+            toolCallsCount,
+          });
+        } else {
+          const runCall = async () => await this.executePrompt(botId, effectivePrompt, effectiveModel);
+          output = (
+            this.options.drainer
+              ? await this.options.drainer.track(`cron:${botId}:${job.id}:${task.taskId}`, runCall)
+              : await runCall()
+          ).trim();
+          actualModel = effectiveModel ?? null;
+        }
+
+        const pendingArtifacts = useAcp ? store.claimPendingOutboundArtifacts(artifactChatKey) : [];
+        const suppressed = shouldSuppressCronOutput(output, job.silentToken);
+
+        if (suppressed && (!delivery || pendingArtifacts.length === 0)) {
           const finishedAt = this.nowFn();
           const skipSummary = `命中静默标记（${job.silentToken || DEFAULT_SILENT_TOKEN}），已静默跳过推送`;
           const nextRunAt = job.enabled
@@ -718,26 +846,63 @@ export class SchedulerService {
             status: 'skipped',
             summary: skipSummary,
           });
+          store.finishTaskRun(task.taskId, {
+            status: 'succeeded',
+            durationMs: taskDurationMs ?? Math.max(0, finishedAt - startedAt),
+            actualModel,
+            fallbackReason,
+            toolCallsCount,
+            summary: skipSummary,
+            finishedAt,
+          });
           this.options.onEvent?.({
             type: 'cron_job_finished',
-            data: { botId, jobId: job.id, status: 'skipped', delivered: false },
+            data: { botId, jobId: job.id, taskId: task.taskId, status: 'skipped', delivered: false },
           });
           return { job: updated, status: 'skipped', summary: skipSummary, delivered: false };
         }
 
-        summary = truncateSummary(output || '（任务已完成，无文本输出）');
+        if (!suppressed) {
+          summary = truncateSummary(output || '（任务已完成，无文本输出）');
+          if (delivery) {
+            const fallbackNote = fallbackReason ? ' · 已降级' : '';
+            const footer = `\n\n---\n_定时任务 \`${job.id}\` · \`${job.schedule}\`${effectiveModel ? ` · 模型 \`${effectiveModel}\`${fallbackNote}` : ''} · 直接引用回复可延续上下文_`;
+            sentMessageId = await this.deliverWithRetry(async () => {
+              const id = await delivery.adapter.sendStatusCard(
+                delivery.target,
+                `⏰ ${job.name}`,
+                `${summary}${footer}`,
+              );
+              return typeof id === 'string' ? id : null;
+            });
+            delivered = true;
+          }
+        } else {
+          summary = `命中静默标记（${job.silentToken || DEFAULT_SILENT_TOKEN}），已跳过文本推送并投递 ${pendingArtifacts.length} 个附件`;
+        }
 
-        if (delivery) {
-          const footer = `\n\n---\n_定时任务 \`${job.id}\` · \`${job.schedule}\`${effectiveModel ? ` · 模型 \`${effectiveModel}\`` : ''} · 直接引用回复可延续上下文_`;
-          sentMessageId = await this.deliverWithRetry(async () => {
-            const id = await delivery.adapter.sendStatusCard(
-              delivery.target,
-              `⏰ ${job.name}`,
-              `${summary}${footer}`,
-            );
-            return typeof id === 'string' ? id : null;
-          });
-          delivered = true;
+        if (delivery && pendingArtifacts.length > 0) {
+          for (const item of pendingArtifacts) {
+            const detectedFormat = detectImageFormatFromFile(item.filePath);
+            const artifactKind: 'image' | 'file' =
+              detectedFormat && isFeishuUploadableImageMime(detectedFormat.mimeType)
+                ? 'image'
+                : 'file';
+            const artifact: OutboundArtifact = {
+              filePath: item.filePath,
+              fileName: item.filePath.split('/').pop() ?? 'artifact',
+              kind: artifactKind,
+              caption: item.caption ?? undefined,
+            };
+            try {
+              await delivery.adapter.sendArtifact(delivery.target, artifact);
+              delivered = true;
+            } catch (artErr) {
+              this.log(
+                `[cron:${botId}:${job.id}] artifact delivery failed (${artifact.fileName}): ${artErr instanceof Error ? artErr.message : String(artErr)}`,
+              );
+            }
+          }
         }
       }
 
@@ -774,14 +939,27 @@ export class SchedulerService {
         status: 'ok',
         summary: summary.slice(0, 600),
       });
+      store.finishTaskRun(task.taskId, {
+        status: 'succeeded',
+        durationMs: taskDurationMs ?? Math.max(0, finishedAt - startedAt),
+        actualModel,
+        fallbackReason,
+        toolCallsCount,
+        summary: summary.slice(0, 600),
+        finishedAt,
+      });
       this.options.onEvent?.({
         type: 'cron_job_finished',
-        data: { botId, jobId: job.id, status: 'ok', delivered },
+        data: { botId, jobId: job.id, taskId: task.taskId, status: 'ok', delivered },
       });
       return { job: updated, status: 'ok', summary, delivered, messageId: sentMessageId };
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       const finishedAt = this.nowFn();
+      const cancelled =
+        abortController.signal.aborted || (err instanceof Error && err.name === 'AbortError');
+      const interrupted = err instanceof DrainInProgressError;
+      const taskStatus = cancelled ? 'cancelled' : interrupted ? 'interrupted' : 'failed';
       const updated =
         store.updateCronJob(job.id, {
           lastRunAt: finishedAt,
@@ -795,13 +973,23 @@ export class SchedulerService {
         status: 'error',
         error: errorMsg.slice(0, 500),
       });
-      this.log(`[cron:${botId}:${job.id}] failed: ${errorMsg}`);
+      store.finishTaskRun(task.taskId, {
+        status: taskStatus,
+        durationMs: taskDurationMs ?? Math.max(0, finishedAt - startedAt),
+        actualModel,
+        fallbackReason,
+        toolCallsCount,
+        errorMessage: errorMsg.slice(0, 500),
+        finishedAt,
+      });
+      this.log(`[cron:${botId}:${job.id}] ${taskStatus}: ${errorMsg}`);
       this.options.onEvent?.({
         type: 'cron_job_finished',
-        data: { botId, jobId: job.id, status: 'error', error: errorMsg },
+        data: { botId, jobId: job.id, taskId: task.taskId, status: 'error', error: errorMsg },
       });
       return { job: updated, status: 'error', error: errorMsg, delivered: false };
     } finally {
+      this.activeTaskControllers.delete(taskKey);
       this.runningJobs.delete(runKey);
     }
   }

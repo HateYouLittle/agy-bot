@@ -5,7 +5,11 @@ import {
   type WebhookEndpointConfig,
 } from '../config/schema.js';
 import type { WebhookRunRecord } from '../memory/sqlite-store.js';
+import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
+import { runEphemeralAcpPrompt } from '../runtime/ephemeral-acp-runner.js';
+import { DrainInProgressError, type GatewayDrainer } from '../runtime/gateway-drainer.js';
 import { runHeadlessStructured } from '../runtime/headless-runner.js';
+import type { ModelRouter } from '../runtime/model-router.js';
 import { shouldSuppressCronOutput } from '../scheduler/cron-service.js';
 import type { ChannelAdapter, ChannelManager } from '../semantic/channel-adapter.js';
 import type { SessionStore } from '../semantic/session-store.js';
@@ -38,6 +42,10 @@ export interface WebhookServiceOptions {
   customHome?: string;
   sessionStore: SessionStore;
   channelManager: ChannelManager;
+  runtimePool?: BotRuntimePool;
+  modelRouter?: ModelRouter;
+  drainer?: GatewayDrainer;
+  runEphemeralAcp?: typeof runEphemeralAcpPrompt;
   runPrompt?: (opts: {
     botId: string;
     prompt: string;
@@ -228,9 +236,20 @@ function extractWebhookFields(
 export class WebhookService {
   private readonly log: (msg: string) => void;
   private readonly seenRequestIds = new Map<string, number>();
+  private readonly activeTaskControllers = new Map<string, AbortController>();
 
   constructor(private readonly options: WebhookServiceOptions) {
     this.log = options.onLog ?? (() => {});
+  }
+
+  cancelTask(botId: string, taskId: string): boolean {
+    const key = `${botId}:${taskId}`;
+    const controller = this.activeTaskControllers.get(key);
+    if (!controller || controller.signal.aborted) {
+      return false;
+    }
+    controller.abort(new Error(`Webhook task ${taskId} cancelled by user`));
+    return true;
   }
 
   private checkDuplicateRequestId(botId: string, hookId: string, requestId: string): boolean {
@@ -339,7 +358,12 @@ export class WebhookService {
       throw new WebhookHttpError(401, 'Invalid webhook signature or secret');
     }
 
+    if (this.options.drainer?.isDraining()) {
+      throw new WebhookHttpError(503, 'Gateway is draining for restart; retry shortly');
+    }
+
     const requestId = getHeader(headers, 'x-request-id').trim();
+    const scopedRequestId = requestId ? `${botId}:${hookId}:${requestId}` : '';
     if (requestId && this.checkDuplicateRequestId(botId, hookId, requestId)) {
       const store = this.options.sessionStore.getStore(botId);
       const run = store.recordWebhookRun({
@@ -381,113 +405,238 @@ export class WebhookService {
     });
 
     const store = this.options.sessionStore.getStore(botId);
+    const startedAt = Date.now();
+    const explicitModel = hook.model?.trim() || undefined;
+    const initialRequestedModel =
+      hook.action === 'prompt'
+        ? explicitModel ?? bot.runtime.entrypointModels?.webhook ?? bot.runtime.defaultModel ?? null
+        : null;
+
+    const task = store.createTaskRun({
+      kind: 'webhook',
+      status: 'running',
+      title: `${hook.name}: ${subject}`.slice(0, 160),
+      sourceChannelId: hook.targetChannelId ?? null,
+      sourceChatId: hook.targetChatId ?? null,
+      requestedModel: initialRequestedModel,
+      startedAt,
+    });
+    const taskKey = `${botId}:${task.taskId}`;
+    const abortController = new AbortController();
+    this.activeTaskControllers.set(taskKey, abortController);
+
     let outputText = rendered;
     let status: 'ok' | 'suppressed' | 'error' = 'ok';
     let errorMsg: string | undefined;
+    let actualModel: string | null = null;
+    let fallbackReason: string | null = null;
+    let toolCallsCount = 0;
+    let taskDurationMs: number | undefined;
+    let taskCancelled = false;
 
-    if (hook.action === 'prompt') {
-      try {
-        const runner = this.options.runPrompt
-          ? this.options.runPrompt
-          : async (opts: { botId: string; prompt: string; model?: string; customHome?: string }) => {
-              const res = await runHeadlessStructured({
-                botId: opts.botId,
-                prompt: opts.prompt,
-                model: opts.model,
-                customHome: opts.customHome,
-              });
-              if (res.error) throw new Error(res.error);
-              return res.response ?? '';
-            };
-        outputText = (
-          await runner({
-            botId,
-            prompt: rendered,
-            model: hook.model,
-            customHome: this.options.customHome,
-          })
-        ).trim();
-        if (shouldSuppressCronOutput(outputText, hook.silentToken)) {
-          status = 'suppressed';
-        }
-      } catch (err) {
-        status = 'error';
-        errorMsg = err instanceof Error ? err.message : String(err);
-      }
-    }
-
-    let delivered = false;
-    let channelId: string | undefined;
-    let messageId: string | null | undefined;
-    const cardTitle = `🪝 Webhook · ${hook.name}`;
-    const cardBody =
-      status === 'error'
-        ? `**事件**: \`${event}\` · **来源**: ${source}\n**主题**: ${subject}\n\n❌ 处理失败：${errorMsg}`
-        : `**事件**: \`${event}\` · **来源**: ${source}\n**主题**: ${subject}\n\n${outputText}`;
-
-    if (status !== 'suppressed') {
-      const route = this.resolveTarget(botId, hook);
-      if (route) {
+    try {
+      if (hook.action === 'prompt') {
         try {
-          const sentId = await route.adapter.sendStatusCard(
-            route.target,
-            cardTitle,
-            cardBody.slice(0, 3800),
-          );
-          delivered = true;
-          channelId = route.adapter.channelId;
-          messageId = typeof sentId === 'string' ? sentId : null;
-          if (messageId) {
-            store.recordBroadcastMessage({
-              messageId,
-              channelId: route.adapter.channelId,
-              chatId: route.target.chatId,
-              kind: 'webhook',
-              sourceId: hook.id,
-              title: cardTitle,
-              summary: cardBody.slice(0, 2000),
-              meta: { event, source, subject, hookId: hook.id },
+          const useAcp =
+            (hook.executionMode ?? 'acp') === 'acp' &&
+            Boolean(this.options.runtimePool || this.options.runEphemeralAcp);
+
+          if (useAcp) {
+            const acpRunner = this.options.runEphemeralAcp ?? runEphemeralAcpPrompt;
+            const artifactChatKey = `webhook:${hook.id}:${task.taskId}`;
+            const runCall = async () =>
+              await acpRunner({
+                botId,
+                prompt: rendered,
+                pool: this.options.runtimePool as BotRuntimePool,
+                entrypoint: 'webhook',
+                model: explicitModel,
+                activeTurnChatKey: artifactChatKey,
+                modelRouter: this.options.modelRouter,
+                customHome: this.options.customHome,
+                timeoutMs: 180_000,
+                signal: abortController.signal,
+                onFallback: (info) => {
+                  this.log(
+                    `[webhook:${botId}:${hook.id}] model fallback ${info.fromModel ?? 'default'} -> ${info.toModel} (${info.reason})`,
+                  );
+                },
+              });
+
+            const acpResult = this.options.drainer
+              ? await this.options.drainer.track(`webhook:${botId}:${hook.id}:${task.taskId}`, runCall)
+              : await runCall();
+
+            outputText = acpResult.text.trim();
+            actualModel = acpResult.actualModel ?? null;
+            fallbackReason = acpResult.fallbackReason ?? null;
+            toolCallsCount = acpResult.toolCallsCount ?? 0;
+            taskDurationMs = acpResult.durationMs;
+
+            store.updateTaskRun(task.taskId, {
+              sessionId: acpResult.sessionId || null,
+              requestedModel: acpResult.requestedModel ?? initialRequestedModel,
+              actualModel,
+              fallbackReason,
+              toolCallsCount,
             });
+          } else {
+            const effectiveModel = initialRequestedModel ?? undefined;
+            const runner = this.options.runPrompt
+              ? this.options.runPrompt
+              : async (opts: { botId: string; prompt: string; model?: string; customHome?: string }) => {
+                  const allowHeadlessTools = bot.runtime.approvalPolicy !== 'strict';
+                  const res = await runHeadlessStructured({
+                    botId: opts.botId,
+                    prompt: opts.prompt,
+                    model: opts.model,
+                    mode: allowHeadlessTools ? 'accept-edits' : 'plan',
+                    skipPermissions: allowHeadlessTools,
+                    timeoutMs: 180_000,
+                    customHome: opts.customHome,
+                  });
+                  if (res.error) throw new Error(res.error);
+                  return res.response ?? '';
+                };
+            const runCall = async () =>
+              await runner({
+                botId,
+                prompt: rendered,
+                model: effectiveModel,
+                customHome: this.options.customHome,
+              });
+            outputText = (
+              this.options.drainer
+                ? await this.options.drainer.track(`webhook:${botId}:${hook.id}:${task.taskId}`, runCall)
+                : await runCall()
+            ).trim();
+            actualModel = effectiveModel ?? null;
+          }
+
+          if (shouldSuppressCronOutput(outputText, hook.silentToken)) {
+            status = 'suppressed';
           }
         } catch (err) {
-          this.log(
-            `Webhook "${hook.id}" delivery failed: ${err instanceof Error ? err.message : String(err)}`,
-          );
-          if (!errorMsg) {
-            errorMsg = err instanceof Error ? err.message : String(err);
+          if (err instanceof DrainInProgressError) {
+            if (scopedRequestId) {
+              this.seenRequestIds.delete(scopedRequestId);
+            }
+            const finishedAt = Date.now();
+            store.finishTaskRun(task.taskId, {
+              status: 'interrupted',
+              durationMs: taskDurationMs ?? Math.max(0, finishedAt - startedAt),
+              actualModel,
+              fallbackReason,
+              toolCallsCount,
+              errorMessage: err.message,
+              finishedAt,
+            });
+            throw new WebhookHttpError(503, 'Gateway is draining for restart; retry shortly');
+          }
+          taskCancelled =
+            abortController.signal.aborted || (err instanceof Error && err.name === 'AbortError');
+          status = 'error';
+          errorMsg = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      let delivered = false;
+      let channelId: string | undefined;
+      let messageId: string | null | undefined;
+      const cardTitle = `🪝 Webhook · ${hook.name}`;
+      const cardBody =
+        status === 'error'
+          ? `**事件**: \`${event}\` · **来源**: ${source}\n**主题**: ${subject}\n\n❌ 处理失败：${errorMsg}`
+          : `**事件**: \`${event}\` · **来源**: ${source}\n**主题**: ${subject}\n\n${outputText}`;
+
+      if (status !== 'suppressed' && !taskCancelled) {
+        const route = this.resolveTarget(botId, hook);
+        if (route) {
+          try {
+            const sentId = await route.adapter.sendStatusCard(
+              route.target,
+              cardTitle,
+              cardBody.slice(0, 3800),
+            );
+            delivered = true;
+            channelId = route.adapter.channelId;
+            messageId = typeof sentId === 'string' ? sentId : null;
+            if (messageId) {
+              store.recordBroadcastMessage({
+                messageId,
+                channelId: route.adapter.channelId,
+                chatId: route.target.chatId,
+                kind: 'webhook',
+                sourceId: hook.id,
+                title: cardTitle,
+                summary: cardBody.slice(0, 2000),
+                meta: { event, source, subject, hookId: hook.id },
+              });
+            }
+          } catch (err) {
+            this.log(
+              `Webhook "${hook.id}" delivery failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            if (!errorMsg) {
+              errorMsg = err instanceof Error ? err.message : String(err);
+            }
           }
         }
       }
+
+      const summary = status === 'suppressed' ? '[NO_ALERT] suppressed' : outputText.slice(0, 800);
+      const finishedAt = Date.now();
+      store.finishTaskRun(task.taskId, {
+        status: taskCancelled ? 'cancelled' : status === 'error' ? 'failed' : 'succeeded',
+        durationMs: taskDurationMs ?? Math.max(0, finishedAt - startedAt),
+        actualModel,
+        fallbackReason,
+        toolCallsCount,
+        summary,
+        errorMessage: errorMsg ?? null,
+        finishedAt,
+      });
+
+      const run = store.recordWebhookRun({
+        hookId: hook.id,
+        event,
+        source,
+        subject,
+        status,
+        delivered,
+        summary,
+        error: errorMsg ?? null,
+      });
+
+      this.options.onEvent?.({
+        type: 'webhook_triggered',
+        data: {
+          botId,
+          hookId: hook.id,
+          taskId: task.taskId,
+          event,
+          source,
+          subject,
+          status,
+          delivered,
+          runId: run.id,
+        },
+      });
+
+      return {
+        ok: status !== 'error',
+        botId,
+        hookId: hook.id,
+        status,
+        delivered,
+        channelId,
+        messageId,
+        summary,
+        error: errorMsg,
+        run,
+      };
+    } finally {
+      this.activeTaskControllers.delete(taskKey);
     }
-
-    const summary = status === 'suppressed' ? '[NO_ALERT] suppressed' : outputText.slice(0, 800);
-    const run = store.recordWebhookRun({
-      hookId: hook.id,
-      event,
-      source,
-      subject,
-      status,
-      delivered,
-      summary,
-      error: errorMsg ?? null,
-    });
-
-    this.options.onEvent?.({
-      type: 'webhook_triggered',
-      data: { botId, hookId: hook.id, event, source, subject, status, delivered, runId: run.id },
-    });
-
-    return {
-      ok: status !== 'error',
-      botId,
-      hookId: hook.id,
-      status,
-      delivered,
-      channelId,
-      messageId,
-      summary,
-      error: errorMsg,
-      run,
-    };
   }
 }
