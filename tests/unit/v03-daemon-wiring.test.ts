@@ -263,6 +263,16 @@ describe('v0.3 AgyBotGateway daemon wiring', () => {
     vi.spyOn(gateway.evolutionEngine, 'stop').mockImplementation(() => {
       order.push('evolution.stop');
     });
+    vi.spyOn(gateway.interactionBridge, 'cancelAll').mockImplementation(() => {
+      order.push('interactionBridge.cancelAll');
+    });
+    vi.spyOn(
+      gateway as unknown as { recoverInterruptedTasks: (reason: string) => number },
+      'recoverInterruptedTasks',
+    ).mockImplementation((reason: string) => {
+      order.push('recoverInterruptedTasks');
+      return gateway.sessionStore.getStore('alpha').markRunningTasksInterrupted(reason);
+    });
     vi.spyOn(gateway.channelManager, 'stopAll').mockImplementation(async () => {
       order.push('channelManager.stopAll');
     });
@@ -310,13 +320,15 @@ describe('v0.3 AgyBotGateway daemon wiring', () => {
       'beginDrain:start',
       'work:finished',
       'beginDrain:end',
-      'watchdog.stop',
-      'idleReaper.stop',
-      'scheduler.stop',
-      'evolution.stop',
-      'channelManager.stopAll',
-      'runtimePool.stopAll',
       'controlServer.stop',
+      'scheduler.stop',
+      'watchdog.stop',
+      'evolution.stop',
+      'idleReaper.stop',
+      'interactionBridge.cancelAll',
+      'runtimePool.stopAll',
+      'channelManager.stopAll',
+      'recoverInterruptedTasks',
       'sessionStore.closeAll',
       'drainer.markStopped',
     ]);
@@ -326,6 +338,187 @@ describe('v0.3 AgyBotGateway daemon wiring', () => {
       expect(checkStore.getTaskRun(staleTask.taskId)?.status).toBe('interrupted');
     } finally {
       checkStore.close();
+    }
+  });
+
+  it('waits for an already-draining drainer on stop() and keeps safe teardown order', async () => {
+    const home = makeTempHome();
+    tempDirs.push(home);
+    new BotRegistry(home).createBot({ id: 'alpha', name: 'Alpha' });
+
+    const gateway = new AgyBotGateway({ customHome: home, logger: () => {} });
+    await gateway.start();
+
+    const order: string[] = [];
+    vi.spyOn(gateway.interactionBridge, 'cancelAll').mockImplementation((reason) => {
+      order.push(`interactionBridge.cancelAll:${reason}`);
+    });
+    vi.spyOn(gateway.runtimePool, 'stopAll').mockImplementation(async () => {
+      order.push('runtimePool.stopAll');
+    });
+    vi.spyOn(gateway.channelManager, 'stopAll').mockImplementation(async () => {
+      order.push('channelManager.stopAll');
+    });
+    const origRecover = (
+      gateway as unknown as { recoverInterruptedTasks: (reason: string) => number }
+    ).recoverInterruptedTasks.bind(gateway);
+    vi.spyOn(
+      gateway as unknown as { recoverInterruptedTasks: (reason: string) => number },
+      'recoverInterruptedTasks',
+    ).mockImplementation((reason) => {
+      order.push('recoverInterruptedTasks');
+      return origRecover(reason);
+    });
+
+    let releaseWork!: () => void;
+    const workPromise = gateway.drainer.track('active-before-stop', async () => {
+      await new Promise<void>((resolve) => {
+        releaseWork = resolve;
+      });
+      order.push('work:finished');
+    });
+
+    // Put drainer into 'draining' before gateway.stop() is invoked (e.g. via /api/v1/drain)
+    const preDrainPromise = gateway.drainer.beginDrain(2_000);
+    expect(gateway.drainer.getState()).toBe('draining');
+
+    const stopPromise = gateway.stop({ drainTimeoutMs: 2_000 });
+    await new Promise((r) => setTimeout(r, 25));
+    // Must still be waiting for active work rather than tearing down prematurely
+    expect(order).toEqual([]);
+
+    releaseWork();
+    await Promise.all([workPromise, preDrainPromise, stopPromise]);
+
+    expect(order).toEqual([
+      'work:finished',
+      'interactionBridge.cancelAll:Gateway stopping',
+      'runtimePool.stopAll',
+      'channelManager.stopAll',
+      'recoverInterruptedTasks',
+    ]);
+  });
+
+  it('resolves dynamic controlUrl after ephemeral port binding', async () => {
+    const home = makeTempHome();
+    tempDirs.push(home);
+    const gateway = new AgyBotGateway({ customHome: home, logger: () => {} });
+
+    const poolOpts = (
+      gateway.runtimePool as unknown as { options: { controlUrl?: () => string | undefined } }
+    ).options;
+    expect(typeof poolOpts.controlUrl).toBe('function');
+
+    await gateway.start();
+    try {
+      expect(gateway.controlServer.port).toBeGreaterThan(0);
+      expect(poolOpts.controlUrl!()).toBe(gateway.controlServer.baseUrl);
+      expect(poolOpts.controlUrl!()).not.toContain(':0');
+    } finally {
+      await gateway.stop();
+    }
+  });
+
+  it('forwards watchdog crash-loop config to BotRuntimePool and wires getAuthSignals', async () => {
+    const home = makeTempHome();
+    tempDirs.push(home);
+    const gateway = new AgyBotGateway({ customHome: home, logger: () => {} });
+
+    const crashStats = gateway.runtimePool.getCrashStats('alpha');
+    expect(crashStats.threshold).toBe(2);
+    expect(crashStats.windowMs).toBe(120_000);
+
+    const authChannel = makeFakeAdapter({
+      botId: 'alpha',
+      channelId: 'alpha-feishu',
+      connected: false,
+    });
+    vi.spyOn(authChannel, 'getStatus').mockReturnValue({
+      connected: false,
+      state: 'disconnected',
+      lastError: '401 Unauthorized: invalid app secret',
+    });
+    gateway.channelManager.register(authChannel);
+
+    const gatewayLog = (gateway as unknown as { log: (m: string) => void }).log;
+    gatewayLog('[alpha-feishu] request failed with 403 Forbidden');
+    gatewayLog('[alpha-feishu] token expired during sync');
+    // Watchdog's own log must NOT increment auth failure count (avoid self-amplifying loop)
+    gatewayLog('[watchdog] Auth failure: alpha (alpha-feishu): 401 Unauthorized');
+
+    const res = await gateway.watchdogService.runOnce();
+    const authFinding = res.findings.find((f) => f.category === 'auth_failure');
+    expect(authFinding).toBeDefined();
+    expect(authFinding?.botId).toBe('alpha');
+    expect(authFinding?.target).toBe('alpha-feishu');
+    expect(authFinding?.details?.failureCount).toBe(3);
+
+    await gateway.stop();
+  });
+
+  it('resolves live TurnCoordinator activeTurnContext inside ControlPlaneServer delegation run', async () => {
+    const home = makeTempHome();
+    tempDirs.push(home);
+    const token = loadGlobalConfig(home).controlPlane.token;
+    const registry = new BotRegistry(home);
+    registry.createBot({ id: 'chief', name: 'Chief' });
+    registry.createBot({ id: 'researcher', name: 'Researcher' });
+
+    const gateway = new AgyBotGateway({ customHome: home, logger: () => {} });
+    const liveCtx = {
+      botId: 'chief',
+      chatKey: 'feishu-chief:p2p:oc_live',
+      parentTaskId: 'task_live_123',
+      callChain: ['chief'],
+      originChannelId: 'feishu-chief',
+      originChatId: 'oc_live',
+      originChatType: 'p2p' as const,
+      originUserId: 'ou_live_owner',
+    };
+    const ctxSpy = vi
+      .spyOn(gateway.turnCoordinator, 'getActiveTurnContext')
+      .mockReturnValue(liveCtx);
+    const delegateSpy = vi.spyOn(gateway.delegationCoordinator, 'delegate').mockResolvedValue({
+      taskId: 'del_1',
+      targetBotId: 'researcher',
+      status: 'succeeded',
+      response: 'ok',
+    });
+
+    await gateway.start();
+    try {
+      const resp = await fetch(
+        `${gateway.controlServer.baseUrl}/api/v1/internal/delegations/run`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            sourceBotId: 'chief',
+            targetBotId: 'researcher',
+            task: 'Run follow-up',
+            sourceChatKey: 'feishu-chief:p2p:oc_live',
+          }),
+        },
+      );
+      expect(resp.status).toBe(200);
+      expect(ctxSpy).toHaveBeenCalledWith('feishu-chief:p2p:oc_live');
+      expect(delegateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sourceBotId: 'chief',
+          targetBotId: 'researcher',
+          parentTaskId: 'task_live_123',
+          callChain: ['chief'],
+          originChannelId: 'feishu-chief',
+          originChatId: 'oc_live',
+          originChatType: 'p2p',
+          originUserId: 'ou_live_owner',
+        }),
+      );
+    } finally {
+      await gateway.stop();
     }
   });
 });

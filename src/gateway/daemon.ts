@@ -8,10 +8,12 @@ import { WebhookService } from '../hooks/webhook-service.js';
 import { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
 import { GatewayDrainer } from '../runtime/gateway-drainer.js';
 import { ModelRouter } from '../runtime/model-router.js';
+import { fetchAgyUsage } from '../runtime/usage-fetcher.js';
 import { SchedulerService } from '../scheduler/cron-service.js';
 import {
   WatchdogService,
   type WatchdogAlertEvent,
+  type WatchdogAuthSignal,
   type WatchdogBotCrashSnapshot,
   type WatchdogChannelSnapshot,
   type WatchdogHindsightEndpoint,
@@ -30,6 +32,20 @@ export interface GatewayDaemonOptions {
 
 export interface GatewayStopOptions {
   drainTimeoutMs?: number;
+}
+
+const AUTH_ERROR_RE =
+  /\b(401|403|unauthorized|unauthenticated|forbidden|invalid[_\s-]?token|token[_\s-]?expired|expired[_\s-]?token|auth(?:entication|orization)?[_\s-]?(?:fail(?:ed|ure)?|error|expired|invalid)|invalid[_\s-]?(?:api[_\s-]?key|secret|credential|app[_\s-]?id|app[_\s-]?secret))\b/i;
+
+function isWatchdogOwnLog(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('[watchdog]') ||
+    lower.includes('watchdog alert') ||
+    lower.includes('watchdog_alert') ||
+    lower.includes('auth failure:') ||
+    lower.includes('encountered ') && lower.includes('authentication/credential errors')
+  );
 }
 
 function parseChatKey(chatKey: string): {
@@ -92,31 +108,39 @@ export class AgyBotGateway {
   readonly watchdogService: WatchdogService;
   readonly controlServer: ControlPlaneServer;
   private readonly log: (msg: string) => void;
+  private readonly authFailureWindowMs: number;
+  private readonly authFailureHistory = new Map<
+    string,
+    { botId: string; source: string; timestamps: number[]; lastError: string }
+  >();
+  private readonly lastChannelAuthError = new Map<string, string>();
   private stopping: Promise<void> | null = null;
 
   constructor(private readonly options: GatewayDaemonOptions = {}) {
     const baseLog = options.logger ?? ((m) => console.log(`[agy-bot] ${m}`));
     this.log = (m: string) => {
+      this.inspectLogForAuthFailure(m);
       baseLog(m);
       this.controlServer?.appendLog(m);
     };
     const cfg = loadGlobalConfig(options.customHome);
-    const controlUrl = cfg.controlPlane.enabled
-      ? `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}`
-      : undefined;
+    this.authFailureWindowMs = Math.max(300_000, cfg.watchdog.crashLoopWindowSeconds * 1000);
 
     this.sessionStore = new SessionStore(options.customHome);
     this.channelManager = new ChannelManager();
     this.drainer = new GatewayDrainer();
     this.modelRouter = new ModelRouter({
+      fetchUsage: () => fetchAgyUsage({ customHome: options.customHome }),
       onUsageError: (err) => {
         this.log(`[ModelRouter] usage fetch failed: ${err instanceof Error ? err.message : String(err)}`);
       },
     });
     this.runtimePool = new BotRuntimePool({
       customHome: options.customHome,
-      controlUrl,
+      controlUrl: () => (cfg.controlPlane.enabled ? this.controlServer.baseUrl : undefined),
       controlToken: cfg.controlPlane.token,
+      crashLoopThreshold: cfg.watchdog.crashLoopThreshold,
+      crashLoopWindowMs: cfg.watchdog.crashLoopWindowSeconds * 1000,
       onCrashLoop: (evt) => {
         this.log(
           `[warn] ACP crash loop detected for bot "${evt.botId}" (${evt.crashesInWindow}/${evt.threshold} crashes in ${Math.round(evt.windowMs / 1000)}s, cooldown until ${new Date(evt.cooldownUntil).toISOString()})`,
@@ -192,6 +216,7 @@ export class AgyBotGateway {
       alertCooldownSeconds: cfg.watchdog.alertCooldownSeconds,
       getChannels: () => this.collectWatchdogChannels(),
       getBotCrashStats: () => this.collectWatchdogBotCrashStats(),
+      getAuthSignals: () => this.collectWatchdogAuthSignals(),
       getHindsightEndpoints: () => this.collectWatchdogHindsightEndpoints(),
       onEvent: (evt) => {
         this.controlServer?.emitEvent({ type: 'watchdog_alert', data: evt });
@@ -212,6 +237,8 @@ export class AgyBotGateway {
       drainer: this.drainer,
       watchdogService: this.watchdogService,
       delegationBridge: this.delegationCoordinator,
+      resolveActiveTurnContext: (chatKey) =>
+        this.turnCoordinator.getActiveTurnContext(chatKey) ?? null,
       listPendingInteractions: () => this.interactionBridge.listPendingSummaries(),
       onRespondInteraction: (id, payload) =>
         this.interactionBridge.respondFromControlPlane(id, payload),
@@ -251,6 +278,88 @@ export class AgyBotGateway {
         lastError: status.lastError ?? null,
       };
     });
+  }
+
+  private recordAuthFailure(botId: string, source: string, error: string, now = Date.now()): void {
+    const key = `${botId}:${source}`;
+    const cutoff = now - this.authFailureWindowMs;
+    const existing = this.authFailureHistory.get(key);
+    const timestamps = (existing?.timestamps ?? []).filter((ts) => ts >= cutoff);
+    timestamps.push(now);
+    this.authFailureHistory.set(key, {
+      botId,
+      source,
+      timestamps,
+      lastError: error.slice(0, 300),
+    });
+  }
+
+  private clearAuthFailures(botId: string, source: string): void {
+    this.authFailureHistory.delete(`${botId}:${source}`);
+  }
+
+  private inspectLogForAuthFailure(message: string): void {
+    if (!AUTH_ERROR_RE.test(message) || isWatchdogOwnLog(message)) return;
+    let botId = 'gateway';
+    let source = 'gateway';
+
+    const botMatch = /\bbot\s+"([^"]+)"/i.exec(message);
+    if (botMatch?.[1]) {
+      botId = botMatch[1];
+    }
+    const prefixMatch = /^\[([^\]]+)\]/.exec(message.trim());
+    if (prefixMatch?.[1]) {
+      source = prefixMatch[1].trim();
+    }
+    // Try matching registered channelId for accurate bot/source attribution
+    if (this.channelManager) {
+      for (const adapter of this.channelManager.list()) {
+        if (message.includes(adapter.channelId)) {
+          botId = adapter.botId;
+          source = adapter.channelId;
+          break;
+        }
+      }
+    }
+    this.recordAuthFailure(botId, source, message);
+  }
+
+  private collectWatchdogAuthSignals(): WatchdogAuthSignal[] {
+    const now = Date.now();
+    const cutoff = now - this.authFailureWindowMs;
+
+    for (const adapter of this.channelManager.list()) {
+      const status = adapter.getStatus();
+      const err = status.lastError ?? null;
+      if (status.connected && !err) {
+        this.lastChannelAuthError.delete(adapter.channelId);
+        this.clearAuthFailures(adapter.botId, adapter.channelId);
+        continue;
+      }
+      if (err && AUTH_ERROR_RE.test(err)) {
+        if (this.lastChannelAuthError.get(adapter.channelId) !== err) {
+          this.lastChannelAuthError.set(adapter.channelId, err);
+          this.recordAuthFailure(adapter.botId, adapter.channelId, err, now);
+        }
+      }
+    }
+
+    const signals: WatchdogAuthSignal[] = [];
+    for (const [key, entry] of this.authFailureHistory) {
+      entry.timestamps = entry.timestamps.filter((ts) => ts >= cutoff);
+      if (entry.timestamps.length === 0) {
+        this.authFailureHistory.delete(key);
+        continue;
+      }
+      signals.push({
+        botId: entry.botId,
+        source: entry.source,
+        failureCount: entry.timestamps.length,
+        lastError: entry.lastError,
+        lastFailureAt: entry.timestamps[entry.timestamps.length - 1],
+      });
+    }
+    return signals;
   }
 
   private collectWatchdogBotCrashStats(): WatchdogBotCrashSnapshot[] {
@@ -495,7 +604,7 @@ export class AgyBotGateway {
 
     this.stopping = (async () => {
       try {
-        if (this.drainer.getState() === 'running') {
+        if (this.drainer.getState() !== 'stopped') {
           const drainRes = await this.drainer.beginDrain(opts?.drainTimeoutMs ?? 30_000);
           if (drainRes.drained) {
             this.log(`Graceful drain completed in ${drainRes.durationMs}ms`);
@@ -506,15 +615,18 @@ export class AgyBotGateway {
           }
         }
 
-        this.recoverInterruptedTasks('Gateway stopped before task completed');
-        this.watchdogService.stop();
-        this.runtimePool.stopIdleReaper();
-        this.scheduler.stop();
-        this.evolutionEngine.stop();
-        await this.channelManager.stopAll();
-        this.interactionBridge.cancelAll('网关正在关闭');
-        await this.runtimePool.stopAll();
+        // Stop ingress & schedulers first so no new work starts during teardown
         await this.controlServer.stop();
+        this.scheduler.stop();
+        this.watchdogService.stop();
+        this.evolutionEngine.stop();
+        this.runtimePool.stopIdleReaper();
+        // Cancel pending interactions while channels are still open so UI cards can resolve
+        this.interactionBridge.cancelAll('Gateway stopping');
+        await this.runtimePool.stopAll();
+        await this.channelManager.stopAll();
+        // Recover interrupted tasks only after runtimes have stopped writing
+        this.recoverInterruptedTasks('Gateway stopped before task completed');
         this.sessionStore.closeAll();
       } finally {
         this.drainer.markStopped();

@@ -508,6 +508,8 @@ export class ControlPlaneServer {
         sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
       });
     });
+    // Disable Node's default 300s requestTimeout so long synchronous delegations are not aborted mid-flight
+    this.server.requestTimeout = 0;
 
     await new Promise<void>((resolve, reject) => {
       this.server!.once('error', reject);
