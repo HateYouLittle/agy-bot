@@ -11,6 +11,12 @@ export interface ActiveTurnHandle {
 
 export type TurnExecutor = (message: InboundMessage, steerNotes: string[]) => Promise<void>;
 
+export interface BusyTurnDispatcherOptions {
+  maxQueuePerChat?: number;
+  onError?: (error: unknown, message: InboundMessage) => void;
+  onCancel?: (handle: ActiveTurnHandle) => void;
+}
+
 /**
  * Per-chatKey busy-state scheduler inspired by dsh-im's BusyMessageDispatcher:
  * - Immediate control commands (/stop, /status, /permission, /m) bypass the queue.
@@ -21,9 +27,17 @@ export class BusyTurnDispatcher {
   private readonly active = new Map<string, ActiveTurnHandle>();
   private readonly queues = new Map<string, InboundMessage[]>();
   private readonly maxQueuePerChat: number;
+  private readonly onError?: (error: unknown, message: InboundMessage) => void;
+  private onCancel?: (handle: ActiveTurnHandle) => void;
 
-  constructor(options?: { maxQueuePerChat?: number }) {
+  constructor(options?: BusyTurnDispatcherOptions) {
     this.maxQueuePerChat = Math.max(1, options?.maxQueuePerChat ?? 20);
+    this.onError = options?.onError;
+    this.onCancel = options?.onCancel;
+  }
+
+  setOnCancel(handler: ((handle: ActiveTurnHandle) => void) | undefined): void {
+    this.onCancel = handler;
   }
 
   isBusy(chatKey: string): boolean {
@@ -49,6 +63,11 @@ export class BusyTurnDispatcher {
     const turn = this.active.get(chatKey);
     if (!turn) return undefined;
     turn.abortController.abort(new Error('Cancelled by user (/stop)'));
+    try {
+      this.onCancel?.(turn);
+    } catch {
+      // Never block turn cancellation
+    }
     return turn;
   }
 
@@ -100,6 +119,17 @@ export class BusyTurnDispatcher {
       this.active.set(chatKey, handle);
       try {
         await executor(current, handle.steerBuffer);
+      } catch (err) {
+        if (this.onError) {
+          try {
+            this.onError(err, current);
+          } catch {
+            // Never let error reporter break queue draining
+          }
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(`[BusyTurnDispatcher] Unhandled turn error on ${chatKey}: ${msg}`);
+        }
       } finally {
         this.active.delete(chatKey);
       }

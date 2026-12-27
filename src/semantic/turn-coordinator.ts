@@ -91,6 +91,33 @@ function rejectPermissionOutcome(
     : { outcome: { outcome: 'cancelled' } };
 }
 
+function parseChatKey(
+  chatKey: string,
+): { channelId: string; chatType: 'p2p' | 'group'; chatId: string } | null {
+  const firstColon = chatKey.indexOf(':');
+  if (firstColon <= 0) return null;
+  const channelId = chatKey.slice(0, firstColon);
+  const rest = chatKey.slice(firstColon + 1);
+  const secondColon = rest.indexOf(':');
+  if (secondColon <= 0) return null;
+  const chatType = rest.slice(0, secondColon);
+  const chatId = rest.slice(secondColon + 1);
+  if ((chatType !== 'p2p' && chatType !== 'group') || !chatId) return null;
+  return { channelId, chatType, chatId };
+}
+
+export interface ActiveTurnContext {
+  botId: string;
+  chatKey: string;
+  parentTaskId: string;
+  callChain: string[];
+  originChannelId: string;
+  originChatId: string;
+  originChatType: 'p2p' | 'group';
+  originUserId: string;
+  originMessageId?: string;
+}
+
 /** Build ACP prompt content blocks from an inbound message, normalizing image MIME types by magic bytes. */
 export function buildInboundPromptBlocks(
   message: InboundMessage,
@@ -326,6 +353,7 @@ export class TurnCoordinator {
   readonly interactionBridge: InteractionBridge;
   private readonly loadedSessions = new WeakMap<AcpClient, Set<string>>();
   private readonly activeTaskCancels = new Map<string, ActiveTaskCancelEntry>();
+  private readonly activeTurnContexts = new Map<string, ActiveTurnContext>();
   private readonly activeSessionTargets = new Map<
     string,
     {
@@ -341,6 +369,15 @@ export class TurnCoordinator {
   constructor(private readonly options: TurnCoordinatorOptions) {
     this.dispatcher = options.dispatcher ?? new BusyTurnDispatcher();
     this.interactionBridge = options.interactionBridge ?? new InteractionBridge({ customHome: options.customHome });
+    this.dispatcher.setOnCancel?.((handle) => {
+      if (!handle.sessionId) return;
+      const sessionCtx = this.activeSessionTargets.get(handle.sessionId);
+      this.interactionBridge.cancelSessionInteractions(
+        handle.sessionId,
+        sessionCtx?.adapter,
+        '任务已取消',
+      );
+    });
     this.commandRouter = new CommandRouter({
       customHome: options.customHome,
       runtimePool: options.runtimePool,
@@ -353,6 +390,10 @@ export class TurnCoordinator {
       onCancelTask: options.onCancelTask ?? ((botId, taskId) => this.cancelTask(botId, taskId)),
       onDelegate: options.onDelegate,
     });
+  }
+
+  getActiveTurnContext(chatKey: string): ActiveTurnContext | undefined {
+    return this.activeTurnContexts.get(chatKey);
   }
 
   async cancelTask(botId: string, taskId: string): Promise<boolean> {
@@ -434,27 +475,67 @@ export class TurnCoordinator {
     adapter: ChannelAdapter,
     action: CardActionEvent,
   ): Promise<Record<string, unknown> | void> {
-    // Verify operator authorization fail-closed against channel access policy before any card action
+    const kind = String(action.value.kind ?? '');
+
+    if (kind === 'approval' || kind === 'question') {
+      const requestId = String(action.value.requestId ?? '');
+      const pending = this.interactionBridge.getPending(requestId);
+      if (pending) {
+        return await this.interactionBridge.handleCardAction(adapter, action, pending.target);
+      }
+      const fallbackTarget = this.resolveCardActionTarget(adapter, action);
+      if (fallbackTarget) {
+        const auth = this.interactionBridge.validateOperatorAccess(adapter, action, fallbackTarget);
+        if (!auth.allowed) {
+          return { toast: { type: 'error', content: auth.reason ?? '无权限操作此 Bot' } };
+        }
+      }
+      return { toast: { type: 'info', content: '该交互已过期或已处理' } };
+    }
+
+    // Verify operator authorization fail-closed against authoritative target
     const actionTarget = this.resolveCardActionTarget(adapter, action);
+    if (!actionTarget) {
+      if (kind === 'stream_stop') {
+        const p2pProbe: DeliveryTarget = {
+          channelId: action.channelId,
+          channelType: adapter.type,
+          chatId: action.chatId,
+          chatType: 'p2p',
+          chatKey: `${action.channelId}:p2p:${action.chatId}`,
+        };
+        const auth = this.interactionBridge.validateOperatorAccess(adapter, action, p2pProbe);
+        if (!auth.allowed) {
+          return { toast: { type: 'error', content: auth.reason ?? '无权限操作此 Bot' } };
+        }
+        return { toast: { type: 'info', content: '当前没有正在运行的任务' } };
+      }
+      return { toast: { type: 'error', content: '无法确认会话类型，已拒绝操作' } };
+    }
+
     const auth = this.interactionBridge.validateOperatorAccess(adapter, action, actionTarget);
     if (!auth.allowed) {
       return { toast: { type: 'error', content: auth.reason ?? '无权限操作此 Bot' } };
     }
 
-    const kind = String(action.value.kind ?? '');
-
     if (kind === 'stream_stop') {
       const target = actionTarget;
       const rawChatKey =
         typeof action.value.chatKey === 'string' ? action.value.chatKey.trim() : '';
+      const parsedRaw = rawChatKey ? parseChatKey(rawChatKey) : null;
       const validScopedKey =
-        rawChatKey.startsWith(`${adapter.channelId}:`) &&
-        rawChatKey.includes(`:${action.chatId}`)
+        parsedRaw &&
+        parsedRaw.channelId === adapter.channelId &&
+        parsedRaw.chatId === action.chatId &&
+        parsedRaw.chatType === target.chatType
           ? rawChatKey
           : target.chatKey;
       const active = this.dispatcher.cancelActiveTurn(validScopedKey);
       if (!active) {
         return { toast: { type: 'info', content: '当前没有正在运行的任务' } };
+      }
+      if (active.sessionId) {
+        this.interactionBridge.cancelSessionInteractions(active.sessionId, adapter, '任务已取消');
       }
       const client = this.options.runtimePool.getRunningClient(adapter.botId);
       if (client && active.sessionId) {
@@ -468,10 +549,6 @@ export class TurnCoordinator {
         return await this.options.onEvolutionCardAction(adapter, action);
       }
       return;
-    }
-
-    if (kind === 'approval' || kind === 'question') {
-      return await this.interactionBridge.handleCardAction(adapter, action, actionTarget);
     }
 
     if (kind === 'menu' || kind === 'usage' || kind === 'cron' || kind === 'quota') {
@@ -500,24 +577,68 @@ export class TurnCoordinator {
   private resolveCardActionTarget(
     adapter: ChannelAdapter,
     action: CardActionEvent,
-  ): DeliveryTarget {
-    const target: DeliveryTarget = {
-      channelId: action.channelId,
-      channelType: adapter.type,
-      chatId: action.chatId,
-      chatType: 'p2p',
-      chatKey: `${action.channelId}:p2p:${action.chatId}`,
-    };
-    // Try finding an existing session for either p2p or group with this chatId
-    const sessions = this.options.sessionStore.listSessions(adapter.botId, 50);
-    const matched = sessions.find(
-      (s) => s.channelId === action.channelId && s.chatKey.includes(`:${action.chatId}`),
-    );
-    if (matched) {
-      target.chatKey = matched.chatKey;
-      target.chatType = matched.chatKey.includes(':group:') ? 'group' : 'p2p';
+  ): DeliveryTarget | null {
+    // 1. Live active turn context (authoritative even on first turn before session row exists)
+    for (const ctx of this.activeTurnContexts.values()) {
+      if (
+        ctx.botId === adapter.botId &&
+        ctx.originChannelId === action.channelId &&
+        ctx.originChatId === action.chatId
+      ) {
+        return {
+          channelId: action.channelId,
+          channelType: adapter.type,
+          chatId: action.chatId,
+          chatType: ctx.originChatType,
+          chatKey: ctx.chatKey,
+        };
+      }
     }
-    return target;
+
+    // 2. Direct O(1) lookup for exact group or p2p session keys
+    const groupKey = `${action.channelId}:group:${action.chatId}`;
+    const groupSession = this.options.sessionStore.getSession(adapter.botId, groupKey);
+    if (groupSession) {
+      return {
+        channelId: action.channelId,
+        channelType: adapter.type,
+        chatId: action.chatId,
+        chatType: 'group',
+        chatKey: groupSession.chatKey,
+      };
+    }
+
+    const p2pKey = `${action.channelId}:p2p:${action.chatId}`;
+    const p2pSession = this.options.sessionStore.getSession(adapter.botId, p2pKey);
+    if (p2pSession) {
+      return {
+        channelId: action.channelId,
+        channelType: adapter.type,
+        chatId: action.chatId,
+        chatType: 'p2p',
+        chatKey: p2pSession.chatKey,
+      };
+    }
+
+    // 3. Fallback exact-parsed scan of stored sessions (never substring matching)
+    const sessions = this.options.sessionStore.listSessions(adapter.botId, 500);
+    const matched = sessions.find((s) => {
+      if (s.channelId !== action.channelId) return false;
+      const parsed = parseChatKey(s.chatKey);
+      return parsed !== null && parsed.channelId === action.channelId && parsed.chatId === action.chatId;
+    });
+    if (matched) {
+      const parsed = parseChatKey(matched.chatKey)!;
+      return {
+        channelId: action.channelId,
+        channelType: adapter.type,
+        chatId: action.chatId,
+        chatType: parsed.chatType,
+        chatKey: matched.chatKey,
+      };
+    }
+
+    return null;
   }
 
   private async ensureAcpSession(
@@ -821,12 +942,41 @@ export class TurnCoordinator {
     const taskId = taskRecord.taskId;
     const cancelKey = `${botId}:${taskId}`;
     let cancelledByTask = false;
+    let cancelledByStopReason = false;
     let taskFinished = false;
+    let actualModel: string | undefined = currentModel;
+    const activeHandle = this.dispatcher.getActiveTurn(target.chatKey);
+
+    this.activeTurnContexts.set(target.chatKey, {
+      botId,
+      chatKey: target.chatKey,
+      parentTaskId: taskId,
+      callChain: [botId],
+      originChannelId: adapter.channelId,
+      originChatId: target.chatId,
+      originChatType: target.chatType,
+      originUserId: message.senderId,
+      originMessageId: message.messageId,
+    });
     this.emitEvent('task_started', taskRecord);
 
-    let sessionId: string;
-    let initialConfigOptions: AcpConfigOption[];
-    let client: AcpClient;
+    const finishTaskOnce = (outcome: Parameters<typeof botStore.finishTaskRun>[1]) => {
+      if (taskFinished) return null;
+      taskFinished = true;
+      const finished = botStore.finishTaskRun(taskId, outcome);
+      if (finished) {
+        this.emitEvent('task_finished', finished);
+      }
+      return finished;
+    };
+
+    let sessionId = '';
+    let client: AcpClient | null = null;
+    let stream: ChannelStreamHandle | null = null;
+    let disposeSessionHandlers: (() => void) | null = null;
+    let onUpdate: ((evt: AcpStreamEvent) => void) | null = null;
+    let toolCallCount = 0;
+
     try {
       const ensured = await this.ensureAcpSession(botId, target, {
         modelOverride: currentModel,
@@ -841,254 +991,240 @@ export class TurnCoordinator {
         },
       });
       sessionId = ensured.sessionId;
-      initialConfigOptions = ensured.configOptions;
+      const initialConfigOptions = ensured.configOptions;
       client = await this.options.runtimePool.getClient(botId);
-    } catch (err) {
-      botStore.finishTaskRun(taskId, {
-        status: 'failed',
-        durationMs: Math.max(0, Date.now() - turnStartedAt),
-        errorMessage: err instanceof Error ? err.message : String(err),
-      });
-      this.emitEvent('task_finished', botStore.getTaskRun(taskId) ?? taskRecord);
-      throw err;
-    }
 
-    let actualModel = readLiveConfigValue(initialConfigOptions, 'model') ?? currentModel;
-    botStore.updateTaskRun(taskId, {
-      sessionId,
-      actualModel: actualModel ?? null,
-    });
-
-    const activeHandle = this.dispatcher.getActiveTurn(target.chatKey);
-    if (activeHandle) {
-      activeHandle.botId = botId;
-      activeHandle.sessionId = sessionId;
-    }
-
-    if (adapter.addReaction && message.messageId) {
-      void adapter.addReaction(message.messageId, 'THINKING').catch(() => undefined);
-    }
-
-    const stream = await adapter.openStream(target, {
-      initialText: '已连接 Antigravity，正在思考…',
-      signal: activeHandle?.abortController.signal,
-    });
-
-    const sessionCtx = {
-      botId,
-      taskId,
-      adapter,
-      target,
-      stream,
-      toolCallCount: 0,
-    };
-    this.activeSessionTargets.set(sessionId, sessionCtx);
-
-    let disposeSessionHandlers: (() => void) | null = null;
-    if (hasRegisterSessionHandlers(client)) {
-      disposeSessionHandlers = client.registerSessionHandlers(sessionId, {
-        onPermission: async (params) =>
-          await this.handlePermissionForSession(
-            botId,
-            sessionId,
-            adapter,
-            target,
-            stream,
-            params,
-            taskId,
-          ),
-        onQuestion: async (_method, params) =>
-          await this.interactionBridge.requestQuestion({
-            botId,
-            sessionId,
-            adapter,
-            target,
-            params,
-            stream,
-            attribution: { sourceBotId: botId, taskId },
-          }),
-      });
-    }
-
-    const finishTaskOnce = (outcome: Parameters<typeof botStore.finishTaskRun>[1]) => {
-      if (taskFinished) return null;
-      taskFinished = true;
-      const finished = botStore.finishTaskRun(taskId, outcome);
-      if (finished) {
-        this.emitEvent('task_finished', finished);
+      actualModel = readLiveConfigValue(initialConfigOptions, 'model') ?? currentModel;
+      if (actualModel && !triedModels.includes(actualModel)) {
+        triedModels.push(actualModel);
       }
-      return finished;
-    };
+      botStore.updateTaskRun(taskId, {
+        sessionId,
+        actualModel: actualModel ?? null,
+      });
 
-    this.activeTaskCancels.set(cancelKey, {
-      botId,
-      taskId,
-      chatKey: target.chatKey,
-      sessionId,
-      cancel: async () => {
-        cancelledByTask = true;
-        activeHandle?.abortController.abort(new Error(`Task cancelled (${taskId})`));
-        void client.cancel(sessionId).catch(() => undefined);
-        this.interactionBridge.cancelTaskInteractions(taskId, adapter, '任务已取消');
-        finishTaskOnce({
-          status: 'cancelled',
-          durationMs: Date.now() - turnStartedAt,
-          actualModel: actualModel ?? null,
-          fallbackReason: fallbackReason ?? null,
-          toolCallsCount: sessionCtx.toolCallCount,
-          errorMessage: 'Cancelled by user',
+      if (activeHandle) {
+        activeHandle.botId = botId;
+        activeHandle.sessionId = sessionId;
+      }
+
+      if (adapter.addReaction && message.messageId) {
+        void adapter.addReaction(message.messageId, 'THINKING').catch(() => undefined);
+      }
+
+      stream = await adapter.openStream(target, {
+        initialText: '已连接 Antigravity，正在思考…',
+        signal: activeHandle?.abortController.signal,
+      });
+
+      const activeStream = stream;
+      const activeClient = client;
+      const sessionCtx = {
+        botId,
+        taskId,
+        adapter,
+        target,
+        stream: activeStream,
+        toolCallCount: 0,
+      };
+      this.activeSessionTargets.set(sessionId, sessionCtx);
+
+      if (hasRegisterSessionHandlers(activeClient)) {
+        disposeSessionHandlers = activeClient.registerSessionHandlers(sessionId, {
+          onPermission: async (params) =>
+            await this.handlePermissionForSession(
+              botId,
+              sessionId,
+              adapter,
+              target,
+              activeStream,
+              params,
+              taskId,
+            ),
+          onQuestion: async (_method, params) =>
+            await this.interactionBridge.requestQuestion({
+              botId,
+              sessionId,
+              adapter,
+              target,
+              params,
+              stream: activeStream,
+              attribution: { sourceBotId: botId, taskId },
+              allowedOperatorId: message.senderId,
+            }),
         });
-      },
-    });
+      }
 
-    let fullText = '';
-    let hasOutputOrSideEffect = false;
-    const toolSummaries: string[] = [];
-    const recordedSkillsThisTurn = new Set<string>();
-    const toolStates = new Map<
-      string,
-      { title: string; kind?: string; argsText: string; outputText: string; ended: boolean }
-    >();
+      this.activeTaskCancels.set(cancelKey, {
+        botId,
+        taskId,
+        chatKey: target.chatKey,
+        sessionId,
+        cancel: async () => {
+          cancelledByTask = true;
+          activeHandle?.abortController.abort(new Error(`Task cancelled (${taskId})`));
+          void activeClient.cancel(sessionId).catch(() => undefined);
+          this.interactionBridge.cancelTaskInteractions(taskId, adapter, '任务已取消');
+          finishTaskOnce({
+            status: 'cancelled',
+            durationMs: Date.now() - turnStartedAt,
+            actualModel: actualModel ?? null,
+            fallbackReason: fallbackReason ?? null,
+            toolCallsCount: sessionCtx.toolCallCount,
+            errorMessage: 'Cancelled by user',
+          });
+        },
+      });
 
-    const onUpdate = (evt: AcpStreamEvent) => {
-      if (evt.sessionId !== sessionId) return;
-      this.options.runtimePool.touch(botId);
-      if (evt.type === 'text_delta') {
-        if (evt.text) hasOutputOrSideEffect = true;
-        fullText += evt.text;
-        void stream.setContent(fullText);
-      } else if (evt.type === 'thought_delta') {
-        void stream.pushProgress?.({ kind: 'thought', title: '思考中', detail: evt.text });
-      } else if (evt.type === 'tool_call') {
-        hasOutputOrSideEffect = true;
-        sessionCtx.toolCallCount += 1;
-        for (const skillName of detectSkillNamesFromToolEvent(
-          evt.rawInput,
-          evt.locations,
-          evt.title,
-        )) {
-          if (!recordedSkillsThisTurn.has(skillName)) {
-            recordedSkillsThisTurn.add(skillName);
-            try {
-              botStore.recordSkillUsage(skillName, sessionId);
-            } catch {
-              // ignore telemetry write failure
+      let fullText = '';
+      let hasOutputOrSideEffect = false;
+      const toolSummaries: string[] = [];
+      const recordedSkillsThisTurn = new Set<string>();
+      const toolStates = new Map<
+        string,
+        { title: string; kind?: string; argsText: string; outputText: string; ended: boolean }
+      >();
+
+      onUpdate = (evt: AcpStreamEvent) => {
+        if (evt.sessionId !== sessionId) return;
+        this.options.runtimePool.touch(botId);
+        if (evt.type === 'text_delta') {
+          if (evt.text) hasOutputOrSideEffect = true;
+          fullText += evt.text;
+          void activeStream.setContent(fullText);
+        } else if (evt.type === 'thought_delta') {
+          void activeStream.pushProgress?.({ kind: 'thought', title: '思考中', detail: evt.text });
+        } else if (evt.type === 'tool_call') {
+          hasOutputOrSideEffect = true;
+          sessionCtx.toolCallCount += 1;
+          toolCallCount = sessionCtx.toolCallCount;
+          for (const skillName of detectSkillNamesFromToolEvent(
+            evt.rawInput,
+            evt.locations,
+            evt.title,
+          )) {
+            if (!recordedSkillsThisTurn.has(skillName)) {
+              recordedSkillsThisTurn.add(skillName);
+              try {
+                botStore.recordSkillUsage(skillName, sessionId);
+              } catch {
+                // ignore telemetry write failure
+              }
             }
           }
-        }
-        const toolCallId = evt.toolCallId.trim() || `tool_${sessionCtx.toolCallCount}`;
-        const argsText = formatToolInput(evt.rawInput, evt.locations);
-        const outputText = extractToolResultText(evt.content, evt.rawOutput);
-        const isTerminal = evt.status === 'completed' || evt.status === 'failed';
+          const toolCallId = evt.toolCallId.trim() || `tool_${sessionCtx.toolCallCount}`;
+          const argsText = formatToolInput(evt.rawInput, evt.locations);
+          const outputText = extractToolResultText(evt.content, evt.rawOutput);
+          const isTerminal = evt.status === 'completed' || evt.status === 'failed';
 
-        toolStates.set(toolCallId, {
-          title: evt.title,
-          kind: evt.kind,
-          argsText,
-          outputText,
-          ended: isTerminal,
-        });
-        toolSummaries.push(`${evt.title} (${evt.status})`);
-        void stream.pushProgress?.({
-          kind: 'tool_start',
-          toolCallId,
-          title: evt.title,
-          toolKind: evt.kind,
-          detail: argsText || undefined,
-        });
-        if (isTerminal) {
-          void stream.pushProgress?.({
-            kind: 'tool_end',
+          toolStates.set(toolCallId, {
+            title: evt.title,
+            kind: evt.kind,
+            argsText,
+            outputText,
+            ended: isTerminal,
+          });
+          toolSummaries.push(`${evt.title} (${evt.status})`);
+          void activeStream.pushProgress?.({
+            kind: 'tool_start',
             toolCallId,
             title: evt.title,
             toolKind: evt.kind,
-            isError: evt.status === 'failed',
-            detail:
-              outputText ||
-              (argsText
-                ? `参数:\n${argsText}\n\n状态: ${evt.status}`
+            detail: argsText || undefined,
+          });
+          if (isTerminal) {
+            void activeStream.pushProgress?.({
+              kind: 'tool_end',
+              toolCallId,
+              title: evt.title,
+              toolKind: evt.kind,
+              isError: evt.status === 'failed',
+              detail:
+                outputText ||
+                (argsText
+                  ? `参数:\n${argsText}\n\n状态: ${evt.status}`
+                  : evt.status === 'failed'
+                    ? '执行失败'
+                    : '执行完成（无返回输出）'),
+            });
+          }
+          if (!fullText) {
+            void activeStream.setContent(`🔧 正在调用工具：\`${evt.title}\`…`, { transient: true });
+          }
+        } else if (evt.type === 'tool_call_update') {
+          const toolCallId =
+            evt.toolCallId.trim() ||
+            Array.from(toolStates.keys()).at(-1) ||
+            `tool_${Math.max(1, sessionCtx.toolCallCount)}`;
+          const nextArgs = formatToolInput(evt.rawInput, evt.locations);
+          const nextOutput = extractToolResultText(evt.content, evt.rawOutput);
+          let state = toolStates.get(toolCallId);
+
+          if (!state) {
+            hasOutputOrSideEffect = true;
+            sessionCtx.toolCallCount += 1;
+            toolCallCount = sessionCtx.toolCallCount;
+            state = {
+              title: evt.title ?? 'tool',
+              kind: evt.kind,
+              argsText: nextArgs,
+              outputText: nextOutput,
+              ended: false,
+            };
+            toolStates.set(toolCallId, state);
+            void activeStream.pushProgress?.({
+              kind: 'tool_start',
+              toolCallId,
+              title: state.title,
+              toolKind: state.kind,
+              detail: state.argsText || undefined,
+            });
+          } else {
+            if (evt.title && evt.title !== 'tool') state.title = evt.title;
+            if (evt.kind) state.kind = evt.kind;
+            if (nextArgs) state.argsText = nextArgs;
+            if (nextOutput) state.outputText = nextOutput;
+          }
+
+          if ((evt.status === 'completed' || evt.status === 'failed') && !state.ended) {
+            state.ended = true;
+            const detail =
+              state.outputText ||
+              (state.argsText
+                ? `参数:\n${state.argsText}\n\n状态: ${evt.status}`
                 : evt.status === 'failed'
                   ? '执行失败'
-                  : '执行完成（无返回输出）'),
-          });
+                  : '执行完成（无返回输出）');
+            void activeStream.pushProgress?.({
+              kind: 'tool_end',
+              toolCallId,
+              title: state.title,
+              toolKind: state.kind,
+              isError: evt.status === 'failed',
+              detail,
+            });
+          }
+        } else if (evt.type === 'config_options_update') {
+          this.commandRouter.cacheConfigOptions(target.chatKey, evt.configOptions);
+          const liveModel = readLiveConfigValue(evt.configOptions, 'model');
+          if (liveModel) actualModel = liveModel;
+          const currentSession = this.options.sessionStore.getSession(botId, target.chatKey);
+          if (currentSession) {
+            this.options.sessionStore.saveSession(botId, {
+              chatKey: target.chatKey,
+              channelId: target.channelId,
+              agySessionId: currentSession.agySessionId,
+              model: fallbackUsed ? currentSession.model : (liveModel ?? currentSession.model),
+              effort:
+                readLiveConfigValue(evt.configOptions, 'thought_level') ?? currentSession.effort,
+              mode: readLiveConfigValue(evt.configOptions, 'mode') ?? currentSession.mode,
+            });
+          }
         }
-        if (!fullText) {
-          void stream.setContent(`🔧 正在调用工具：\`${evt.title}\`…`, { transient: true });
-        }
-      } else if (evt.type === 'tool_call_update') {
-        const toolCallId =
-          evt.toolCallId.trim() ||
-          Array.from(toolStates.keys()).at(-1) ||
-          `tool_${Math.max(1, sessionCtx.toolCallCount)}`;
-        const nextArgs = formatToolInput(evt.rawInput, evt.locations);
-        const nextOutput = extractToolResultText(evt.content, evt.rawOutput);
-        let state = toolStates.get(toolCallId);
+      };
 
-        if (!state) {
-          hasOutputOrSideEffect = true;
-          sessionCtx.toolCallCount += 1;
-          state = {
-            title: evt.title ?? 'tool',
-            kind: evt.kind,
-            argsText: nextArgs,
-            outputText: nextOutput,
-            ended: false,
-          };
-          toolStates.set(toolCallId, state);
-          void stream.pushProgress?.({
-            kind: 'tool_start',
-            toolCallId,
-            title: state.title,
-            toolKind: state.kind,
-            detail: state.argsText || undefined,
-          });
-        } else {
-          if (evt.title && evt.title !== 'tool') state.title = evt.title;
-          if (evt.kind) state.kind = evt.kind;
-          if (nextArgs) state.argsText = nextArgs;
-          if (nextOutput) state.outputText = nextOutput;
-        }
+      activeClient.on('session_update', onUpdate);
 
-        if ((evt.status === 'completed' || evt.status === 'failed') && !state.ended) {
-          state.ended = true;
-          const detail =
-            state.outputText ||
-            (state.argsText
-              ? `参数:\n${state.argsText}\n\n状态: ${evt.status}`
-              : evt.status === 'failed'
-                ? '执行失败'
-                : '执行完成（无返回输出）');
-          void stream.pushProgress?.({
-            kind: 'tool_end',
-            toolCallId,
-            title: state.title,
-            toolKind: state.kind,
-            isError: evt.status === 'failed',
-            detail,
-          });
-        }
-      } else if (evt.type === 'config_options_update') {
-        this.commandRouter.cacheConfigOptions(target.chatKey, evt.configOptions);
-        const liveModel = readLiveConfigValue(evt.configOptions, 'model');
-        if (liveModel) actualModel = liveModel;
-        const currentSession = this.options.sessionStore.getSession(botId, target.chatKey);
-        if (currentSession) {
-          this.options.sessionStore.saveSession(botId, {
-            chatKey: target.chatKey,
-            channelId: target.channelId,
-            agySessionId: currentSession.agySessionId,
-            model: fallbackUsed ? currentSession.model : (liveModel ?? currentSession.model),
-            effort:
-              readLiveConfigValue(evt.configOptions, 'thought_level') ?? currentSession.effort,
-            mode: readLiveConfigValue(evt.configOptions, 'mode') ?? currentSession.mode,
-          });
-        }
-      }
-    };
-
-    client.on('session_update', onUpdate);
-
-    try {
       ensureIsolatedDirPermissions(getBotPaths(botId, this.options.customHome).geminiIsolatedDir);
       const broadcastCtx = message.quote?.messageId
         ? botStore.getBroadcastMessage(message.quote.messageId)
@@ -1100,9 +1236,10 @@ export class TurnCoordinator {
       }
       const contentBlocks = buildInboundPromptBlocks(message, broadcastCtx, recalledContext);
 
+      let promptResult: { stopReason?: string } | undefined;
       while (true) {
         try {
-          await client.prompt(sessionId, contentBlocks);
+          promptResult = await activeClient.prompt(sessionId, contentBlocks);
           break;
         } catch (promptErr) {
           const isCancelled = cancelledByTask || Boolean(activeHandle?.abortController.signal.aborted);
@@ -1110,19 +1247,26 @@ export class TurnCoordinator {
             const next = this.options.modelRouter.selectNextFallback(botCfg, triedModels, promptErr);
             if (next) {
               const fromModel = currentModel;
-              currentModel = next.nextModel;
-              if (!triedModels.includes(currentModel)) triedModels.push(currentModel);
+              const nextModel = next.nextModel;
+              if (!triedModels.includes(nextModel)) triedModels.push(nextModel);
+
+              let nextOpts = this.commandRouter.getCachedConfigOptions(target.chatKey);
+              try {
+                const res = await activeClient.setConfigOption(sessionId, 'model', nextModel);
+                if (res?.configOptions) nextOpts = res.configOptions;
+              } catch {
+                throw promptErr;
+              }
+              const liveAfterSwitch = readLiveConfigValue(nextOpts, 'model');
+              if (liveAfterSwitch && liveAfterSwitch !== nextModel) {
+                throw promptErr;
+              }
+
+              currentModel = nextModel;
               fallbackUsed = true;
               fallbackReason = next.reason;
-
-              const updatedOpts = await applySessionRuntimeConfig(
-                client,
-                sessionId,
-                this.commandRouter.getCachedConfigOptions(target.chatKey),
-                { model: currentModel },
-              );
-              this.commandRouter.cacheConfigOptions(target.chatKey, updatedOpts);
-              actualModel = readLiveConfigValue(updatedOpts, 'model') ?? currentModel;
+              this.commandRouter.cacheConfigOptions(target.chatKey, nextOpts);
+              actualModel = liveAfterSwitch ?? currentModel;
 
               botStore.updateTaskRun(taskId, {
                 actualModel: actualModel ?? null,
@@ -1136,7 +1280,7 @@ export class TurnCoordinator {
                 toModel: actualModel ?? currentModel,
                 reason: fallbackReason,
               });
-              void stream.setContent(
+              void activeStream.setContent(
                 `🔄 主模型暂不可用，正在切换至备用模型 \`${actualModel ?? currentModel}\`…`,
                 { transient: true },
               );
@@ -1147,11 +1291,33 @@ export class TurnCoordinator {
         }
       }
 
+      if (
+        cancelledByTask ||
+        Boolean(activeHandle?.abortController.signal.aborted) ||
+        promptResult?.stopReason === 'cancelled'
+      ) {
+        cancelledByStopReason = promptResult?.stopReason === 'cancelled';
+        throw new Error('Cancelled by user');
+      }
+
       // If user sent /steer notes during execution, run follow-up prompt in same turn loop
       while (steerNotes.length > 0) {
+        if (cancelledByTask || Boolean(activeHandle?.abortController.signal.aborted)) {
+          throw new Error('Cancelled by user');
+        }
         const extra = steerNotes.splice(0).join('\n');
         fullText += '\n\n---\n\n';
-        await client.prompt(sessionId, [{ type: 'text', text: `[用户补充引导指令]\n${extra}` }]);
+        const steerResult = await activeClient.prompt(sessionId, [
+          { type: 'text', text: `[用户补充引导指令]\n${extra}` },
+        ]);
+        if (
+          cancelledByTask ||
+          Boolean(activeHandle?.abortController.signal.aborted) ||
+          steerResult?.stopReason === 'cancelled'
+        ) {
+          cancelledByStopReason = steerResult?.stopReason === 'cancelled';
+          throw new Error('Cancelled by user');
+        }
       }
 
       let finalResponse = fullText.trim() || '（本轮执行完成，无文本输出）';
@@ -1168,7 +1334,7 @@ export class TurnCoordinator {
         finalResponse = `${finalResponse}\n\n_↳ 已从 ${fromLabel} 自动切换至 \`${effectiveModel}\`${reasonSuffix}_`;
       }
       const durationMs = Date.now() - turnStartedAt;
-      await stream.finish(finalResponse, {
+      await activeStream.finish(finalResponse, {
         durationMs,
         toolCallCount: sessionCtx.toolCallCount,
         model: effectiveModel,
@@ -1213,7 +1379,7 @@ export class TurnCoordinator {
           await adapter.sendText(
             target,
             `⚠️ 文件发送失败（\`${artifact.fileName}\`）：${err instanceof Error ? err.message : String(err)}`,
-          );
+          ).catch(() => undefined);
         }
       }
 
@@ -1228,35 +1394,47 @@ export class TurnCoordinator {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const isCancelled = cancelledByTask || Boolean(activeHandle?.abortController.signal.aborted);
-      if (!cancelledByTask) {
+      const isCancelled =
+        cancelledByTask ||
+        cancelledByStopReason ||
+        Boolean(activeHandle?.abortController.signal.aborted);
+      if (!cancelledByTask && client && sessionId) {
         void client.cancel(sessionId).catch(() => undefined);
       }
       finishTaskOnce({
         status: isCancelled ? 'cancelled' : 'failed',
-        durationMs: Date.now() - turnStartedAt,
+        durationMs: Math.max(0, Date.now() - turnStartedAt),
         actualModel: actualModel ?? null,
         fallbackReason: fallbackReason ?? null,
-        toolCallsCount: sessionCtx.toolCallCount,
+        toolCallsCount: toolCallCount,
         errorMessage: isCancelled ? 'Cancelled by user' : msg,
       });
       if (!isCancelled && adapter.addReaction && message.messageId) {
         void adapter.addReaction(message.messageId, 'CrossMark').catch(() => undefined);
       }
-      await stream.abort(isCancelled ? '任务已取消' : msg);
+      if (stream) {
+        await stream.abort(isCancelled ? '任务已取消' : msg).catch(() => undefined);
+      }
       if (!isCancelled) {
-        await adapter.sendText(target, `❌ 执行出错：${msg}`);
+        await adapter.sendText(target, `❌ 执行出错：${msg}`).catch(() => undefined);
       }
     } finally {
+      if (this.activeTurnContexts.get(target.chatKey)?.parentTaskId === taskId) {
+        this.activeTurnContexts.delete(target.chatKey);
+      }
       this.activeTaskCancels.delete(cancelKey);
-      this.interactionBridge.cancelSessionInteractions(sessionId, adapter, '任务已结束或超时');
+      if (sessionId) {
+        this.interactionBridge.cancelSessionInteractions(sessionId, adapter, '任务已结束或超时');
+        this.activeSessionTargets.delete(sessionId);
+      }
       if (disposeSessionHandlers) {
         disposeSessionHandlers();
         disposeSessionHandlers = null;
       }
       ensureIsolatedDirPermissions(getBotPaths(botId, this.options.customHome).geminiIsolatedDir);
-      client.off('session_update', onUpdate);
-      this.activeSessionTargets.delete(sessionId);
+      if (client && onUpdate) {
+        client.off('session_update', onUpdate);
+      }
       if (adapter.removeReaction && message.messageId) {
         void adapter.removeReaction(message.messageId, 'THINKING').catch(() => undefined);
       }
@@ -1298,6 +1476,12 @@ export class TurnCoordinator {
       forceNew: true,
       title: existing.title ? `${existing.title} (压缩续接)` : '压缩续接会话',
       extraPromptSection: `# Compacted Context Handoff\n${summary.trim()}`,
+      delegationContext: {
+        callChain: [botId],
+        originChannelId: target.channelId,
+        originChatId: target.chatId,
+        originChatType: target.chatType,
+      },
     });
 
     await adapter?.sendStatusCard(

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { getBotPaths } from '../config/paths.js';
-import type { BotConfig, BotDelegationConfig } from '../config/schema.js';
+import { BotIdSchema, type BotConfig, type BotDelegationConfig } from '../config/schema.js';
 import { validateArtifactPath } from '../mcp/hermes-mcp-server.js';
 import type { TaskRunRecord } from '../memory/task-ledger-store.js';
 import type { AcpClient, PermissionHandler, QuestionHandler } from '../runtime/acp-client.js';
@@ -215,6 +215,7 @@ export class DelegationCoordinator {
   private readonly active = new Map<string, ActiveDelegationEntry>();
   private readonly activeOutgoing = new Map<string, number>();
   private readonly activeIncoming = new Map<string, number>();
+  private readonly activeSessions = new Set<string>();
 
   constructor(private readonly options: DelegationCoordinatorOptions) {}
 
@@ -240,18 +241,46 @@ export class DelegationCoordinator {
     return new BotRegistry(this.options.customHome);
   }
 
-  private resolveOrigin(request: DelegationRequest): {
+  private requireValidBotId(raw: string | undefined, label: string): string {
+    const trimmed = raw?.trim() ?? '';
+    const parsed = BotIdSchema.safeParse(trimmed);
+    if (!parsed.success) {
+      throw new DelegationPolicyError(`Invalid ${label}: "${trimmed}"`, 400, 'invalid_bot_id');
+    }
+    return parsed.data;
+  }
+
+  private requireRegisteredBot(raw: string | undefined, label: string): BotConfig {
+    const botId = this.requireValidBotId(raw, label);
+    const registry = this.getRegistry();
+    if (!registry.hasBot(botId)) {
+      throw new DelegationPolicyError(`Bot "${botId}" not found`, 404, 'bot_not_found');
+    }
+    return registry.getBot(botId);
+  }
+
+  private resolveOrigin(
+    request: DelegationRequest,
+    effectiveChain: string[],
+  ): {
     adapter: ChannelAdapter | null;
     target: DeliveryTarget | null;
+    authorized: boolean;
   } {
     if (!request.originChannelId || !request.originChatId) {
-      return { adapter: null, target: null };
+      return { adapter: null, target: null, authorized: false };
+    }
+    if (request.originChatType !== 'p2p' && request.originChatType !== 'group') {
+      return { adapter: null, target: null, authorized: false };
     }
     const adapter = this.options.channelManager.get(request.originChannelId);
     if (!adapter) {
-      return { adapter: null, target: null };
+      return { adapter: null, target: null, authorized: false };
     }
-    const chatType = request.originChatType ?? 'p2p';
+    if (!effectiveChain.includes(adapter.botId)) {
+      return { adapter: null, target: null, authorized: false };
+    }
+    const chatType = request.originChatType;
     const target: DeliveryTarget = {
       channelId: request.originChannelId,
       channelType: adapter.type,
@@ -262,7 +291,8 @@ export class DelegationCoordinator {
         request.sourceChatKey?.trim() ||
         `${request.originChannelId}:${chatType}:${request.originChatId}`,
     };
-    return { adapter, target };
+    const authorized = this.verifyOriginOperatorAccess(adapter, target, request.originUserId);
+    return { adapter, target, authorized };
   }
 
   private verifyOriginOperatorAccess(
@@ -351,10 +381,10 @@ You are handling a delegated task inside an isolated bot runtime.
       throw new DelegationPolicyError('Gateway is draining', 503, 'draining');
     }
 
-    const sourceBotId = request.sourceBotId?.trim();
-    const targetBotId = request.targetBotId?.trim();
+    const sourceBotId = this.requireValidBotId(request.sourceBotId, 'sourceBotId');
+    const targetBotId = this.requireValidBotId(request.targetBotId, 'targetBotId');
     const task = request.task?.trim();
-    if (!sourceBotId || !targetBotId || !task) {
+    if (!task) {
       throw new DelegationPolicyError(
         'sourceBotId, targetBotId, and task are required',
         400,
@@ -363,18 +393,14 @@ You are handling a delegated task inside an isolated bot runtime.
     }
 
     const registry = this.getRegistry();
-    let sourceBot: BotConfig;
-    let targetBot: BotConfig;
-    try {
-      sourceBot = registry.getBot(sourceBotId);
-    } catch {
+    if (!registry.hasBot(sourceBotId)) {
       throw new DelegationPolicyError(`Source bot "${sourceBotId}" not found`, 404, 'bot_not_found');
     }
-    try {
-      targetBot = registry.getBot(targetBotId);
-    } catch {
+    if (!registry.hasBot(targetBotId)) {
       throw new DelegationPolicyError(`Target bot "${targetBotId}" not found`, 404, 'bot_not_found');
     }
+    const sourceBot = registry.getBot(sourceBotId);
+    const targetBot = registry.getBot(targetBotId);
 
     // Fail-closed allowlist guard
     if (!sourceBot.delegation.enabled) {
@@ -392,7 +418,7 @@ You are handling a delegated task inside an isolated bot runtime.
       );
     }
 
-    // Cycle & depth guard
+    // Cycle & depth guard (enforce minimum maxDepth across entire chain using hop-count semantics)
     const effectiveChain = request.callChain?.length
       ? request.callChain.map((id) => id.trim()).filter(Boolean)
       : [sourceBotId];
@@ -406,9 +432,20 @@ You are handling a delegated task inside an isolated bot runtime.
         'cycle_detected',
       );
     }
-    if (effectiveChain.length >= sourceBot.delegation.maxDepth) {
+    let minMaxDepth = sourceBot.delegation.maxDepth;
+    for (const chainBotId of effectiveChain) {
+      if (chainBotId === sourceBotId) continue;
+      try {
+        if (registry.hasBot(chainBotId)) {
+          minMaxDepth = Math.min(minMaxDepth, registry.getBot(chainBotId).delegation.maxDepth);
+        }
+      } catch {
+        // Ignore invalid/missing bot IDs in chain
+      }
+    }
+    if (effectiveChain.length > minMaxDepth) {
       throw new DelegationPolicyError(
-        `Delegation maxDepth (${sourceBot.delegation.maxDepth}) exceeded for chain ${effectiveChain.join(' -> ')}`,
+        `Delegation maxDepth (${minMaxDepth}) exceeded for chain ${effectiveChain.join(' -> ')}`,
         409,
         'max_depth_exceeded',
       );
@@ -424,49 +461,100 @@ You are handling a delegated task inside an isolated bot runtime.
           : sourceBot.delegation.defaultSyncTimeoutSec;
     const timeoutMs = Math.max(1, Math.round(timeoutSec * 1000));
 
-    // Reserve concurrency counters atomically before any async work
+    // Reserve concurrency counters atomically before any async work, with leak-proof cleanup
     const releaseConcurrency = this.acquireConcurrency(sourceBot, targetBot);
     const taskId = `del_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const startedAt = Date.now();
-    const { adapter: originAdapter, target: originTarget } = this.resolveOrigin(request);
+    const {
+      adapter: originAdapter,
+      target: originTarget,
+      authorized: originAuthorized,
+    } = this.resolveOrigin(request, effectiveChain);
 
-    const sourceStore = this.options.sessionStore.getStore(sourceBotId);
-    const requestedSessionHint =
-      request.sessionId?.trim() ||
-      (request.continueLatest && request.sourceChatKey
-        ? sourceStore.getDelegationSession(request.sourceChatKey, targetBotId)?.acpSessionId
-        : undefined);
-
-    const abortController = new AbortController();
-    const entry: ActiveDelegationEntry = {
-      taskId,
-      sourceBotId,
-      targetBotId,
-      mode,
-      startedAt,
-      callChain,
-      abortController,
-      cancelled: false,
-      cancelEventEmitted: false,
-      client: null,
-      sessionId: requestedSessionHint,
-      originAdapter,
+    let lockedSessionKey: string | null = null;
+    const releaseSessionLock = () => {
+      if (lockedSessionKey) {
+        this.activeSessions.delete(lockedSessionKey);
+        lockedSessionKey = null;
+      }
     };
-    this.active.set(taskId, entry);
 
-    sourceStore.createTaskRun({
-      taskId,
-      kind: 'delegation',
-      status: 'running',
-      title: `委派 → ${targetBot.name} (${targetBotId})`,
-      sourceChannelId: request.originChannelId ?? null,
-      sourceChatId: request.originChatId ?? null,
-      parentTaskId: request.parentTaskId ?? null,
-      targetBotId,
-      sessionId: requestedSessionHint ?? null,
-      summary: summarizeText(task, 200),
-      startedAt,
-    });
+    let requestedSessionHint: string | undefined;
+    let entry: ActiveDelegationEntry;
+    try {
+      const sourceStore = this.options.sessionStore.getStore(sourceBotId);
+      const explicitSessionId = request.sessionId?.trim();
+      if (explicitSessionId) {
+        const ownedInDelegations = sourceStore
+          .listDelegationSessions(1000)
+          .some((s) => s.targetBotId === targetBotId && s.acpSessionId === explicitSessionId);
+        const ownedInTasks = sourceStore
+          .listTaskRuns({ kind: 'delegation', limit: 1000 })
+          .some((t) => t.targetBotId === targetBotId && t.sessionId === explicitSessionId);
+        if (!ownedInDelegations && !ownedInTasks) {
+          throw new DelegationPolicyError(
+            `Delegation session "${explicitSessionId}" is not owned by "${sourceBotId}" for target "${targetBotId}"`,
+            403,
+            'session_not_owned',
+          );
+        }
+      }
+
+      requestedSessionHint =
+        explicitSessionId ||
+        (request.continueLatest && request.sourceChatKey
+          ? sourceStore.getDelegationSession(request.sourceChatKey, targetBotId)?.acpSessionId
+          : undefined);
+
+      if (requestedSessionHint) {
+        const candidateKey = `${targetBotId}:${requestedSessionHint}`;
+        if (this.activeSessions.has(candidateKey)) {
+          throw new DelegationPolicyError(
+            `Target session "${requestedSessionHint}" on "${targetBotId}" is currently busy`,
+            409,
+            'session_busy',
+          );
+        }
+        this.activeSessions.add(candidateKey);
+        lockedSessionKey = candidateKey;
+      }
+
+      const abortController = new AbortController();
+      entry = {
+        taskId,
+        sourceBotId,
+        targetBotId,
+        mode,
+        startedAt,
+        callChain,
+        abortController,
+        cancelled: false,
+        cancelEventEmitted: false,
+        client: null,
+        sessionId: requestedSessionHint,
+        originAdapter: originAuthorized ? originAdapter : null,
+      };
+      this.active.set(taskId, entry);
+
+      sourceStore.createTaskRun({
+        taskId,
+        kind: 'delegation',
+        status: 'running',
+        title: `委派 → ${targetBot.name} (${targetBotId})`,
+        sourceChannelId: originAuthorized ? (request.originChannelId ?? null) : null,
+        sourceChatId: originAuthorized ? (request.originChatId ?? null) : null,
+        parentTaskId: request.parentTaskId ?? null,
+        targetBotId,
+        sessionId: requestedSessionHint ?? null,
+        summary: summarizeText(task, 200),
+        startedAt,
+      });
+    } catch (setupErr) {
+      this.active.delete(taskId);
+      releaseSessionLock();
+      releaseConcurrency();
+      throw setupErr;
+    }
 
     this.emit('delegation_started', {
       taskId,
@@ -477,6 +565,7 @@ You are handling a delegated task inside an isolated bot runtime.
       startedAt,
     });
 
+    const sourceStore = this.options.sessionStore.getStore(sourceBotId);
     const execute = async (): Promise<DelegationResult> => {
       const runCore = () =>
         this.runDelegationExecution({
@@ -488,6 +577,23 @@ You are handling a delegated task inside an isolated bot runtime.
           timeoutMs,
           originAdapter,
           originTarget,
+          originAuthorized,
+          acquireSessionLock: (sessionId: string) => {
+            const nextKey = `${targetBotId}:${sessionId}`;
+            if (lockedSessionKey === nextKey) return;
+            if (this.activeSessions.has(nextKey)) {
+              throw new DelegationPolicyError(
+                `Target session "${sessionId}" on "${targetBotId}" is currently busy`,
+                409,
+                'session_busy',
+              );
+            }
+            if (lockedSessionKey) {
+              this.activeSessions.delete(lockedSessionKey);
+            }
+            this.activeSessions.add(nextKey);
+            lockedSessionKey = nextKey;
+          },
         });
 
       try {
@@ -536,6 +642,7 @@ You are handling a delegated task inside an isolated bot runtime.
         return failResult;
       } finally {
         this.active.delete(taskId);
+        releaseSessionLock();
         releaseConcurrency();
       }
     };
@@ -543,7 +650,14 @@ You are handling a delegated task inside an isolated bot runtime.
     if (mode === 'async') {
       void execute()
         .then(async (result) => {
-          await this.handleAsyncCompletion(request, targetBot, originAdapter, originTarget, result);
+          await this.handleAsyncCompletion(
+            request,
+            targetBot,
+            originAdapter,
+            originTarget,
+            originAuthorized,
+            result,
+          );
         })
         .catch((err) => {
           this.log(
@@ -570,9 +684,21 @@ You are handling a delegated task inside an isolated bot runtime.
     timeoutMs: number;
     originAdapter: ChannelAdapter | null;
     originTarget: DeliveryTarget | null;
+    originAuthorized: boolean;
+    acquireSessionLock: (sessionId: string) => void;
   }): Promise<DelegationResult> {
-    const { entry, request, sourceBot, targetBot, mode, timeoutMs, originAdapter, originTarget } =
-      ctx;
+    const {
+      entry,
+      request,
+      sourceBot,
+      targetBot,
+      mode,
+      timeoutMs,
+      originAdapter,
+      originTarget,
+      originAuthorized,
+      acquireSessionLock,
+    } = ctx;
     const { taskId, startedAt, callChain, abortController } = entry;
     const sourceStore = this.options.sessionStore.getStore(sourceBot.id);
     const targetStore = this.options.sessionStore.getStore(targetBot.id);
@@ -663,7 +789,7 @@ You are handling a delegated task inside an isolated bot runtime.
         this.options.interactionBridge &&
           originAdapter &&
           originTarget &&
-          this.verifyOriginOperatorAccess(originAdapter, originTarget, request.originUserId),
+          originAuthorized,
       );
 
       let attempt = 0;
@@ -700,6 +826,12 @@ You are handling a delegated task inside an isolated bot runtime.
             } else {
               toolCallsCount += 1;
             }
+          } else if (evt.type === 'tool_call_update') {
+            hasOutputOrSideEffect = true;
+            if (evt.toolCallId && !seenToolCallIds.has(evt.toolCallId)) {
+              seenToolCallIds.add(evt.toolCallId);
+              toolCallsCount += 1;
+            }
           }
         };
 
@@ -721,6 +853,7 @@ You are handling a delegated task inside an isolated bot runtime.
             allowReuse: attempt === 1,
           });
           sessionId = session.sessionId;
+          acquireSessionLock(sessionId);
           lastSessionId = sessionId;
           entry.sessionId = sessionId;
 
@@ -760,6 +893,7 @@ You are handling a delegated task inside an isolated bot runtime.
                 target: originTarget,
                 params,
                 attribution,
+                allowedOperatorId: request.originUserId?.trim() || undefined,
               });
             }
             return rejectPermissionOutcome(params);
@@ -777,6 +911,7 @@ You are handling a delegated task inside an isolated bot runtime.
                 target: originTarget,
                 params,
                 attribution,
+                allowedOperatorId: request.originUserId?.trim() || undefined,
               });
             }
             return { action: 'cancel' };
@@ -850,8 +985,8 @@ You are handling a delegated task inside an isolated bot runtime.
             targetBot,
             targetStore,
             delegationChatKey,
-            originAdapter,
-            originTarget,
+            originAdapter: originAuthorized ? originAdapter : null,
+            originTarget: originAuthorized ? originTarget : null,
           });
 
           const durationMs = Math.max(0, Date.now() - startedAt);
@@ -1168,9 +1303,10 @@ You are handling a delegated task inside an isolated bot runtime.
     targetBot: BotConfig,
     originAdapter: ChannelAdapter | null,
     originTarget: DeliveryTarget | null,
+    originAuthorized: boolean,
     result: DelegationResult,
   ): Promise<void> {
-    if (originAdapter && originTarget) {
+    if (originAuthorized && originAdapter && originTarget) {
       const icon =
         result.status === 'succeeded' ? '✅' : result.status === 'cancelled' ? '🛑' : '❌';
       const statusLabel =
@@ -1220,11 +1356,11 @@ You are handling a delegated task inside an isolated bot runtime.
   // ── Management APIs ──────────────────────────────────────────────────────
 
   listAllowedTargets(sourceBotId: string): DelegationTargetSummary[] {
-    const registry = this.getRegistry();
-    const sourceBot = registry.getBot(sourceBotId);
+    const sourceBot = this.requireRegisteredBot(sourceBotId, 'sourceBotId');
     if (!sourceBot.delegation.enabled || sourceBot.delegation.allowedTargets.length === 0) {
       return [];
     }
+    const registry = this.getRegistry();
     const statusMap = new Map(
       this.options.runtimePool.getPoolStatus().map((entry) => [entry.botId, entry]),
     );
@@ -1248,12 +1384,14 @@ You are handling a delegated task inside an isolated bot runtime.
   }
 
   getTaskStatus(sourceBotId: string, taskId: string): TaskRunRecord | null {
-    return this.options.sessionStore.getStore(sourceBotId).getTaskRun(taskId);
+    const bot = this.requireRegisteredBot(sourceBotId, 'sourceBotId');
+    return this.options.sessionStore.getStore(bot.id).getTaskRun(taskId);
   }
 
   async cancelTask(botId: string, taskId: string): Promise<boolean> {
+    const validBotId = this.requireValidBotId(botId, 'botId');
     const entry = this.active.get(taskId);
-    if (entry && (entry.sourceBotId === botId || entry.targetBotId === botId)) {
+    if (entry && (entry.sourceBotId === validBotId || entry.targetBotId === validBotId)) {
       entry.cancelled = true;
       entry.abortController.abort(createAbortError('Delegation cancelled by request'));
       if (entry.client && entry.sessionId) {
@@ -1281,7 +1419,10 @@ You are handling a delegated task inside an isolated bot runtime.
       return true;
     }
 
-    const store = this.options.sessionStore.getStore(botId);
+    if (!this.getRegistry().hasBot(validBotId)) {
+      return false;
+    }
+    const store = this.options.sessionStore.getStore(validBotId);
     const existing = store.getTaskRun(taskId);
     if (
       !existing ||
@@ -1338,7 +1479,7 @@ You are handling a delegated task inside an isolated bot runtime.
       return {
         interactionId: p.requestId,
         kind: p.kind,
-        botId: p.botId,
+        botId: p.attribution?.sourceBotId ?? p.botId,
         delegatedByBotId: p.attribution?.delegatedByBotId,
         taskId: p.attribution?.taskId,
         title,

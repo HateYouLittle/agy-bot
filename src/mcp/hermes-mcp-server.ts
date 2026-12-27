@@ -1,4 +1,6 @@
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -182,22 +184,145 @@ function formatToolJson(payload: unknown, isError = false) {
   };
 }
 
+function trimEnvVar(name: string): string | undefined {
+  const value = process.env[name]?.trim();
+  return value ? value : undefined;
+}
+
+/**
+ * Issues a Control Plane HTTP/HTTPS request using node:http/node:https directly so long sync
+ * delegations (timeoutSec >= 300) are not aborted by undici fetch's 300s headersTimeout.
+ */
+export async function callControlPlaneJsonLong(
+  method: 'GET' | 'POST',
+  path: string,
+  body?: Record<string, unknown>,
+  timeoutMs?: number,
+): Promise<
+  | { ok: true; status: number; data: unknown }
+  | { ok: false; status: number; error: string }
+> {
+  const cfg = getControlPlaneConfig();
+  if (!cfg) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Control plane unavailable: AGY_BOT_CONTROL_URL or AGY_BOT_CONTROL_TOKEN is not set',
+    };
+  }
+  const url = new URL(`${cfg.baseUrl}${path}`);
+  const payload = body !== undefined ? JSON.stringify(body) : undefined;
+  const requester = url.protocol === 'https:' ? httpsRequest : httpRequest;
+
+  return await new Promise((resolvePromise) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (
+      result:
+        | { ok: true; status: number; data: unknown }
+        | { ok: false; status: number; error: string },
+    ) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolvePromise(result);
+    };
+
+    const req = requester(
+      url,
+      {
+        method,
+        headers: {
+          authorization: `Bearer ${cfg.token}`,
+          ...(payload !== undefined
+            ? {
+                'content-type': 'application/json',
+                'content-length': Buffer.byteLength(payload),
+              }
+            : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+        });
+        res.on('error', (err) => {
+          finish({
+            ok: false,
+            status: 503,
+            error: `Control plane request failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        });
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const status = res.statusCode ?? 0;
+          let parsed: unknown = null;
+          if (text) {
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              parsed = { raw: text };
+            }
+          }
+          if (status < 200 || status >= 300) {
+            const errMsg =
+              parsed &&
+              typeof parsed === 'object' &&
+              'error' in parsed &&
+              typeof (parsed as { error?: unknown }).error === 'string'
+                ? (parsed as { error: string }).error
+                : `Control plane returned HTTP ${status}`;
+            finish({ ok: false, status, error: errMsg });
+            return;
+          }
+          finish({ ok: true, status, data: parsed });
+        });
+      },
+    );
+
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        req.destroy(new Error(`Control plane request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+    }
+
+    req.on('error', (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTimeout = /timed out/i.test(msg);
+      finish({
+        ok: false,
+        status: isTimeout ? 504 : 503,
+        error: `Control plane request failed: ${msg}`,
+      });
+    });
+
+    if (payload !== undefined) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
+
 function registerDelegationTools(
   server: McpServer,
   botId: string,
-  bot: BotConfig,
+  _initialBot: BotConfig,
   customHome?: string,
 ): void {
-  const allowedTargets = bot.delegation.allowedTargets;
-
   server.tool(
     'bot_list',
     'List target bots that this bot is explicitly allowed to delegate tasks to, including their runtime status.',
     {},
     async () => {
       if (!getControlPlaneConfig()) {
+        const latestBot = loadBotConfigSafe(botId, customHome);
+        const latestTargets = latestBot?.delegation?.enabled
+          ? latestBot.delegation.allowedTargets
+          : [];
         const registry = new BotRegistry(customHome);
-        const targets = allowedTargets.map((targetId) => {
+        const targets = latestTargets.map((targetId) => {
           try {
             const target = registry.getBot(targetId);
             return {
@@ -243,7 +368,11 @@ function registerDelegationTools(
       timeoutSec: z.number().int().min(1).max(86400).optional(),
     },
     async ({ targetBotId, task, mode, sessionId, continueLatest, timeoutSec }) => {
-      if (!allowedTargets.includes(targetBotId)) {
+      const latestBot = loadBotConfigSafe(botId, customHome);
+      const latestAllowedTargets = latestBot?.delegation?.enabled
+        ? latestBot.delegation.allowedTargets
+        : [];
+      if (!latestAllowedTargets.includes(targetBotId)) {
         return formatToolJson(
           {
             ok: false,
@@ -254,7 +383,7 @@ function registerDelegationTools(
       }
 
       const callChain = parseCallChainEnv(process.env.AGY_BOT_CALL_CHAIN);
-      const originChatTypeRaw = process.env.AGY_BOT_ORIGIN_CHAT_TYPE;
+      const originChatTypeRaw = trimEnvVar('AGY_BOT_ORIGIN_CHAT_TYPE');
       const originChatType =
         originChatTypeRaw === 'p2p' || originChatTypeRaw === 'group'
           ? originChatTypeRaw
@@ -270,26 +399,32 @@ function registerDelegationTools(
       if (continueLatest !== undefined) payload.continueLatest = continueLatest;
       if (timeoutSec !== undefined) payload.timeoutSec = timeoutSec;
       if (callChain.length > 0) payload.callChain = callChain;
-      if (process.env.AGY_BOT_PARENT_TASK_ID) {
-        payload.parentTaskId = process.env.AGY_BOT_PARENT_TASK_ID;
-      }
-      if (process.env.AGY_BOT_CHAT_KEY) {
-        payload.sourceChatKey = process.env.AGY_BOT_CHAT_KEY;
-      }
-      if (process.env.AGY_BOT_ORIGIN_CHANNEL_ID) {
-        payload.originChannelId = process.env.AGY_BOT_ORIGIN_CHANNEL_ID;
-      }
-      if (process.env.AGY_BOT_ORIGIN_CHAT_ID) {
-        payload.originChatId = process.env.AGY_BOT_ORIGIN_CHAT_ID;
-      }
-      if (originChatType) {
-        payload.originChatType = originChatType;
-      }
-      if (process.env.AGY_BOT_ORIGIN_USER_ID) {
-        payload.originUserId = process.env.AGY_BOT_ORIGIN_USER_ID;
-      }
+      const parentTaskId = trimEnvVar('AGY_BOT_PARENT_TASK_ID');
+      if (parentTaskId) payload.parentTaskId = parentTaskId;
+      const sourceChatKey = trimEnvVar('AGY_BOT_CHAT_KEY');
+      if (sourceChatKey) payload.sourceChatKey = sourceChatKey;
+      const originChannelId = trimEnvVar('AGY_BOT_ORIGIN_CHANNEL_ID');
+      if (originChannelId) payload.originChannelId = originChannelId;
+      const originChatId = trimEnvVar('AGY_BOT_ORIGIN_CHAT_ID');
+      if (originChatId) payload.originChatId = originChatId;
+      if (originChatType) payload.originChatType = originChatType;
+      const originUserId = trimEnvVar('AGY_BOT_ORIGIN_USER_ID');
+      if (originUserId) payload.originUserId = originUserId;
 
-      const res = await callControlPlaneJson('POST', '/api/v1/internal/delegations/run', payload);
+      const effectiveMode = mode ?? 'sync';
+      if (effectiveMode === 'sync') {
+        payload.mode = 'sync';
+      }
+      const effectiveTimeoutSec = timeoutSec ?? latestBot?.delegation?.defaultSyncTimeoutSec ?? 300;
+      const res =
+        effectiveMode === 'sync'
+          ? await callControlPlaneJsonLong(
+              'POST',
+              '/api/v1/internal/delegations/run',
+              payload,
+              Math.max(1000, effectiveTimeoutSec * 1000 + 30_000),
+            )
+          : await callControlPlaneJson('POST', '/api/v1/internal/delegations/run', payload);
       if (!res.ok) {
         return formatToolJson({ ok: false, status: res.status, error: res.error }, true);
       }
@@ -299,7 +434,7 @@ function registerDelegationTools(
 
   server.tool(
     'bot_task_status',
-    'Query the status, summary, and artifacts of a delegated task by taskId.',
+    'Query the status, summary, model, timing, and error details of a delegated task by taskId.',
     {
       taskId: z.string().min(1),
     },

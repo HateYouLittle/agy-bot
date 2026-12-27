@@ -502,7 +502,11 @@ describe('DelegationCoordinator fail-closed guardrails', () => {
           err.code === 'cycle_detected',
       );
 
-      // maxDepth exceeded: callChain ['chief', 'coder'] has length 2 >= coder.maxDepth (2)
+      // maxDepth exceeded: hop-count semantics with chief.maxDepth = 1 rejects 2nd hop (['chief', 'coder'] -> 'reviewer')
+      fixture.registry.updateBot('chief', (bot) => ({
+        ...bot,
+        delegation: { ...bot.delegation, maxDepth: 1 },
+      }));
       await assert.rejects(
         () =>
           coordinator.delegate({
@@ -516,6 +520,10 @@ describe('DelegationCoordinator fail-closed guardrails', () => {
           err.statusCode === 409 &&
           err.code === 'max_depth_exceeded',
       );
+      fixture.registry.updateBot('chief', (bot) => ({
+        ...bot,
+        delegation: { ...bot.delegation, maxDepth: 2 },
+      }));
 
       // Draining
       await drainer.beginDrain(100);
@@ -704,7 +712,7 @@ describe('DelegationCoordinator warm execution, session reuse & model fallback',
       assert.equal(coderClient.loadSessionCalls.length, 1);
       assert.equal(coderClient.loadSessionCalls[0].sessionId, 'sess_1');
 
-      // Turn 3: explicit sessionId fails loadSession -> falls back cleanly to newSession
+      // Turn 3: owned explicit sessionId fails loadSession -> falls back cleanly to newSession
       coderClient.onLoadSession = async () => {
         throw new Error('session expired');
       };
@@ -712,7 +720,7 @@ describe('DelegationCoordinator warm execution, session reuse & model fallback',
         sourceBotId: 'chief',
         targetBotId: 'coder',
         task: 'Fresh attempt',
-        sessionId: 'stale_sess',
+        sessionId: 'sess_1',
         sourceChatKey: 'feishu-chief:oc_abc',
       });
       assert.equal(res3.status, 'succeeded');

@@ -79,7 +79,7 @@ export async function handleModelFallbackCommand(
       `- **自动回退**: ${fb.enabled ? '✅ 已开启' : '⏸️ 已关闭'}`,
       `- **主模型**: \`${bot.runtime.defaultModel ?? 'default'}\``,
       `- **备用模型链 (${models.length})**: ${models.length ? models.map((m) => `\`${m}\``).join(' → ') : '_未配置_'}`,
-      `- **低额度预切换阈值**: ${fb.onQuotaBelowPct > 0 ? `≤ ${fb.onQuotaBelowPct}%` : '关闭 (0%)'}`,
+      `- **低额度预切换阈值**: ${fb.onQuotaBelowPct > 0 ? `< ${fb.onQuotaBelowPct}%` : '关闭 (0%)'}`,
       `- **触发错误类型**: ${fb.onErrors.map((e) => `\`${e}\``).join('、') || '_无_'}`,
       `- **回退提示**: ${fb.notifyOnFallback ? '开启' : '关闭'}`,
       '',

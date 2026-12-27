@@ -58,7 +58,7 @@ export async function handleCoreCommand(
       }
       const client = ctx.deps.runtimePool.getRunningClient(botId);
       if (client && active.sessionId) {
-        await client.cancel(active.sessionId);
+        await client.cancel(active.sessionId).catch(() => undefined);
       }
       await adapter.sendText(target, '🛑 已发送停止信号，正在中止当前任务…');
       return true;
@@ -308,7 +308,9 @@ export async function handleMenuCardAction(
     const active = ctx.deps.dispatcher.cancelActiveTurn(target.chatKey);
     if (active) {
       const client = ctx.deps.runtimePool.getRunningClient(botId);
-      if (client && active.sessionId) await client.cancel(active.sessionId);
+      if (client && active.sessionId) {
+        await client.cancel(active.sessionId).catch(() => undefined);
+      }
       return '🛑 已发送停止信号';
     }
     return '当前没有运行中的任务';
