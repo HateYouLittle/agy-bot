@@ -305,6 +305,7 @@ export interface TurnCoordinatorOptions {
   modelRouter?: ModelRouter;
   drainer?: GatewayDrainer;
   onEvent?: (event: { type: string; data: unknown }) => void;
+  onCancelTask?: (botId: string, taskId: string) => Promise<boolean>;
   onTurnCompleted?: (payload: TurnCompletedHookPayload) => void;
   onEvolveRequested?: (botId: string, target: DeliveryTarget) => Promise<string>;
   onMemoryCompactRequested?: (
@@ -347,7 +348,7 @@ export class TurnCoordinator {
       onCompactRequested: (botId, target) => this.compactSession(botId, target),
       onEvolveRequested: options.onEvolveRequested,
       onMemoryCompactRequested: options.onMemoryCompactRequested,
-      onCancelTask: (botId, taskId) => this.cancelTask(botId, taskId),
+      onCancelTask: options.onCancelTask ?? ((botId, taskId) => this.cancelTask(botId, taskId)),
     });
   }
 

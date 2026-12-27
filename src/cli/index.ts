@@ -53,13 +53,19 @@ export function buildCli(): Command {
     const gateway = new AgyBotGateway({ customHome: homeOf() });
     await gateway.start();
 
-    const shutdown = async () => {
-      console.log('\n[agy-bot] Shutting down...');
-      await gateway.stop();
+    let shuttingDown = false;
+    const shutdown = async (signal: string) => {
+      if (shuttingDown) {
+        console.log(`\n[agy-bot] Received second ${signal}; forcing immediate exit.`);
+        process.exit(130);
+      }
+      shuttingDown = true;
+      console.log(`\n[agy-bot] Received ${signal}; draining in-flight tasks before shutdown...`);
+      await gateway.stop({ drainTimeoutMs: 60_000 });
       process.exit(0);
     };
-    process.on('SIGINT', () => void shutdown());
-    process.on('SIGTERM', () => void shutdown());
+    process.on('SIGINT', () => void shutdown('SIGINT'));
+    process.on('SIGTERM', () => void shutdown('SIGTERM'));
   };
 
   const printStatus = async () => {
@@ -609,11 +615,12 @@ export function buildCli(): Command {
             : rawType === 'text'
               ? 'text'
               : 'prompt';
-        let created = scheduler.createJob(botId, {
+        const created = scheduler.createJob(botId, {
           name: opts.name,
           schedule: opts.schedule,
           timezone: opts.tz,
           jobType,
+          executionMode,
           prompt: opts.prompt,
           model: opts.model,
           preflightCmd: opts.preflight,
@@ -622,11 +629,6 @@ export function buildCli(): Command {
           chatId: opts.chat || '',
           chatType: opts.chatType === 'group' ? 'group' : 'p2p',
         });
-        if (executionMode === 'headless') {
-          created =
-            sessionStore.getStore(botId).updateCronJob(created.id, { executionMode: 'headless' }) ??
-            created;
-        }
         console.log(
           `Created cron job ${created.id} (${created.name}) | schedule="${created.schedule}" | execMode=${created.executionMode} | next=${formatScheduledTime(created.nextRunAt, created.timezone)}`,
         );
