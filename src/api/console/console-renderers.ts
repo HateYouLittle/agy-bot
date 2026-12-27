@@ -55,12 +55,25 @@ export function buildOverviewSection(): string {
     if (!bot) return;
     $('cfg-model').value = bot.runtime.defaultModel || '';
     $('cfg-effort').value = bot.runtime.defaultEffort || '';
-    $('cfg-mode').value = bot.runtime.defaultMode || 'auto';
+    $('cfg-mode').value = bot.runtime.defaultMode || 'default';
     $('cfg-approval').value = bot.runtime.approvalPolicy || 'smart';
     $('cfg-evo-model').value = bot.evolution.reflectionModel || 'auto';
     $('cfg-compact-interval').value = bot.evolution.consolidationIntervalMinutes ?? 0;
     $('cfg-mem-auto').checked = Boolean(bot.evolution.memoryAutoUpdate);
     $('cfg-reflect-complex').checked = Boolean(bot.evolution.reflectAfterComplexTurn);
+    const fb = bot.runtime.autoFallback || {};
+    const ep = bot.runtime.entrypointModels || {};
+    if ($('fb-models')) $('fb-models').value = (bot.runtime.fallbackModels || []).join(', ');
+    if ($('fb-auto-enabled')) $('fb-auto-enabled').checked = Boolean(fb.enabled);
+    if ($('fb-quota-pct')) $('fb-quota-pct').value = fb.onQuotaBelowPct ?? 5;
+    if ($('fb-notify')) $('fb-notify').checked = fb.notifyOnFallback !== false;
+    if ($('cfg-idle-timeout-min')) {
+      $('cfg-idle-timeout-min').value = Math.max(1, Math.round((bot.runtime.idleTimeoutMs || 1800000) / 60000));
+    }
+    if ($('rt-chat-model')) $('rt-chat-model').value = ep.chat || '';
+    if ($('rt-cron-model')) $('rt-cron-model').value = ep.cron || '';
+    if ($('rt-webhook-model')) $('rt-webhook-model').value = ep.webhook || '';
+    if ($('rt-delegation-model')) $('rt-delegation-model').value = ep.delegation || '';
   }
 
   async function loadOverviewKpis() {
@@ -401,5 +414,155 @@ export function buildWebhooksSection(): string {
           '<span class="muted" style="font-size:11px">' + esc(fmtTime(r.createdAt)) + '</span></div>'
         ).join('')
       : '暂无触发记录。';
+  }`;
+}
+
+export function buildTasksSection(): string {
+  return `  // ── Tasks Ledger ─────────────────────────────────────────────────────────
+
+  function formatDurationMs(ms) {
+    if (ms === null || ms === undefined) return '-';
+    const sec = Math.max(0, Number(ms) / 1000);
+    if (sec < 60) return sec.toFixed(sec < 10 ? 1 : 0) + 's';
+    const min = Math.floor(sec / 60);
+    const rem = Math.round(sec % 60);
+    return min + 'm' + rem + 's';
+  }
+
+  function updateTasksBadge(activeCount) {
+    const b = $('tasks-active-badge');
+    if (!b) return;
+    if (activeCount > 0) { b.textContent = String(activeCount); b.classList.remove('hidden'); }
+    else { b.classList.add('hidden'); }
+  }
+
+  async function loadTasks() {
+    if (!state.botId) return;
+    const params = new URLSearchParams();
+    if (state.taskActiveFilter === 'active') params.set('activeOnly', 'true');
+    if (state.taskKindFilter && state.taskKindFilter !== 'all') params.set('kind', state.taskKindFilter);
+    const limit = $('tasks-limit-select')?.value || '50';
+    params.set('limit', limit);
+    const res = await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/tasks?' + params.toString());
+    state.tasks = res.tasks || [];
+    const activeCount = state.tasks.filter((t) => t.status === 'queued' || t.status === 'running').length;
+    updateTasksBadge(activeCount);
+    renderTasks();
+  }
+
+  function renderTasks() {
+    const box = $('tasks-list');
+    const summary = $('tasks-summary-bar');
+    if (!box) return;
+    const tasks = state.tasks || [];
+    const activeCount = tasks.filter((t) => t.status === 'queued' || t.status === 'running').length;
+    const fallbackCount = tasks.filter((t) => Boolean(t.fallbackReason)).length;
+    if (summary) {
+      summary.textContent = '共 ' + tasks.length + ' 条任务 · 进行中 ' + activeCount + ' 条 · 触发回退 ' + fallbackCount + ' 条';
+    }
+    if (!tasks.length) {
+      box.innerHTML = '暂无符合条件的任务记录。';
+      return;
+    }
+    box.innerHTML = tasks.map((t) => {
+      const isActive = t.status === 'queued' || t.status === 'running';
+      const stCls = t.status === 'succeeded' ? 'ok'
+        : isActive ? 'info'
+        : t.status === 'cancelled' || t.status === 'interrupted' ? 'warn'
+        : 'danger';
+      const reqModel = t.requestedModel || 'default';
+      const actModel = t.actualModel || t.requestedModel || 'default';
+      const modelHtml = reqModel !== actModel
+        ? '<span class="pill">' + esc(reqModel) + ' → <strong>' + esc(actModel) + '</strong></span>'
+        : '<span class="pill">' + esc(actModel) + '</span>';
+      const fbHtml = t.fallbackReason
+        ? '<span class="task-fallback-badge">fallback: ' + esc(t.fallbackReason) + '</span>'
+        : '';
+      const dur = t.durationMs !== null && t.durationMs !== undefined
+        ? formatDurationMs(t.durationMs)
+        : (isActive ? formatDurationMs(Date.now() - t.startedAt) + '…' : '-');
+      const detail = t.errorMessage || t.summary || '';
+      const cancelBtn = isActive
+        ? '<button class="sm danger" data-task-cancel="' + esc(t.taskId) + '">取消任务</button>'
+        : '';
+      return '<div class="row" style="align-items:flex-start">' +
+        '<div style="flex:1;min-width:260px">' +
+          '<div><span class="pill ' + stCls + '">' + esc(t.status) + '</span> ' +
+          '<span class="pill info">' + esc(t.kind) + '</span> ' +
+          '<strong>' + esc(t.title || t.taskId) + '</strong></div>' +
+          '<div class="task-models">' + modelHtml + fbHtml +
+            '<span class="muted mono">id=' + esc(t.taskId) + ' · 耗时 ' + esc(dur) + ' · 工具 ' + Number(t.toolCallsCount || 0) + '</span>' +
+            (t.targetBotId ? '<span class="pill">→ ' + esc(t.targetBotId) + '</span>' : '') +
+          '</div>' +
+          (detail ? '<div class="muted" style="margin-top:4px;white-space:pre-wrap">' + esc(String(detail).slice(0, 260)) + '</div>' : '') +
+          '<div class="muted" style="font-size:11px;margin-top:2px">' + esc(fmtTime(t.startedAt)) + '</div>' +
+        '</div>' +
+        '<div style="display:flex;gap:6px">' + cancelBtn + '</div></div>';
+    }).join('');
+  }`;
+}
+
+export function buildWatchdogSection(): string {
+  return `  // ── Watchdog & Safe Drain ────────────────────────────────────────────────
+
+  async function loadWatchdog() {
+    try {
+      const data = await api('/api/v1/watchdog');
+      state.watchdogData = data;
+      state.drainState = data.drainState || 'running';
+      renderWatchdogPill();
+      renderWatchdogPopover();
+    } catch {}
+  }
+
+  function renderWatchdogPill() {
+    const pill = $('watchdog-pill');
+    if (!pill) return;
+    const data = state.watchdogData;
+    const drainState = state.drainState || 'running';
+    if (drainState === 'draining' || drainState === 'stopped') {
+      pill.className = 'sm pill warn watchdog-btn';
+      pill.textContent = drainState === 'draining' ? '🛡️ 排空中' : '⏹ 已停止';
+      return;
+    }
+    const findings = data?.watchdog?.activeFindings || [];
+    const hasCritical = findings.some((f) => f.severity === 'critical');
+    if (hasCritical) {
+      pill.className = 'sm pill danger watchdog-btn';
+      pill.textContent = '🚨 告警 ' + findings.length;
+    } else if (findings.length > 0) {
+      pill.className = 'sm pill warn watchdog-btn';
+      pill.textContent = '⚠️ 提示 ' + findings.length;
+    } else {
+      pill.className = 'sm pill ok watchdog-btn';
+      pill.textContent = '🩺 健康';
+    }
+  }
+
+  function renderWatchdogPopover() {
+    const box = $('watchdog-popover');
+    if (!box) return;
+    const data = state.watchdogData;
+    if (!data) { box.innerHTML = '<div class="muted">暂无 Watchdog 状态数据。</div>'; return; }
+    const wd = data.watchdog;
+    const findings = wd?.activeFindings || [];
+    const pool = data.pool || [];
+    const drainTasks = data.activeDrainTasks || [];
+    const head = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
+      '<strong>Watchdog 健康详情</strong>' +
+      '<span class="pill ' + (data.drainState === 'running' ? 'ok' : 'warn') + '">drain: ' + esc(data.drainState) + '</span></div>';
+    const meta = '<div class="muted mono" style="font-size:11.5px;margin-bottom:8px">' +
+      '巡检: ' + (wd ? (wd.running ? '运行中' : (wd.enabled ? '待启动' : '已禁用')) : '未挂载') +
+      ' · 上次: ' + esc(fmtTime(wd?.lastCheckAt)) +
+      ' · 池进程: ' + pool.filter((p) => p.running).length + '/' + pool.length +
+      (drainTasks.length ? ' · 在途: ' + drainTasks.length : '') + '</div>';
+    const listHtml = findings.length
+      ? findings.map((f) => {
+          const cls = f.severity === 'critical' ? 'danger' : 'warn';
+          return '<div class="watchdog-finding"><div><span class="pill ' + cls + '">' + esc(f.severity) + '</span> <strong>' + esc(f.title) + '</strong></div>' +
+            '<div class="muted" style="margin-top:3px">' + esc(f.message) + '</div></div>';
+        }).join('')
+      : '<div class="muted">当前无活跃异常项。</div>';
+    box.innerHTML = head + meta + listHtml;
   }`;
 }

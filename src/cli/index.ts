@@ -16,7 +16,8 @@ import {
 } from '../evolution/memory-consolidator.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
 import { AgyBotGateway } from '../gateway/daemon.js';
-import { BotSqliteStore, type CronJobType } from '../memory/sqlite-store.js';
+import { BotSqliteStore, type CronExecutionMode, type CronJobType } from '../memory/sqlite-store.js';
+import type { TaskKind } from '../memory/task-ledger-store.js';
 import { runBotAcpProxy } from '../runtime/acp-proxy.js';
 import { formatScheduledTime } from '../scheduler/cron-expr.js';
 import {
@@ -31,6 +32,7 @@ import { runBotOnboardWizard, triggerGatewayReload } from './onboard.js';
 import {
   controlBackgroundService,
   installBackgroundService,
+  safeRestartBackgroundService,
   uninstallBackgroundService,
 } from './service.js';
 import { runInteractiveSetupMenu } from './setup-menu.js';
@@ -187,6 +189,14 @@ export function buildCli(): Command {
     .option('--effort <effort>', 'Default effort (low|medium|high|xhigh|max)')
     .option('--mode <mode>', 'Default mode (default|accept-edits|auto|plan)')
     .option('--approval <policy>', 'Tool approval policy (smart|turbo|strict)')
+    .option('--fallback-models <csv>', 'Comma-separated fallback model chain (empty clears)')
+    .option('--auto-fallback <state>', 'Enable or disable auto fallback (on|off)')
+    .option('--fallback-quota-pct <n>', 'Low-quota threshold percentage (0-95) to trigger fallback')
+    .option('--chat-model <model>', 'Entrypoint model override for chat (empty clears)')
+    .option('--cron-model <model>', 'Entrypoint model override for cron (empty clears)')
+    .option('--webhook-model <model>', 'Entrypoint model override for webhook (empty clears)')
+    .option('--delegation-model <model>', 'Entrypoint model override for delegation (empty clears)')
+    .option('--idle-timeout-min <n>', 'ACP idle reaper timeout in minutes (> 0)')
     .option('--governance <mode>', 'Skill evolution governance (approval|auto|manual)')
     .option('--evo-lang <lang>', 'Preferred language for evolution proposals & memory (auto|zh-CN|en|...)')
     .option('--evo-model <model>', 'Model ID for background evolution reflection (auto|<modelId>)')
@@ -200,23 +210,80 @@ export function buildCli(): Command {
         }
         consolidationIntervalMinutes = parsed;
       }
-      const updated = new BotRegistry(homeOf()).updateBot(id, (bot) => ({
-        ...bot,
-        runtime: {
-          ...bot.runtime,
-          ...(opts.model !== undefined ? { defaultModel: opts.model } : {}),
-          ...(opts.effort !== undefined ? { defaultEffort: opts.effort } : {}),
-          ...(opts.mode !== undefined ? { defaultMode: opts.mode } : {}),
-          ...(opts.approval !== undefined ? { approvalPolicy: opts.approval } : {}),
-        },
-        evolution: {
-          ...bot.evolution,
-          ...(opts.governance !== undefined ? { skillGovernance: opts.governance } : {}),
-          ...(opts.evoLang !== undefined ? { language: opts.evoLang } : {}),
-          ...(opts.evoModel !== undefined ? { reflectionModel: opts.evoModel } : {}),
-          ...(consolidationIntervalMinutes !== undefined ? { consolidationIntervalMinutes } : {}),
-        },
-      }));
+      let autoFallbackEnabled: boolean | undefined;
+      if (opts.autoFallback !== undefined) {
+        const raw = String(opts.autoFallback).trim().toLowerCase();
+        if (raw === 'on' || raw === 'true' || raw === '1') autoFallbackEnabled = true;
+        else if (raw === 'off' || raw === 'false' || raw === '0') autoFallbackEnabled = false;
+        else throw new Error('--auto-fallback must be "on" or "off"');
+      }
+      let onQuotaBelowPct: number | undefined;
+      if (opts.fallbackQuotaPct !== undefined) {
+        const parsed = Number(opts.fallbackQuotaPct);
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 95) {
+          throw new Error('--fallback-quota-pct must be an integer between 0 and 95');
+        }
+        onQuotaBelowPct = parsed;
+      }
+      let idleTimeoutMs: number | undefined;
+      if (opts.idleTimeoutMin !== undefined) {
+        const parsed = Number(opts.idleTimeoutMin);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          throw new Error('--idle-timeout-min must be a positive number');
+        }
+        idleTimeoutMs = Math.round(parsed * 60_000);
+      }
+      let fallbackModels: string[] | undefined;
+      if (opts.fallbackModels !== undefined) {
+        fallbackModels = String(opts.fallbackModels)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+      const applyOptionalOverride = (
+        target: Record<string, string | undefined>,
+        key: string,
+        raw: unknown,
+      ) => {
+        if (raw === undefined) return;
+        const trimmed = String(raw).trim();
+        if (trimmed) target[key] = trimmed;
+        else delete target[key];
+      };
+      const updated = new BotRegistry(homeOf()).updateBot(id, (bot) => {
+        const nextEntrypointModels: Record<string, string | undefined> = {
+          ...bot.runtime.entrypointModels,
+        };
+        applyOptionalOverride(nextEntrypointModels, 'chat', opts.chatModel);
+        applyOptionalOverride(nextEntrypointModels, 'cron', opts.cronModel);
+        applyOptionalOverride(nextEntrypointModels, 'webhook', opts.webhookModel);
+        applyOptionalOverride(nextEntrypointModels, 'delegation', opts.delegationModel);
+        return {
+          ...bot,
+          runtime: {
+            ...bot.runtime,
+            ...(opts.model !== undefined ? { defaultModel: opts.model } : {}),
+            ...(opts.effort !== undefined ? { defaultEffort: opts.effort } : {}),
+            ...(opts.mode !== undefined ? { defaultMode: opts.mode } : {}),
+            ...(opts.approval !== undefined ? { approvalPolicy: opts.approval } : {}),
+            ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+            ...(fallbackModels !== undefined ? { fallbackModels } : {}),
+            autoFallback: {
+              ...bot.runtime.autoFallback,
+              ...(autoFallbackEnabled !== undefined ? { enabled: autoFallbackEnabled } : {}),
+              ...(onQuotaBelowPct !== undefined ? { onQuotaBelowPct } : {}),
+            },
+            entrypointModels: nextEntrypointModels,
+          },
+          evolution: {
+            ...bot.evolution,
+            ...(opts.governance !== undefined ? { skillGovernance: opts.governance } : {}),
+            ...(opts.evoLang !== undefined ? { language: opts.evoLang } : {}),
+            ...(opts.evoModel !== undefined ? { reflectionModel: opts.evoModel } : {}),
+            ...(consolidationIntervalMinutes !== undefined ? { consolidationIntervalMinutes } : {}),
+          },
+        };
+      });
       console.log(`Updated defaults for "${id}":`, JSON.stringify({
         runtime: updated.runtime,
         evolution: updated.evolution,
@@ -513,6 +580,7 @@ export function buildCli(): Command {
     .requiredOption('-s, --schedule <expr>', '5-field cron expression or shortcut (@hourly/@daily/@weekly)')
     .option('-p, --prompt <text>', 'Prompt or reminder text', '')
     .option('--type <type>', 'Job type: prompt | text | usage_report', 'prompt')
+    .option('--exec-mode <mode>', 'Execution mode: acp | headless', 'acp')
     .option('--name <name>', 'Optional display name')
     .option('--model <model>', 'Optional model override for prompt jobs')
     .option('--preflight <cmd>', 'Optional shell preflight command (exit 0 runs job, non-zero skips silently)')
@@ -522,6 +590,11 @@ export function buildCli(): Command {
     .option('--chat <chatId>', 'Target chat ID (optional, auto-routes if omitted)', '')
     .option('--chat-type <chatType>', 'Target chat type: p2p | group', 'p2p')
     .action((botId: string, opts) => {
+      const rawExecMode = String(opts.execMode ?? 'acp').trim().toLowerCase();
+      if (rawExecMode !== 'acp' && rawExecMode !== 'headless') {
+        throw new Error('--exec-mode must be "acp" or "headless"');
+      }
+      const executionMode: CronExecutionMode = rawExecMode;
       const sessionStore = new SessionStore(homeOf());
       try {
         const scheduler = new SchedulerService({
@@ -536,7 +609,7 @@ export function buildCli(): Command {
             : rawType === 'text'
               ? 'text'
               : 'prompt';
-        const created = scheduler.createJob(botId, {
+        let created = scheduler.createJob(botId, {
           name: opts.name,
           schedule: opts.schedule,
           timezone: opts.tz,
@@ -549,8 +622,13 @@ export function buildCli(): Command {
           chatId: opts.chat || '',
           chatType: opts.chatType === 'group' ? 'group' : 'p2p',
         });
+        if (executionMode === 'headless') {
+          created =
+            sessionStore.getStore(botId).updateCronJob(created.id, { executionMode: 'headless' }) ??
+            created;
+        }
         console.log(
-          `Created cron job ${created.id} (${created.name}) | schedule="${created.schedule}" | next=${formatScheduledTime(created.nextRunAt, created.timezone)}`,
+          `Created cron job ${created.id} (${created.name}) | schedule="${created.schedule}" | execMode=${created.executionMode} | next=${formatScheduledTime(created.nextRunAt, created.timezone)}`,
         );
       } finally {
         sessionStore.closeAll();
@@ -977,6 +1055,26 @@ export function buildCli(): Command {
     .action(() => controlBackgroundService('restart', { customHome: homeOf() }));
 
   serviceCmd
+    .command('safe-restart')
+    .description('Gracefully drain in-flight tasks via Control Plane before restarting the service')
+    .option('--timeout <sec>', 'Drain timeout in seconds', '30')
+    .option('--force', 'Restart even if in-flight tasks remain after drain timeout', false)
+    .action(async (opts) => {
+      const timeoutSec = Number(opts.timeout);
+      if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
+        throw new Error('--timeout must be a positive number of seconds');
+      }
+      const res = await safeRestartBackgroundService({
+        customHome: homeOf(),
+        timeoutSec,
+        force: Boolean(opts.force),
+      });
+      if (!res.restarted) {
+        process.exitCode = 1;
+      }
+    });
+
+  serviceCmd
     .command('status')
     .description('Show background service status')
     .action(() => controlBackgroundService('status', { customHome: homeOf() }));
@@ -993,6 +1091,121 @@ export function buildCli(): Command {
         customHome: homeOf(),
       }),
     );
+
+  const tasksCmd = program.command('tasks').description('Inspect and manage persistent bot task ledger');
+
+  tasksCmd
+    .command('list <botId>')
+    .description('List recent or active task runs for a bot')
+    .option('--active', 'Show only queued/running tasks', false)
+    .option('--kind <kind>', 'Filter by task kind (im_turn|cron|webhook|delegation)')
+    .option('-n, --limit <n>', 'Maximum rows to display', '30')
+    .action((botId: string, opts) => {
+      let kind: TaskKind | undefined;
+      if (opts.kind !== undefined) {
+        const raw = String(opts.kind).trim();
+        if (!['im_turn', 'cron', 'webhook', 'delegation'].includes(raw)) {
+          throw new Error('--kind must be one of: im_turn, cron, webhook, delegation');
+        }
+        kind = raw as TaskKind;
+      }
+      const limit = Math.max(1, Math.min(500, Math.trunc(Number(opts.limit) || 30)));
+      const store = BotSqliteStore.forBot(botId, homeOf());
+      try {
+        const tasks = store.listTaskRuns({
+          activeOnly: opts.active ? true : undefined,
+          kind,
+          limit,
+        });
+        if (tasks.length === 0) {
+          console.log('No matching tasks.');
+          return;
+        }
+        for (const t of tasks) {
+          const modelInfo =
+            t.fallbackReason && t.actualModel
+              ? `${t.requestedModel ?? 'default'}->${t.actualModel} (${t.fallbackReason})`
+              : (t.actualModel ?? t.requestedModel ?? 'default');
+          const dur =
+            t.durationMs !== null && t.durationMs !== undefined
+              ? `${(t.durationMs / 1000).toFixed(1)}s`
+              : '-';
+          console.log(
+            `[${t.status}] ${t.taskId} | ${t.kind} | model=${modelInfo} | dur=${dur} | ${t.title ?? t.summary ?? ''}`,
+          );
+        }
+      } finally {
+        store.close();
+      }
+    });
+
+  tasksCmd
+    .command('show <botId> <taskId>')
+    .description('Show full JSON details of a task run')
+    .action((botId: string, taskId: string) => {
+      const store = BotSqliteStore.forBot(botId, homeOf());
+      try {
+        const task = store.getTaskRun(taskId);
+        if (!task) {
+          console.error(`Task "${taskId}" not found on bot "${botId}".`);
+          process.exitCode = 1;
+          return;
+        }
+        console.log(JSON.stringify(task, null, 2));
+      } finally {
+        store.close();
+      }
+    });
+
+  tasksCmd
+    .command('cancel <botId> <taskId>')
+    .description('Cancel an active task (prefers running Control Plane, falls back to local SQLite)')
+    .action(async (botId: string, taskId: string) => {
+      const cfg = loadGlobalConfig(homeOf());
+      if (cfg.controlPlane.enabled) {
+        try {
+          const resp = await fetch(
+            `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/bots/${encodeURIComponent(botId)}/tasks/${encodeURIComponent(taskId)}/cancel`,
+            {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${cfg.controlPlane.token}`,
+                'content-type': 'application/json',
+              },
+              body: '{}',
+            },
+          );
+          if (resp.ok || resp.status === 404) {
+            const data = await resp.json();
+            console.log(JSON.stringify(data, null, 2));
+            if (!resp.ok) process.exitCode = 1;
+            return;
+          }
+        } catch {
+          // gateway offline: fall back to local SQLite task ledger
+        }
+      }
+      const store = BotSqliteStore.forBot(botId, homeOf());
+      try {
+        const existing = store.getTaskRun(taskId);
+        if (!existing) {
+          console.error(`Task "${taskId}" not found on bot "${botId}".`);
+          process.exitCode = 1;
+          return;
+        }
+        if (existing.status !== 'queued' && existing.status !== 'running') {
+          console.log(JSON.stringify({ ok: true, cancelled: false, task: existing }, null, 2));
+          return;
+        }
+        const updated = store.finishTaskRun(taskId, {
+          status: 'cancelled',
+          errorMessage: 'Cancelled via CLI (offline ledger fallback)',
+        });
+        console.log(JSON.stringify({ ok: true, cancelled: Boolean(updated), task: updated }, null, 2));
+      } finally {
+        store.close();
+      }
+    });
 
   const hookCmd = program
     .command('hook')
@@ -1023,6 +1236,7 @@ export function buildCli(): Command {
     .option('--name <name>', 'Display name')
     .option('--auth <mode>', 'bearer, github-hmac, hmac-v2, or either', 'either')
     .option('--action <action>', 'prompt or text', 'prompt')
+    .option('--exec-mode <mode>', 'Execution mode: acp | headless', 'acp')
     .option('--model <model>', 'Optional model override for prompt action')
     .option('--template <text>', 'Prompt/text template with {{event}}, {{source}}, {{subject}}, {{payload}}')
     .option('--secret <secret>', 'Explicit secret or env:VAR_NAME (auto-generated if omitted)')
@@ -1043,11 +1257,16 @@ export function buildCli(): Command {
           .replace(/[^A-Z0-9_]/g, '_');
         secretRef = upsertHomeEnvSecret(envKey, secretInput, homeOf());
       }
+      const rawExecMode = String(opts.execMode ?? 'acp').trim().toLowerCase();
+      if (rawExecMode !== 'acp' && rawExecMode !== 'headless') {
+        throw new Error('--exec-mode must be "acp" or "headless"');
+      }
       const endpoint = WebhookEndpointSchema.parse({
         id: hookId,
         name: opts.name ?? hookId,
         authMode: opts.auth,
         action: opts.action,
+        executionMode: rawExecMode,
         model: opts.model,
         ...(opts.template ? { promptTemplate: opts.template } : {}),
         secret: secretRef,

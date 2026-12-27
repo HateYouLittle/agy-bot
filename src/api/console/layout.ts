@@ -67,6 +67,11 @@ export function renderTopbar(initialTitle: string): string {
         <span class="topbar-title" id="page-title">${escapeHtml(initialTitle)}</span>
       </div>
       <div class="toolbar">
+        <div class="watchdog-wrap">
+          <button class="sm pill ok watchdog-btn" id="watchdog-pill" type="button" title="Watchdog 健康状态">🩺 健康</button>
+          <div id="watchdog-popover" class="watchdog-popover hidden"></div>
+        </div>
+        <button class="sm warn" id="safe-drain-btn" type="button">🛡️ 安全排空</button>
         <button class="sm" id="reload-channels-btn">🔄 热重载渠道</button>
         <button class="sm primary" id="refresh-current-btn">↻ 刷新当前页</button>
       </div>

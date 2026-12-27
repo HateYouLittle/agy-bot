@@ -10,6 +10,8 @@ import {
   buildEvolutionSection,
   buildMemoryIdentitySection,
   buildOverviewSection,
+  buildTasksSection,
+  buildWatchdogSection,
   buildWebhooksSection,
 } from './console-renderers.js';
 import { DEFAULT_CONSOLE_TABS, type ConsoleTabDefinition } from './sections.js';
@@ -26,7 +28,8 @@ export interface ClientScriptOptions {
 function buildNavigationAndBootSection(): string {
   return `  // ── Tab Switching & Boot ─────────────────────────────────────────────────
 
-  tabLoaders.overview = () => Promise.all([loadBots(), loadOverviewKpis(), loadUsage(false)]);
+  tabLoaders.overview = () => Promise.all([loadBots(), loadOverviewKpis(), loadUsage(false), loadWatchdog()]);
+  tabLoaders.tasks = () => loadTasks();
   tabLoaders.identity = () => loadIdentity();
   tabLoaders.cron = () => loadCronAndQuota();
   tabLoaders.evolution = () => loadEvolution();
@@ -57,7 +60,7 @@ function buildNavigationAndBootSection(): string {
       await loadBots();
       $('auth-overlay').classList.add('hidden');
       void connectSse();
-      await Promise.all([loadOverviewKpis(), loadUsage(false), loadInitialLogs()]);
+      await Promise.all([loadOverviewKpis(), loadUsage(false), loadInitialLogs(), loadWatchdog()]);
     } catch (e) {
       $('auth-error').textContent = '认证失败：' + e.message;
       $('auth-overlay').classList.remove('hidden');
@@ -132,6 +135,104 @@ function buildEventBindingsSection(): string {
       toast('Bot 运行时与进化配置已保存');
       await loadBots();
     } catch (e) { toast('保存失败: ' + e.message); }
+  };
+  $('save-routing-btn').onclick = async () => {
+    try {
+      const fbModels = ($('fb-models').value || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const idleMin = Math.max(1, Number($('cfg-idle-timeout-min').value) || 30);
+      await api('/api/v1/bots/' + encodeURIComponent(state.botId), {
+        method: 'PATCH',
+        body: {
+          runtime: {
+            idleTimeoutMs: Math.round(idleMin * 60000),
+            fallbackModels: fbModels,
+            autoFallback: {
+              enabled: $('fb-auto-enabled').checked,
+              onQuotaBelowPct: Math.min(95, Math.max(0, Number($('fb-quota-pct').value) || 0)),
+              notifyOnFallback: $('fb-notify').checked,
+            },
+            entrypointModels: {
+              chat: $('rt-chat-model').value.trim() || null,
+              cron: $('rt-cron-model').value.trim() || null,
+              webhook: $('rt-webhook-model').value.trim() || null,
+              delegation: $('rt-delegation-model').value.trim() || null,
+            },
+          },
+        },
+      });
+      toast('模型回退与入口路由策略已保存');
+      await loadBots();
+    } catch (e) { toast('保存失败: ' + e.message); }
+  };
+
+  // Tasks Ledger bindings
+  $('refresh-tasks-btn').onclick = () => void loadTasks();
+  $('tasks-active-chips').onclick = (e) => {
+    const chip = e.target.closest('.chip[data-active]');
+    if (!chip) return;
+    state.taskActiveFilter = chip.dataset.active;
+    document.querySelectorAll('#tasks-active-chips .chip').forEach((c) => c.classList.toggle('active', c === chip));
+    void loadTasks();
+  };
+  $('tasks-kind-select').onchange = (e) => {
+    state.taskKindFilter = e.target.value;
+    void loadTasks();
+  };
+  $('tasks-limit-select').onchange = () => void loadTasks();
+  $('tasks-list').onclick = async (e) => {
+    const btn = e.target.closest('[data-task-cancel]');
+    if (!btn) return;
+    const taskId = btn.dataset.taskCancel;
+    if (!confirm('确认取消任务 "' + taskId + '"？')) return;
+    try {
+      await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/tasks/' + encodeURIComponent(taskId) + '/cancel', { method: 'POST' });
+      toast('任务已取消: ' + taskId);
+      await loadTasks();
+    } catch (err) { toast('取消失败: ' + err.message); }
+  };
+
+  // Watchdog & Safe Drain bindings
+  $('watchdog-pill').onclick = async (e) => {
+    e.stopPropagation();
+    const pop = $('watchdog-popover');
+    const willOpen = pop.classList.contains('hidden');
+    pop.classList.toggle('hidden', !willOpen);
+    if (willOpen) await loadWatchdog();
+  };
+  document.addEventListener('click', (e) => {
+    const pop = $('watchdog-popover');
+    if (!pop || pop.classList.contains('hidden')) return;
+    if (!e.target.closest('.watchdog-wrap')) pop.classList.add('hidden');
+  });
+  $('safe-drain-btn').onclick = () => {
+    $('drain-modal-result').classList.add('hidden');
+    $('drain-modal').classList.remove('hidden');
+  };
+  $('drain-modal-close').onclick = () => $('drain-modal').classList.add('hidden');
+  $('drain-modal-cancel').onclick = () => $('drain-modal').classList.add('hidden');
+  $('drain-modal-confirm').onclick = async () => {
+    const timeoutSec = Math.max(1, Math.min(300, Number($('drain-timeout-sec').value) || 30));
+    const shutdown = $('drain-shutdown-chk').checked;
+    const box = $('drain-modal-result');
+    box.classList.remove('hidden');
+    box.innerHTML = '<span class="muted">正在排空在途任务...</span>';
+    try {
+      const r = await api('/api/v1/drain', {
+        method: 'POST',
+        body: { timeoutMs: timeoutSec * 1000, shutdown },
+      });
+      state.drainState = r.state || 'draining';
+      renderWatchdogPill();
+      box.innerHTML = '<div><strong>' + (r.drained ? '✅ 已全部安全排空' : '⚠️ 排空超时，仍有在途任务') + '</strong></div>' +
+        '<div class="muted mono" style="margin-top:4px">state=' + esc(r.state) + ' · duration=' + Number(r.durationMs || 0) + 'ms · remaining=' + (r.remaining?.length || 0) + '</div>' +
+        ((r.remaining || []).length ? '<div class="muted" style="margin-top:4px">' + esc(r.remaining.join(', ')) + '</div>' : '');
+      toast(r.drained ? '网关已安全排空' : '排空完成（存在未结束任务）');
+    } catch (err) {
+      box.innerHTML = '<span style="color:var(--danger)">排空失败: ' + esc(err.message) + '</span>';
+    }
   };
 
   // Identity & Memory bindings
@@ -418,6 +519,8 @@ function buildEventBindingsSection(): string {
     if (e.key === 'Escape') {
       $('note-modal').classList.add('hidden');
       $('cron-modal').classList.add('hidden');
+      $('drain-modal')?.classList.add('hidden');
+      $('watchdog-popover')?.classList.add('hidden');
       $('sidebar').classList.remove('open');
     }
   });`;
@@ -429,6 +532,8 @@ export function renderClientScript(options: ClientScriptOptions = {}): string {
     buildCoreSection(tabs),
     buildSseAndLogsSection(),
     buildOverviewSection(),
+    buildTasksSection(),
+    buildWatchdogSection(),
     buildMemoryIdentitySection(),
     buildCronQuotaSection(),
     buildEvolutionSection(),

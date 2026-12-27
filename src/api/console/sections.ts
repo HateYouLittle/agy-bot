@@ -132,11 +132,39 @@ export function renderCronModal(): string {
 </div>`;
 }
 
+export function renderDrainModal(): string {
+  return `<!-- Safe Drain Modal -->
+<div id="drain-modal" class="modal-backdrop hidden">
+  <div class="modal-box" style="max-width:460px">
+    <div class="modal-header">
+      <h3>🛡️ 安全排空网关 (Safe Drain)</h3>
+      <button class="sm" id="drain-modal-close">✕</button>
+    </div>
+    <p class="muted" style="margin-top:0">排空期间网关将拒绝新的入站任务，并等待正在进行的回复、Webhook 和后台任务安全收尾。</p>
+    <div class="form-grid">
+      <div class="field">
+        <label for="drain-timeout-sec">排空超时 (秒)</label>
+        <input id="drain-timeout-sec" type="number" min="1" max="300" value="30" />
+      </div>
+    </div>
+    <div style="margin-bottom:12px">
+      <label class="checkbox-row"><input type="checkbox" id="drain-shutdown-chk" /> 排空完成后触发优雅关闭 (shutdown)</label>
+    </div>
+    <div id="drain-modal-result" class="hidden" style="margin-bottom:12px;padding:10px;border:1px solid var(--border-strong);border-radius:8px;background:var(--card-alt)"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button id="drain-modal-cancel">取消</button>
+      <button class="warn" id="drain-modal-confirm">确认开始排空</button>
+    </div>
+  </div>
+</div>`;
+}
+
 export function renderConsoleModals(extraModalsHtml = ''): string {
   return [
     renderAuthOverlay(),
     renderNoteModal(),
     renderCronModal(),
+    renderDrainModal(),
     extraModalsHtml,
   ]
     .filter(Boolean)
@@ -193,9 +221,10 @@ export function renderOverviewSection(): string {
             </div>
             <div class="field"><label>默认执行模式 (defaultMode)</label>
               <select id="cfg-mode">
+                <option value="default">default</option>
+                <option value="accept-edits">accept-edits</option>
                 <option value="auto">auto</option>
                 <option value="plan">plan</option>
-                <option value="code">code</option>
               </select>
             </div>
             <div class="field"><label>审批策略 (approvalPolicy)</label>
@@ -211,6 +240,25 @@ export function renderOverviewSection(): string {
           <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center">
             <label class="checkbox-row"><input type="checkbox" id="cfg-mem-auto" /> 自动更新长期记忆 (memoryAutoUpdate)</label>
             <label class="checkbox-row"><input type="checkbox" id="cfg-reflect-complex" /> 复杂回合后自动反思 (reflectAfterComplexTurn)</label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>模型回退与入口路由 (Model Fallback &amp; Entrypoint Routing) <button class="sm primary" id="save-routing-btn">💾 保存路由策略</button></h3>
+          <div class="form-grid">
+            <div class="field" style="grid-column:span 2"><label>回退模型链 (fallbackModels, 逗号分隔)</label><input id="fb-models" placeholder="如 gemini-helium-medium, gemini-4-neon-low" /></div>
+            <div class="field"><label>低额度触发阈值 (%)</label><input id="fb-quota-pct" type="number" min="0" max="95" value="5" /></div>
+            <div class="field"><label>ACP 空闲回收 (分钟)</label><input id="cfg-idle-timeout-min" type="number" min="1" max="1440" value="30" /></div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;margin-bottom:12px">
+            <label class="checkbox-row"><input type="checkbox" id="fb-auto-enabled" /> 启用自动回退 (autoFallback.enabled)</label>
+            <label class="checkbox-row"><input type="checkbox" id="fb-notify" /> 发生回退时提示 (notifyOnFallback)</label>
+          </div>
+          <div class="form-grid">
+            <div class="field"><label>对话入口模型 (chat)</label><input id="rt-chat-model" placeholder="留空使用默认模型" /></div>
+            <div class="field"><label>定时任务模型 (cron)</label><input id="rt-cron-model" placeholder="留空使用默认模型" /></div>
+            <div class="field"><label>Webhook 模型 (webhook)</label><input id="rt-webhook-model" placeholder="留空使用默认模型" /></div>
+            <div class="field"><label>委派任务模型 (delegation)</label><input id="rt-delegation-model" placeholder="留空使用默认模型" /></div>
           </div>
         </div>
 
@@ -403,6 +451,35 @@ export function renderWebhooksSection(): string {
         </div>`;
 }
 
+export function renderTasksSection(): string {
+  return `<div class="card">
+          <h3>
+            <span>任务账本 (Task Ledger)</span>
+            <span style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+              <div class="chips" id="tasks-active-chips">
+                <span class="chip active" data-active="all">全部</span>
+                <span class="chip" data-active="active">仅进行中</span>
+              </div>
+              <select id="tasks-kind-select" style="width:auto">
+                <option value="all">全部类型</option>
+                <option value="im_turn">im_turn</option>
+                <option value="cron">cron</option>
+                <option value="webhook">webhook</option>
+                <option value="delegation">delegation</option>
+              </select>
+              <select id="tasks-limit-select" style="width:auto">
+                <option value="30">最近 30 条</option>
+                <option value="50" selected>最近 50 条</option>
+                <option value="100">最近 100 条</option>
+              </select>
+              <button class="sm" id="refresh-tasks-btn">↻ 刷新</button>
+            </span>
+          </h3>
+          <div id="tasks-summary-bar" class="muted" style="margin-bottom:8px">加载中...</div>
+          <div id="tasks-list" class="muted">加载中...</div>
+        </div>`;
+}
+
 export function renderLogsSection(): string {
   return `<div class="card">
           <h3>
@@ -435,6 +512,13 @@ export const DEFAULT_CONSOLE_TABS: readonly ConsoleTabDefinition[] = [
     label: '📊 总览 & 额度',
     pageTitle: '总览 & 额度',
     renderPanel: renderOverviewSection,
+  },
+  {
+    id: 'tasks',
+    label: '📋 任务账本',
+    pageTitle: '任务账本 & 执行追踪',
+    badgeId: 'tasks-active-badge',
+    renderPanel: renderTasksSection,
   },
   {
     id: 'identity',

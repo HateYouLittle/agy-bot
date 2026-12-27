@@ -424,6 +424,48 @@ export const CONSOLE_STYLES = `  :root {
     max-width: 400px;
   }
   .mobile-menu-btn { display: none; }
+  .watchdog-wrap { position: relative; display: inline-flex; align-items: center; }
+  button.watchdog-btn {
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .watchdog-popover {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    width: min(390px, 88vw);
+    max-height: 70vh;
+    overflow-y: auto;
+    background: var(--card);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: 12px 14px;
+    box-shadow: var(--shadow);
+    z-index: 60;
+  }
+  .watchdog-finding {
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .watchdog-finding:last-child { border-bottom: none; }
+  .task-models {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    margin-top: 4px;
+  }
+  .task-fallback-badge {
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--warn-soft);
+    color: var(--warn);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+  }
   @media (max-width: 860px) {
     aside.sidebar {
       position: fixed;

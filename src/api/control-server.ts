@@ -7,6 +7,7 @@ import { SharedPoolManager } from '../bots/shared-pool.js';
 import { auditBotSkills } from '../bots/skill-auditor.js';
 import { WorkspaceSync } from '../bots/workspace-sync.js';
 import {
+  BotConfigSchema,
   ChannelBindingSchema,
   QuotaAlertConfigSchema,
   WebhookEndpointSchema,
@@ -19,8 +20,12 @@ import { ProposalManager } from '../evolution/proposal-manager.js';
 import { WebhookHttpError, type WebhookService } from '../hooks/webhook-service.js';
 import { syncBotMemoryMarkdown } from '../memory/markdown-sync.js';
 import type { CronJobType } from '../memory/sqlite-store.js';
+import type { TaskKind, TaskStatus } from '../memory/task-ledger-store.js';
+import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
+import type { GatewayDrainer } from '../runtime/gateway-drainer.js';
 import { fetchAgyUsage, type AgyUsageResult } from '../runtime/usage-fetcher.js';
 import type { SchedulerService, UpdateCronJobInput } from '../scheduler/cron-service.js';
+import type { WatchdogService } from '../scheduler/watchdog-service.js';
 import type { ChannelManager } from '../semantic/channel-adapter.js';
 import type { SessionStore } from '../semantic/session-store.js';
 import { renderDashboardHtml } from './dashboard-html.js';
@@ -69,8 +74,78 @@ export interface ControlServerOptions {
   evolutionEngine: EvolutionEngine;
   scheduler?: SchedulerService;
   webhookService?: WebhookService;
+  runtimePool?: BotRuntimePool;
+  drainer?: GatewayDrainer;
+  watchdogService?: WatchdogService;
+  onCancelTask?: (botId: string, taskId: string) => Promise<boolean> | boolean;
+  onDrainShutdown?: () => Promise<void> | void;
   fetchUsage?: () => Promise<AgyUsageResult>;
   onReloadChannels?: (botId?: string) => Promise<{ started: string[]; stopped: string[] }>;
+}
+
+const VALID_TASK_KINDS = new Set<TaskKind>(['im_turn', 'cron', 'webhook', 'delegation']);
+const VALID_TASK_STATUSES = new Set<TaskStatus>([
+  'queued',
+  'running',
+  'succeeded',
+  'failed',
+  'cancelled',
+  'interrupted',
+]);
+const ACTIVE_TASK_STATUSES = new Set<TaskStatus>(['queued', 'running']);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function mergeEntrypointModels(
+  current: BotConfig['runtime']['entrypointModels'],
+  patch: unknown,
+): BotConfig['runtime']['entrypointModels'] {
+  if (!isPlainObject(patch)) return current;
+  const next: Record<string, string | undefined> = { ...current };
+  for (const key of ['chat', 'cron', 'webhook', 'delegation'] as const) {
+    if (!(key in patch)) continue;
+    const raw = patch[key];
+    if (raw === null || raw === undefined) {
+      delete next[key];
+    } else if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed) next[key] = trimmed;
+      else delete next[key];
+    } else {
+      next[key] = raw as string;
+    }
+  }
+  return next;
+}
+
+function mergeRuntimePatch(
+  current: BotConfig['runtime'],
+  patch: Record<string, unknown>,
+): BotConfig['runtime'] {
+  const next: Record<string, unknown> = { ...current, ...patch };
+  if ('defaultModel' in patch) {
+    if (patch.defaultModel === null || patch.defaultModel === '') {
+      next.defaultModel = undefined;
+    } else if (typeof patch.defaultModel === 'string') {
+      next.defaultModel = patch.defaultModel.trim() || undefined;
+    }
+  }
+  if ('defaultEffort' in patch) {
+    if (patch.defaultEffort === null || patch.defaultEffort === '') {
+      next.defaultEffort = undefined;
+    }
+  }
+  if ('autoFallback' in patch) {
+    next.autoFallback = isPlainObject(patch.autoFallback)
+      ? { ...current.autoFallback, ...patch.autoFallback }
+      : patch.autoFallback;
+  }
+  if ('entrypointModels' in patch) {
+    next.entrypointModels = mergeEntrypointModels(current.entrypointModels, patch.entrypointModels);
+  }
+  return next as BotConfig['runtime'];
 }
 
 const MAX_BODY_BYTES = 512 * 1024;
@@ -404,16 +479,83 @@ export class ControlPlaneServer {
     }
 
     if (path === '/api/v1/status' && method === 'GET') {
-      const bots = registry.listBots().map((b) => ({
-        id: b.id,
-        name: b.name,
-        channels: this.options.channelManager.listByBot(b.id).map((c) => ({
-          id: c.channelId,
-          type: c.type,
-          ...c.getStatus(),
-        })),
-      }));
-      sendJson(res, 200, { bots });
+      const botList = registry.listBots();
+      let activeTasksCount = 0;
+      const bots = botList.map((b) => {
+        activeTasksCount += this.options.sessionStore
+          .getStore(b.id)
+          .listTaskRuns({ activeOnly: true, limit: 200 }).length;
+        return {
+          id: b.id,
+          name: b.name,
+          channels: this.options.channelManager.listByBot(b.id).map((c) => ({
+            id: c.channelId,
+            type: c.type,
+            ...c.getStatus(),
+          })),
+        };
+      });
+      const watchdogStatus = this.options.watchdogService?.getStatus() ?? null;
+      sendJson(res, 200, {
+        bots,
+        drainState: this.options.drainer?.getState() ?? 'running',
+        activeTasksCount,
+        pool: this.options.runtimePool?.getPoolStatus() ?? [],
+        watchdog: watchdogStatus
+          ? {
+              enabled: watchdogStatus.enabled,
+              running: watchdogStatus.running,
+              activeFindingsCount: watchdogStatus.activeFindings.length,
+              lastCheckAt: watchdogStatus.lastCheckAt,
+            }
+          : {
+              enabled: false,
+              running: false,
+              activeFindingsCount: 0,
+              lastCheckAt: null,
+            },
+      });
+      return;
+    }
+
+    if (path === '/api/v1/watchdog' && method === 'GET') {
+      sendJson(res, 200, {
+        watchdog: this.options.watchdogService?.getStatus() ?? null,
+        pool: this.options.runtimePool?.getPoolStatus() ?? [],
+        drainState: this.options.drainer?.getState() ?? 'running',
+        activeDrainTasks: this.options.drainer?.getActiveLabels() ?? [],
+      });
+      return;
+    }
+
+    if (path === '/api/v1/drain' && method === 'POST') {
+      const body = await readJsonBody(req);
+      let timeoutMs = 30_000;
+      if (body.timeoutMs !== undefined) {
+        const parsed = Number(body.timeoutMs);
+        if (!Number.isFinite(parsed) || parsed < 0) {
+          sendJson(res, 400, { error: 'Field "timeoutMs" must be a non-negative finite number' });
+          return;
+        }
+        timeoutMs = Math.min(300_000, parsed);
+      }
+      const result = this.options.drainer
+        ? await this.options.drainer.beginDrain(timeoutMs)
+        : { drained: true, remaining: [], durationMs: 0 };
+      const state = this.options.drainer?.getState() ?? 'running';
+      sendJson(res, 200, { ok: true, ...result, state });
+      if (body.shutdown === true && this.options.onDrainShutdown) {
+        const shutdownFn = this.options.onDrainShutdown;
+        const timer = setTimeout(() => {
+          void Promise.resolve(shutdownFn()).catch((err) => {
+            this.appendLog(
+              `[drain] shutdown callback failed: ${err instanceof Error ? err.message : String(err)}`,
+              { level: 'error', source: 'drain' },
+            );
+          });
+        }, 50);
+        timer.unref?.();
+      }
       return;
     }
 
@@ -455,18 +597,99 @@ export class ControlPlaneServer {
 
       if (!sub && method === 'PATCH') {
         const body = await readJsonBody(req);
-        const runtimePatch = (body.runtime ?? {}) as Record<string, unknown>;
-        const evolutionPatch = (body.evolution ?? {}) as Record<string, unknown>;
-        const hindsightPatch = (body.hindsight ?? {}) as Record<string, unknown>;
-        const updated = registry.updateBot(botId, (bot) => ({
-          ...bot,
-          ...(typeof body.name === 'string' ? { name: body.name } : {}),
-          ...(typeof body.description === 'string' ? { description: body.description } : {}),
-          runtime: { ...bot.runtime, ...runtimePatch },
-          evolution: { ...bot.evolution, ...evolutionPatch },
-          hindsight: { ...bot.hindsight, ...hindsightPatch },
-        }));
+        const runtimePatch = isPlainObject(body.runtime) ? body.runtime : {};
+        const evolutionPatch = isPlainObject(body.evolution) ? body.evolution : {};
+        const hindsightPatch = isPlainObject(body.hindsight) ? body.hindsight : {};
+        const delegationPatch = isPlainObject(body.delegation) ? body.delegation : {};
+        const updated = registry.updateBot(botId, (bot) =>
+          BotConfigSchema.parse({
+            ...bot,
+            ...(typeof body.name === 'string' ? { name: body.name } : {}),
+            ...(typeof body.description === 'string' ? { description: body.description } : {}),
+            runtime: mergeRuntimePatch(bot.runtime, runtimePatch),
+            evolution: { ...bot.evolution, ...evolutionPatch },
+            hindsight: { ...bot.hindsight, ...hindsightPatch },
+            delegation: { ...bot.delegation, ...delegationPatch },
+          }),
+        );
         sendJson(res, 200, { bot: redactBotForApi(updated) });
+        return;
+      }
+
+      if (sub === 'tasks' && method === 'GET') {
+        if (!registry.hasBot(botId)) {
+          sendJson(res, 404, { error: `Bot "${botId}" not found` });
+          return;
+        }
+        const rawStatus = (url.searchParams.get('status') ?? '').trim();
+        let status: TaskStatus | TaskStatus[] | undefined;
+        if (rawStatus) {
+          const parts = rawStatus
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          for (const s of parts) {
+            if (!VALID_TASK_STATUSES.has(s as TaskStatus)) {
+              sendJson(res, 400, { error: `Invalid task status filter: "${s}"` });
+              return;
+            }
+          }
+          status = parts.length === 1 ? (parts[0] as TaskStatus) : (parts as TaskStatus[]);
+        }
+        const rawKind = (url.searchParams.get('kind') ?? '').trim();
+        let kind: TaskKind | undefined;
+        if (rawKind) {
+          if (!VALID_TASK_KINDS.has(rawKind as TaskKind)) {
+            sendJson(res, 400, { error: `Invalid task kind filter: "${rawKind}"` });
+            return;
+          }
+          kind = rawKind as TaskKind;
+        }
+        const rawActiveOnly = url.searchParams.get('activeOnly');
+        const activeOnly =
+          rawActiveOnly === 'true' ? true : rawActiveOnly === 'false' ? false : undefined;
+        const limitParam = Number(url.searchParams.get('limit') ?? 50);
+        const limit = Number.isFinite(limitParam)
+          ? Math.min(500, Math.max(1, Math.trunc(limitParam)))
+          : 50;
+        const tasks = this.options.sessionStore
+          .getStore(botId)
+          .listTaskRuns({ status, kind, activeOnly, limit });
+        sendJson(res, 200, { tasks });
+        return;
+      }
+
+      const taskCancelMatch = /^tasks\/([^/]+)\/cancel$/.exec(sub);
+      if (taskCancelMatch && method === 'POST') {
+        if (!registry.hasBot(botId)) {
+          sendJson(res, 404, { error: `Bot "${botId}" not found` });
+          return;
+        }
+        let taskId = taskCancelMatch[1];
+        try {
+          taskId = decodeURIComponent(taskId);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid URL-encoded taskId' });
+          return;
+        }
+        let cancelled = Boolean(await this.options.onCancelTask?.(botId, taskId));
+        const store = this.options.sessionStore.getStore(botId);
+        let task = store.getTaskRun(taskId);
+        if (!cancelled && task && ACTIVE_TASK_STATUSES.has(task.status)) {
+          task = store.finishTaskRun(taskId, {
+            status: 'cancelled',
+            errorMessage: 'Cancelled via Control Plane',
+          });
+          cancelled = Boolean(task);
+        }
+        if (cancelled) {
+          this.emitEvent({ type: 'task_cancelled', data: { botId, taskId } });
+        }
+        if (!cancelled && !task) {
+          sendJson(res, 404, { ok: false, cancelled: false, task: null, error: 'Task not found' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, cancelled, task });
         return;
       }
 
