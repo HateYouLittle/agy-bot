@@ -8,6 +8,7 @@ import { auditBotSkills } from '../bots/skill-auditor.js';
 import { WorkspaceSync } from '../bots/workspace-sync.js';
 import {
   BotConfigSchema,
+  BotIdSchema,
   ChannelBindingSchema,
   QuotaAlertConfigSchema,
   WebhookEndpointSchema,
@@ -19,7 +20,7 @@ import { analyzeMemoryHealth } from '../evolution/memory-consolidator.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
 import { WebhookHttpError, type WebhookService } from '../hooks/webhook-service.js';
 import { syncBotMemoryMarkdown } from '../memory/markdown-sync.js';
-import type { CronJobType } from '../memory/sqlite-store.js';
+import type { CronExecutionMode, CronJobType } from '../memory/sqlite-store.js';
 import type { TaskKind, TaskStatus } from '../memory/task-ledger-store.js';
 import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
 import type { GatewayDrainer } from '../runtime/gateway-drainer.js';
@@ -139,7 +140,18 @@ export interface PendingInteractionSummary {
   taskId?: string;
   title: string;
   summary?: string;
+  options?: Array<{ id?: string; label: string }>;
   createdAt: number;
+}
+
+export interface ActiveTurnContext {
+  botId?: string;
+  parentTaskId?: string;
+  callChain?: string[];
+  originChannelId?: string;
+  originChatId?: string;
+  originChatType?: 'p2p' | 'group';
+  originUserId?: string;
 }
 
 export interface RespondInteractionPayload {
@@ -211,6 +223,7 @@ export interface ControlServerOptions {
   drainer?: GatewayDrainer;
   watchdogService?: WatchdogService;
   delegationBridge?: DelegationControlBridge;
+  resolveActiveTurnContext?: (chatKey: string) => ActiveTurnContext | null;
   listPendingInteractions?: () => PendingInteractionSummary[];
   onRespondInteraction?: (
     interactionId: string,
@@ -263,19 +276,27 @@ function mergeRuntimePatch(
   current: BotConfig['runtime'],
   patch: Record<string, unknown>,
 ): BotConfig['runtime'] {
-  const next: Record<string, unknown> = { ...current, ...patch };
+  const next: Record<string, unknown> = { ...current };
   if ('defaultModel' in patch) {
     if (patch.defaultModel === null || patch.defaultModel === '') {
       next.defaultModel = undefined;
     } else if (typeof patch.defaultModel === 'string') {
       next.defaultModel = patch.defaultModel.trim() || undefined;
+    } else {
+      next.defaultModel = patch.defaultModel;
     }
   }
   if ('defaultEffort' in patch) {
     if (patch.defaultEffort === null || patch.defaultEffort === '') {
       next.defaultEffort = undefined;
+    } else {
+      next.defaultEffort = patch.defaultEffort;
     }
   }
+  if ('defaultMode' in patch) next.defaultMode = patch.defaultMode;
+  if ('approvalPolicy' in patch) next.approvalPolicy = patch.approvalPolicy;
+  if ('idleTimeoutMs' in patch) next.idleTimeoutMs = patch.idleTimeoutMs;
+  if ('fallbackModels' in patch) next.fallbackModels = patch.fallbackModels;
   if ('autoFallback' in patch) {
     next.autoFallback = isPlainObject(patch.autoFallback)
       ? { ...current.autoFallback, ...patch.autoFallback }
@@ -285,6 +306,32 @@ function mergeRuntimePatch(
     next.entrypointModels = mergeEntrypointModels(current.entrypointModels, patch.entrypointModels);
   }
   return next as BotConfig['runtime'];
+}
+
+function parseCronExecutionMode(value: unknown): { ok: true; value?: CronExecutionMode } | { ok: false; error: string } {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (value === 'acp' || value === 'headless') return { ok: true, value };
+  return { ok: false, error: 'Field "executionMode" must be "acp" or "headless"' };
+}
+
+function validateInternalBotId(
+  registry: BotRegistry,
+  res: ServerResponse,
+  rawBotId: string,
+  label = 'botId',
+): string | null {
+  const parsed = BotIdSchema.safeParse(rawBotId);
+  if (!parsed.success) {
+    sendJson(res, 400, {
+      error: `Invalid ${label}: ${parsed.error.issues[0]?.message ?? rawBotId}`,
+    });
+    return null;
+  }
+  if (!registry.hasBot(parsed.data)) {
+    sendJson(res, 404, { error: `Bot "${parsed.data}" not found` });
+    return null;
+  }
+  return parsed.data;
 }
 
 const MAX_BODY_BYTES = 512 * 1024;
@@ -796,13 +843,36 @@ export class ControlPlaneServer {
       }
 
       if (!sub && method === 'PATCH') {
+        if (!registry.hasBot(botId)) {
+          sendJson(res, 404, { error: `Bot "${botId}" not found` });
+          return;
+        }
         const body = await readJsonBody(req);
         const runtimePatch = isPlainObject(body.runtime) ? body.runtime : {};
         const evolutionPatch = isPlainObject(body.evolution) ? body.evolution : {};
-        const hindsightPatch = isPlainObject(body.hindsight) ? body.hindsight : {};
+        const hindsightPatch: Record<string, unknown> = isPlainObject(body.hindsight)
+          ? { ...body.hindsight }
+          : {};
         const delegationPatch = isPlainObject(body.delegation) ? body.delegation : {};
-        const updated = registry.updateBot(botId, (bot) =>
-          BotConfigSchema.parse({
+        let pendingHindsightSecret: { envKey: string; value: string } | null = null;
+        if ('apiKey' in hindsightPatch) {
+          if (hindsightPatch.apiKey === null) {
+            hindsightPatch.apiKey = undefined;
+          } else if (typeof hindsightPatch.apiKey === 'string') {
+            const trimmed = hindsightPatch.apiKey.trim();
+            if (!trimmed || trimmed === '***') {
+              delete hindsightPatch.apiKey;
+            } else if (!trimmed.startsWith('env:')) {
+              const envKey = `AGY_BOT_HINDSIGHT_KEY_${botId.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+              pendingHindsightSecret = { envKey, value: trimmed };
+              hindsightPatch.apiKey = `env:${envKey}`;
+            } else {
+              hindsightPatch.apiKey = trimmed;
+            }
+          }
+        }
+        const updated = registry.updateBot(botId, (bot) => {
+          const parsed = BotConfigSchema.parse({
             ...bot,
             ...(typeof body.name === 'string' ? { name: body.name } : {}),
             ...(typeof body.description === 'string' ? { description: body.description } : {}),
@@ -810,8 +880,16 @@ export class ControlPlaneServer {
             evolution: { ...bot.evolution, ...evolutionPatch },
             hindsight: { ...bot.hindsight, ...hindsightPatch },
             delegation: { ...bot.delegation, ...delegationPatch },
-          }),
-        );
+          });
+          if (pendingHindsightSecret) {
+            upsertHomeEnvSecret(
+              pendingHindsightSecret.envKey,
+              pendingHindsightSecret.value,
+              this.options.customHome,
+            );
+          }
+          return parsed;
+        });
         sendJson(res, 200, { bot: redactBotForApi(updated) });
         return;
       }
@@ -830,6 +908,7 @@ export class ControlPlaneServer {
           const result = await this.options.delegationBridge.delegate({
             ...parsed,
             sourceBotId: botId,
+            sourceChatKey: parsed.sourceChatKey ?? `control-plane:${botId}`,
           });
           sendJson(res, 200, { ok: true, result });
         } catch (err) {
@@ -1186,11 +1265,17 @@ export class ControlPlaneServer {
           return;
         }
         const body = await readJsonBody(req);
+        const execMode = parseCronExecutionMode(body.executionMode);
+        if (!execMode.ok) {
+          sendJson(res, 400, { error: execMode.error });
+          return;
+        }
         const created = this.options.scheduler.createJob(botId, {
           name: typeof body.name === 'string' ? body.name : undefined,
           schedule: String(body.schedule ?? ''),
           timezone: typeof body.timezone === 'string' ? body.timezone : 'auto',
           jobType: (typeof body.jobType === 'string' ? body.jobType : 'prompt') as CronJobType,
+          ...(execMode.value !== undefined ? { executionMode: execMode.value } : {}),
           prompt: String(body.prompt ?? ''),
           model: typeof body.model === 'string' ? body.model : null,
           preflightCmd: typeof body.preflightCmd === 'string' ? body.preflightCmd : null,
@@ -1242,6 +1327,14 @@ export class ControlPlaneServer {
         if (typeof body.schedule === 'string') patch.schedule = body.schedule;
         if (typeof body.timezone === 'string') patch.timezone = body.timezone;
         if (typeof body.jobType === 'string') patch.jobType = body.jobType as CronJobType;
+        if ('executionMode' in body && body.executionMode !== undefined) {
+          const execMode = parseCronExecutionMode(body.executionMode);
+          if (!execMode.ok) {
+            sendJson(res, 400, { error: execMode.error });
+            return;
+          }
+          patch.executionMode = execMode.value;
+        }
         if (typeof body.prompt === 'string') patch.prompt = body.prompt;
         if (body.model === null || typeof body.model === 'string') patch.model = body.model;
         if (body.preflightCmd === null || typeof body.preflightCmd === 'string') {
@@ -1324,11 +1417,13 @@ export class ControlPlaneServer {
         sendJson(res, 503, { error: 'Delegation bridge is not available' });
         return;
       }
-      const botId = (url.searchParams.get('botId') ?? '').trim();
-      if (!botId) {
+      const rawBotId = (url.searchParams.get('botId') ?? '').trim();
+      if (!rawBotId) {
         sendJson(res, 400, { error: 'Query parameter "botId" is required' });
         return;
       }
+      const botId = validateInternalBotId(registry, res, rawBotId, 'botId');
+      if (!botId) return;
       try {
         const targets = this.options.delegationBridge.listAllowedTargets(botId);
         sendJson(res, 200, { targets });
@@ -1350,11 +1445,29 @@ export class ControlPlaneServer {
         sendJson(res, 400, { error: 'Field "sourceBotId" is required' });
         return;
       }
+      const sourceBotId = validateInternalBotId(registry, res, parsed.sourceBotId, 'sourceBotId');
+      if (!sourceBotId) return;
+      const targetBotId = validateInternalBotId(registry, res, parsed.targetBotId, 'targetBotId');
+      if (!targetBotId) return;
+
+      const reqPayload: DelegationRunRequest = {
+        ...parsed,
+        sourceBotId,
+        targetBotId,
+      };
+      if (parsed.sourceChatKey && !parsed.sourceChatKey.startsWith('delegation:')) {
+        const live = this.options.resolveActiveTurnContext?.(parsed.sourceChatKey) ?? null;
+        if (live && (!live.botId || live.botId === sourceBotId)) {
+          if ('parentTaskId' in live) reqPayload.parentTaskId = live.parentTaskId;
+          if ('callChain' in live) reqPayload.callChain = live.callChain;
+          if ('originChannelId' in live) reqPayload.originChannelId = live.originChannelId;
+          if ('originChatId' in live) reqPayload.originChatId = live.originChatId;
+          if ('originChatType' in live) reqPayload.originChatType = live.originChatType;
+          if ('originUserId' in live) reqPayload.originUserId = live.originUserId;
+        }
+      }
       try {
-        const result = await this.options.delegationBridge.delegate({
-          ...parsed,
-          sourceBotId: parsed.sourceBotId,
-        });
+        const result = await this.options.delegationBridge.delegate(reqPayload);
         sendJson(res, 200, { ok: true, result });
       } catch (err) {
         sendJson(res, mapDelegationErrorStatus(err), {
@@ -1378,16 +1491,15 @@ export class ControlPlaneServer {
         return;
       }
       const body = await readJsonBody(req);
-      const botId = typeof body.botId === 'string' ? body.botId.trim() : '';
-      if (!botId) {
+      const rawBotId = typeof body.botId === 'string' ? body.botId.trim() : '';
+      if (!rawBotId) {
         sendJson(res, 400, { error: 'Field "botId" is required' });
         return;
       }
+      const botId = validateInternalBotId(registry, res, rawBotId, 'botId');
+      if (!botId) return;
       try {
         const cancelled = await this.options.delegationBridge.cancelTask(botId, taskId);
-        if (cancelled) {
-          this.emitEvent({ type: 'delegation_cancelled', data: { botId, taskId } });
-        }
         sendJson(res, 200, { ok: true, cancelled });
       } catch (err) {
         sendJson(res, mapDelegationErrorStatus(err), {
@@ -1410,11 +1522,13 @@ export class ControlPlaneServer {
         sendJson(res, 400, { error: 'Invalid URL-encoded taskId' });
         return;
       }
-      const botId = (url.searchParams.get('botId') ?? '').trim();
-      if (!botId) {
+      const rawBotId = (url.searchParams.get('botId') ?? '').trim();
+      if (!rawBotId) {
         sendJson(res, 400, { error: 'Query parameter "botId" is required' });
         return;
       }
+      const botId = validateInternalBotId(registry, res, rawBotId, 'botId');
+      if (!botId) return;
       try {
         const task = this.options.delegationBridge.getTaskStatus(botId, taskId);
         sendJson(res, 200, { ok: true, task });

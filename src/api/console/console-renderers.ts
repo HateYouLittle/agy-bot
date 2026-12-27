@@ -120,11 +120,11 @@ export function buildOverviewSection(): string {
           const pct = Math.round((bk.remaining_fraction ?? 0) * 100);
           const cls = pct <= 15 ? 'danger' : pct <= 35 ? 'warn' : '';
           return '<div style="margin:6px 0">' +
-            '<div style="display:flex;justify-content:space-between;font-size:13px"><span>' + esc(bk.label || bk.window || 'quota') + '</span><strong>' + pct + '%</strong></div>' +
+            '<div style="display:flex;justify-content:space-between;font-size:13px"><span>' + esc(bk.name || bk.label || bk.window || 'quota') + '</span><strong>' + pct + '%</strong></div>' +
             '<div class="bar-track"><div class="bar-fill ' + cls + '" style="width:' + pct + '%"></div></div>' +
             '<div class="muted" style="font-size:11px">' + esc(bk.reset_time || '') + '</div></div>';
         }).join('');
-        return '<div style="margin-bottom:10px"><strong>' + esc(g.group_name) + '</strong>' + buckets + '</div>';
+        return '<div style="margin-bottom:10px"><strong>' + esc(g.name || g.group_name) + '</strong>' + buckets + '</div>';
       }).join('');
     } catch (e) {
       box.innerHTML = '<span style="color:var(--danger)">拉取失败: ' + esc(e.message) + '</span>';
@@ -262,8 +262,8 @@ export function buildCronQuotaSection(): string {
             : '';
           return '<div class="row" style="align-items:flex-start"><div style="flex:1;min-width:240px">' +
             '<div>' + (j.enabled ? '🟢' : '⏸️') + ' <strong>' + esc(j.name) + '</strong> <span class="mono pill">' + esc(j.schedule) + ' (' + esc(j.timezone) + ')</span> ' +
-            '<span class="pill info">' + esc(j.jobType) + (j.model ? ' · ' + esc(j.model) : '') + '</span> ' + stPill + '</div>' +
-            '<div class="muted" style="margin-top:4px">' + esc(j.prompt).slice(0, 160) + '</div>' +
+            '<span class="pill info">' + esc(j.jobType) + (j.executionMode === 'headless' ? ' · headless' : '') + (j.model ? ' · ' + esc(j.model) : '') + '</span> ' + stPill + '</div>' +
+            '<div class="muted" style="margin-top:4px">' + esc(String(j.prompt ?? '').slice(0, 160)) + '</div>' +
             '<div class="muted mono" style="font-size:11.5px;margin-top:3px">ID: ' + esc(j.id) + ' · 下次: ' + esc(fmtTime(j.nextRunAt)) + (j.preflightCmd ? ' · Preflight: ' + esc(j.preflightCmd.slice(0, 60)) : '') + '</div>' +
             '<div id="cron-runs-' + esc(j.id) + '" class="runs-drawer hidden"></div></div>' +
             '<div style="display:flex;flex-wrap:wrap;gap:6px">' +
@@ -289,6 +289,7 @@ export function buildCronQuotaSection(): string {
     $('edit-cron-schedule').value = job.schedule || '';
     $('edit-cron-tz').value = job.timezone || 'auto';
     $('edit-cron-type').value = job.jobType || 'prompt';
+    if ($('edit-cron-exec-mode')) $('edit-cron-exec-mode').value = job.executionMode || 'acp';
     $('edit-cron-model').value = job.model || '';
     $('edit-cron-silent').value = job.silentToken || '';
     $('edit-cron-channel').value = job.channelId || '';

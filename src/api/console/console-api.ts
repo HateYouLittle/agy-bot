@@ -68,11 +68,13 @@ export function buildCoreSection(tabs: readonly Pick<ConsoleTabDefinition, 'id' 
 
   // Support #token=... fragment once and immediately strip it from URL
   if (location.hash && location.hash.startsWith('#token=')) {
-    const t = decodeURIComponent(location.hash.slice(7)).trim();
-    if (t) {
-      state.token = t;
-      sessionStorage.setItem('agy_cp_token', t);
-    }
+    try {
+      const t = decodeURIComponent(location.hash.slice(7)).trim();
+      if (t) {
+        state.token = t;
+        sessionStorage.setItem('agy_cp_token', t);
+      }
+    } catch {}
     history.replaceState(null, '', location.pathname + location.search);
   }
 
@@ -205,22 +207,42 @@ export function buildDelegationSection(): string {
       box.innerHTML = '当前无挂起的审批或提问请求。';
       return;
     }
-    box.innerHTML = list.map((it) =>
-      '<div class="row" style="align-items:flex-start"><div style="flex:1;min-width:200px">' +
+    box.innerHTML = list.map((it) => {
+      const meta = '<div class="muted mono" style="font-size:11.5px;margin-top:3px">bot=' + esc(it.botId) + (it.delegatedByBotId ? ' · from=' + esc(it.delegatedByBotId) : '') + (it.taskId ? ' · task=' + esc(it.taskId) : '') + '</div>';
+      const summary = it.summary ? '<div class="muted" style="margin-top:3px">' + esc(it.summary) + '</div>' : '';
+      let actions = '';
+      if (it.kind === 'question') {
+        const opts = Array.isArray(it.options) ? it.options : [];
+        const optBtns = opts.length
+          ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">' + opts.map((opt) =>
+              opt && opt.id
+                ? '<button class="sm primary" data-int-id="' + esc(it.interactionId) + '" data-int-option="' + esc(opt.id) + '">' + esc(opt.label) + '</button>'
+                : '<button class="sm primary" data-int-id="' + esc(it.interactionId) + '" data-int-answer="' + esc(opt?.label || '') + '">' + esc(opt?.label || '') + '</button>'
+            ).join('') + '</div>'
+          : '';
+        const textBox = '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center">' +
+          '<input data-int-input="1" placeholder="输入回答..." style="min-width:180px;flex:1" />' +
+          '<button class="sm primary" data-int-id="' + esc(it.interactionId) + '" data-int-submit="1">提交</button>' +
+          '<button class="sm danger" data-int-id="' + esc(it.interactionId) + '" data-int-decision="deny">取消</button></div>';
+        actions = optBtns + textBox;
+        return '<div class="row" style="display:block">' +
+          '<div><span class="pill warn">' + esc(it.kind) + '</span> <strong>' + esc(it.title) + '</strong></div>' +
+          meta + summary + actions + '</div>';
+      }
+      actions = '<div style="display:flex;gap:6px">' +
+        '<button class="sm primary" data-int-id="' + esc(it.interactionId) + '" data-int-decision="allow">允许</button>' +
+        '<button class="sm danger" data-int-id="' + esc(it.interactionId) + '" data-int-decision="deny">拒绝</button></div>';
+      return '<div class="row" style="align-items:flex-start"><div style="flex:1;min-width:200px">' +
         '<div><span class="pill warn">' + esc(it.kind) + '</span> <strong>' + esc(it.title) + '</strong></div>' +
-        '<div class="muted mono" style="font-size:11.5px;margin-top:3px">bot=' + esc(it.botId) + (it.delegatedByBotId ? ' · from=' + esc(it.delegatedByBotId) : '') + (it.taskId ? ' · task=' + esc(it.taskId) : '') + '</div>' +
-        (it.summary ? '<div class="muted" style="margin-top:3px">' + esc(it.summary) + '</div>' : '') + '</div>' +
-        '<div style="display:flex;gap:6px">' +
-          '<button class="sm primary" data-int-id="' + esc(it.interactionId) + '" data-int-decision="allow">允许</button>' +
-          '<button class="sm danger" data-int-id="' + esc(it.interactionId) + '" data-int-decision="deny">拒绝</button></div></div>'
-    ).join('');
+        meta + summary + '</div>' + actions + '</div>';
+    }).join('');
   }`;
 }
 
 export function buildDelegationBindings(): string {
   return `  // Delegation bindings
-  $('refresh-del-btn').onclick = () => void loadDelegation();
-  $('save-del-cfg-btn').onclick = async () => {
+  if ($('refresh-del-btn')) $('refresh-del-btn').onclick = () => void loadDelegation();
+  if ($('save-del-cfg-btn')) $('save-del-cfg-btn').onclick = async () => {
     try {
       const allowedTargets = Array.from(document.querySelectorAll('#del-targets-box input[data-del-target]:checked'))
         .map((el) => el.dataset.delTarget)
@@ -243,7 +265,7 @@ export function buildDelegationBindings(): string {
       await Promise.all([loadBots(), loadDelegation()]);
     } catch (e) { toast('保存失败: ' + e.message); }
   };
-  $('qdel-run-btn').onclick = async () => {
+  if ($('qdel-run-btn')) $('qdel-run-btn').onclick = async () => {
     const targetBotId = $('qdel-target').value;
     const task = $('qdel-task').value.trim();
     const mode = $('qdel-mode').value;
@@ -255,7 +277,7 @@ export function buildDelegationBindings(): string {
     try {
       const data = await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/delegate', {
         method: 'POST',
-        body: { targetBotId, task, mode, continueLatest },
+        body: { targetBotId, task, mode, continueLatest, sourceChatKey: 'console:' + state.botId },
       });
       const r = data.result || {};
       const stCls = r.status === 'succeeded' ? 'ok' : r.status === 'running' ? 'info' : 'danger';
@@ -270,28 +292,47 @@ export function buildDelegationBindings(): string {
       box.innerHTML = '<span style="color:var(--danger)">委派失败: ' + esc(e.message) + '</span>';
     }
   };
-  $('del-active-list').onclick = async (e) => {
+  if ($('del-active-list')) $('del-active-list').onclick = async (e) => {
     const btn = e.target.closest('[data-del-cancel-task]');
     if (!btn) return;
     const taskId = btn.dataset.delCancelTask;
     const botId = btn.dataset.delCancelBot;
     if (!confirm('确认取消委派任务 "' + taskId + '"？')) return;
     try {
-      await api('/api/v1/bots/' + encodeURIComponent(botId) + '/tasks/' + encodeURIComponent(taskId) + '/cancel', { method: 'POST' });
-      toast('已取消委派任务: ' + taskId);
+      const res = await api('/api/v1/bots/' + encodeURIComponent(botId) + '/tasks/' + encodeURIComponent(taskId) + '/cancel', { method: 'POST' });
+      toast(res && res.cancelled === false ? ('委派任务已结束或无法取消: ' + taskId) : ('已取消委派任务: ' + taskId));
       await loadDelegation();
     } catch (err) { toast('取消失败: ' + err.message); }
   };
-  $('del-interactions-list').onclick = async (e) => {
+  if ($('del-interactions-list')) $('del-interactions-list').onclick = async (e) => {
     const btn = e.target.closest('[data-int-id]');
     if (!btn) return;
     const id = btn.dataset.intId;
-    const decision = btn.dataset.intDecision;
+    let body = null;
+    let label = '';
+    if (btn.dataset.intSubmit) {
+      const input = btn.closest('.row')?.querySelector('[data-int-input]');
+      const answer = (input?.value || '').trim();
+      if (!answer) { toast('请输入回答内容'); return; }
+      body = { answer };
+      label = '回答已提交';
+    } else if (btn.dataset.intOption) {
+      body = { optionId: btn.dataset.intOption };
+      label = '已选择选项';
+    } else if (btn.dataset.intAnswer !== undefined) {
+      body = { answer: btn.dataset.intAnswer };
+      label = '已提交选项';
+    } else if (btn.dataset.intDecision) {
+      body = { decision: btn.dataset.intDecision };
+      label = '已提交决策: ' + btn.dataset.intDecision;
+    } else {
+      return;
+    }
     try {
       await api('/api/v1/interactions/' + encodeURIComponent(id) + '/respond', {
-        method: 'POST', body: { decision },
+        method: 'POST', body,
       });
-      toast('已提交审批决策: ' + decision);
+      toast(label);
       await loadDelegation();
     } catch (err) { toast('提交失败: ' + err.message); }
   };`;
@@ -453,10 +494,11 @@ export function buildSseAndLogsSection(): string {
       box.textContent = '暂无近期实时事件。';
       return;
     }
-    box.innerHTML = state.recentEvents.slice(0, 8).map((e) =>
-      '<div class="row"><div><span class="pill info">' + esc(e.type) + '</span> <span class="mono">' +
-      esc(typeof e.data === 'string' ? e.data : JSON.stringify(e.data)).slice(0, 140) +
-      '</span></div><span class="muted" style="font-size:11px">' + esc(new Date(e.ts).toLocaleTimeString()) + '</span></div>'
-    ).join('');
+    box.innerHTML = state.recentEvents.slice(0, 8).map((e) => {
+      const rawData = typeof e.data === 'string' ? e.data : (JSON.stringify(e.data) ?? '');
+      return '<div class="row"><div><span class="pill info">' + esc(e.type) + '</span> <span class="mono">' +
+        esc(String(rawData).slice(0, 140)) +
+        '</span></div><span class="muted" style="font-size:11px">' + esc(new Date(e.ts).toLocaleTimeString()) + '</span></div>';
+    }).join('');
   }`;
 }

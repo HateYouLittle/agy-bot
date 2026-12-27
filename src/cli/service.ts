@@ -343,9 +343,10 @@ export async function safeRestartBackgroundService(
           ],
           { stdio: 'inherit' },
         );
-        if (res.status && res.status !== 0) {
+        if (res.error || res.status !== 0) {
+          const reason = res.error?.message ?? `status=${res.status} signal=${res.signal}`;
           throw new Error(
-            `systemd-run failed with status ${res.status}; refusing synchronous restart of ${SYSTEMD_SERVICE_NAME}`,
+            `systemd-run failed (${reason}); refusing synchronous restart of ${SYSTEMD_SERVICE_NAME}`,
           );
         }
         return;

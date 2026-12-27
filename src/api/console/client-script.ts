@@ -78,56 +78,61 @@ function buildNavigationAndBootSection(): string {
 function buildEventBindingsSection(): string {
   return `  // ── Event Bindings ───────────────────────────────────────────────────────
 
-  $('token-submit').onclick = async () => {
+  const bind = (id, prop, fn) => {
+    const el = $(id);
+    if (el) el[prop] = fn;
+  };
+
+  bind('token-submit', 'onclick', async () => {
     const val = $('token-input').value.trim();
     if (!val) return;
     state.token = val;
     sessionStorage.setItem('agy_cp_token', val);
     $('auth-error').textContent = '';
     await boot();
-  };
-  $('token-input').onkeydown = (e) => { if (e.key === 'Enter') $('token-submit').click(); };
-  $('logout-btn').onclick = () => {
+  });
+  bind('token-input', 'onkeydown', (e) => { if (e.key === 'Enter') $('token-submit')?.click(); });
+  bind('logout-btn', 'onclick', () => {
     sessionStorage.removeItem('agy_cp_token');
     state.token = '';
     disconnectSse();
     $('auth-overlay').classList.remove('hidden');
-  };
-  $('theme-btn').onclick = () => {
+  });
+  bind('theme-btn', 'onclick', () => {
     const isLight = document.documentElement.dataset.theme === 'light';
     document.documentElement.dataset.theme = isLight ? '' : 'light';
     localStorage.setItem('agy_cp_theme', isLight ? 'dark' : 'light');
-  };
-  $('mobile-menu-btn').onclick = () => $('sidebar').classList.toggle('open');
-  $('bot-select').onchange = async (e) => {
+  });
+  bind('mobile-menu-btn', 'onclick', () => $('sidebar').classList.toggle('open'));
+  bind('bot-select', 'onchange', async (e) => {
     state.botId = e.target.value;
     renderOverviewBot();
     fillBotConfigForm();
     await loadCurrentTab();
-  };
-  $('nav-tabs').onclick = (e) => {
+  });
+  bind('nav-tabs', 'onclick', (e) => {
     const btn = e.target.closest('button[data-tab]');
     if (btn) switchTab(btn.dataset.tab);
-  };
-  $('goto-logs-btn').onclick = () => switchTab('logs');
-  $('refresh-current-btn').onclick = () => void loadCurrentTab();
-  $('reload-channels-btn').onclick = async () => {
+  });
+  bind('goto-logs-btn', 'onclick', () => switchTab('logs'));
+  bind('refresh-current-btn', 'onclick', () => void loadCurrentTab());
+  bind('reload-channels-btn', 'onclick', async () => {
     try {
       const r = await api('/api/v1/reload', { method: 'POST', body: { botId: state.botId } });
       toast('已重载渠道: started=' + (r.started?.length || 0) + ', stopped=' + (r.stopped?.length || 0));
       await loadBots();
     } catch (e) { toast('重载失败: ' + e.message); }
-  };
-  $('refresh-overview-btn').onclick = () => Promise.all([loadBots(), loadOverviewKpis()]);
-  $('refresh-usage-btn').onclick = () => loadUsage(true);
-  $('save-bot-cfg-btn').onclick = async () => {
+  });
+  bind('refresh-overview-btn', 'onclick', () => Promise.all([loadBots(), loadOverviewKpis()]));
+  bind('refresh-usage-btn', 'onclick', () => loadUsage(true));
+  bind('save-bot-cfg-btn', 'onclick', async () => {
     try {
       await api('/api/v1/bots/' + encodeURIComponent(state.botId), {
         method: 'PATCH',
         body: {
           runtime: {
-            defaultModel: $('cfg-model').value.trim() || undefined,
-            defaultEffort: $('cfg-effort').value || undefined,
+            defaultModel: $('cfg-model').value.trim() || null,
+            defaultEffort: $('cfg-effort').value || null,
             defaultMode: $('cfg-mode').value,
             approvalPolicy: $('cfg-approval').value,
           },
@@ -142,8 +147,8 @@ function buildEventBindingsSection(): string {
       toast('Bot 运行时与进化配置已保存');
       await loadBots();
     } catch (e) { toast('保存失败: ' + e.message); }
-  };
-  $('save-routing-btn').onclick = async () => {
+  });
+  bind('save-routing-btn', 'onclick', async () => {
     try {
       const fbModels = ($('fb-models').value || '')
         .split(',')
@@ -173,54 +178,55 @@ function buildEventBindingsSection(): string {
       toast('模型回退与入口路由策略已保存');
       await loadBots();
     } catch (e) { toast('保存失败: ' + e.message); }
-  };
+  });
 
   // Tasks Ledger bindings
-  $('refresh-tasks-btn').onclick = () => void loadTasks();
-  $('tasks-active-chips').onclick = (e) => {
+  bind('refresh-tasks-btn', 'onclick', () => void loadTasks());
+  bind('tasks-active-chips', 'onclick', (e) => {
     const chip = e.target.closest('.chip[data-active]');
     if (!chip) return;
     state.taskActiveFilter = chip.dataset.active;
     document.querySelectorAll('#tasks-active-chips .chip').forEach((c) => c.classList.toggle('active', c === chip));
     void loadTasks();
-  };
-  $('tasks-kind-select').onchange = (e) => {
+  });
+  bind('tasks-kind-select', 'onchange', (e) => {
     state.taskKindFilter = e.target.value;
     void loadTasks();
-  };
-  $('tasks-limit-select').onchange = () => void loadTasks();
-  $('tasks-list').onclick = async (e) => {
+  });
+  bind('tasks-limit-select', 'onchange', () => void loadTasks());
+  bind('tasks-list', 'onclick', async (e) => {
     const btn = e.target.closest('[data-task-cancel]');
     if (!btn) return;
     const taskId = btn.dataset.taskCancel;
     if (!confirm('确认取消任务 "' + taskId + '"？')) return;
     try {
-      await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/tasks/' + encodeURIComponent(taskId) + '/cancel', { method: 'POST' });
-      toast('任务已取消: ' + taskId);
+      const res = await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/tasks/' + encodeURIComponent(taskId) + '/cancel', { method: 'POST' });
+      toast(res && res.cancelled === false ? ('任务已结束或无法取消: ' + taskId) : ('任务已取消: ' + taskId));
       await loadTasks();
     } catch (err) { toast('取消失败: ' + err.message); }
-  };
+  });
 
   // Watchdog & Safe Drain bindings
-  $('watchdog-pill').onclick = async (e) => {
+  bind('watchdog-pill', 'onclick', async (e) => {
     e.stopPropagation();
     const pop = $('watchdog-popover');
+    if (!pop) return;
     const willOpen = pop.classList.contains('hidden');
     pop.classList.toggle('hidden', !willOpen);
     if (willOpen) await loadWatchdog();
-  };
+  });
   document.addEventListener('click', (e) => {
     const pop = $('watchdog-popover');
     if (!pop || pop.classList.contains('hidden')) return;
     if (!e.target.closest('.watchdog-wrap')) pop.classList.add('hidden');
   });
-  $('safe-drain-btn').onclick = () => {
-    $('drain-modal-result').classList.add('hidden');
-    $('drain-modal').classList.remove('hidden');
-  };
-  $('drain-modal-close').onclick = () => $('drain-modal').classList.add('hidden');
-  $('drain-modal-cancel').onclick = () => $('drain-modal').classList.add('hidden');
-  $('drain-modal-confirm').onclick = async () => {
+  bind('safe-drain-btn', 'onclick', () => {
+    $('drain-modal-result')?.classList.add('hidden');
+    $('drain-modal')?.classList.remove('hidden');
+  });
+  bind('drain-modal-close', 'onclick', () => $('drain-modal')?.classList.add('hidden'));
+  bind('drain-modal-cancel', 'onclick', () => $('drain-modal')?.classList.add('hidden'));
+  bind('drain-modal-confirm', 'onclick', async () => {
     const timeoutSec = Math.max(1, Math.min(300, Number($('drain-timeout-sec').value) || 30));
     const shutdown = $('drain-shutdown-chk').checked;
     const box = $('drain-modal-result');
@@ -240,16 +246,16 @@ function buildEventBindingsSection(): string {
     } catch (err) {
       box.innerHTML = '<span style="color:var(--danger)">排空失败: ' + esc(err.message) + '</span>';
     }
-  };
+  });
 
   // Identity & Memory bindings
-  $('identity-file-select').onchange = () => {
+  bind('identity-file-select', 'onchange', () => {
     $('identity-editor').value = state.identity[$('identity-file-select').value] || '';
     state.identityDirty = false;
     updateIdentityMeta();
-  };
-  $('identity-editor').oninput = () => { state.identityDirty = true; updateIdentityMeta(); };
-  $('save-identity-btn').onclick = async () => {
+  });
+  bind('identity-editor', 'oninput', () => { state.identityDirty = true; updateIdentityMeta(); });
+  bind('save-identity-btn', 'onclick', async () => {
     const which = $('identity-file-select').value;
     try {
       const res = await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/identity', {
@@ -260,25 +266,25 @@ function buildEventBindingsSection(): string {
       updateIdentityMeta();
       toast('已保存 ' + which.toUpperCase() + '.md' + (res.commitSha ? ' (Git ' + res.commitSha.slice(0, 7) + ')' : ''));
     } catch (e) { toast('保存失败: ' + e.message); }
-  };
-  $('compact-dryrun-btn').onclick = () => void runMemoryCompact(true);
-  $('compact-run-btn').onclick = () => {
+  });
+  bind('compact-dryrun-btn', 'onclick', () => void runMemoryCompact(true));
+  bind('compact-run-btn', 'onclick', () => {
     if (confirm('确认执行长期记忆压缩？系统将自动创建备份与 Git 快照。')) void runMemoryCompact(false);
-  };
-  $('memory-scope-chips').onclick = (e) => {
+  });
+  bind('memory-scope-chips', 'onclick', (e) => {
     const chip = e.target.closest('.chip[data-scope]');
     if (!chip) return;
     state.memoryScopeFilter = chip.dataset.scope;
     document.querySelectorAll('#memory-scope-chips .chip').forEach((c) => c.classList.toggle('active', c === chip));
     renderMemoryNotes();
-  };
-  $('memory-search-input').oninput = renderMemoryNotes;
-  $('memory-sort-select').onchange = renderMemoryNotes;
-  $('add-note-btn').onclick = () => openNoteModal(null);
-  $('note-salience').oninput = (e) => { $('note-salience-val').textContent = Number(e.target.value).toFixed(2); };
-  $('note-modal-close').onclick = () => $('note-modal').classList.add('hidden');
-  $('note-modal-cancel').onclick = () => $('note-modal').classList.add('hidden');
-  $('note-modal-save').onclick = async () => {
+  });
+  bind('memory-search-input', 'oninput', renderMemoryNotes);
+  bind('memory-sort-select', 'onchange', renderMemoryNotes);
+  bind('add-note-btn', 'onclick', () => openNoteModal(null));
+  bind('note-salience', 'oninput', (e) => { $('note-salience-val').textContent = Number(e.target.value).toFixed(2); });
+  bind('note-modal-close', 'onclick', () => $('note-modal')?.classList.add('hidden'));
+  bind('note-modal-cancel', 'onclick', () => $('note-modal')?.classList.add('hidden'));
+  bind('note-modal-save', 'onclick', async () => {
     try {
       await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/memory/notes', {
         method: 'POST',
@@ -294,8 +300,8 @@ function buildEventBindingsSection(): string {
       toast('记忆已保存并同步 Markdown');
       await loadIdentity();
     } catch (e) { toast('保存失败: ' + e.message); }
-  };
-  $('memory-notes-list').onclick = async (e) => {
+  });
+  bind('memory-notes-list', 'onclick', async (e) => {
     const editBtn = e.target.closest('[data-note-edit]');
     const delBtn = e.target.closest('[data-note-del-key]');
     if (editBtn) {
@@ -313,11 +319,11 @@ function buildEventBindingsSection(): string {
         await loadIdentity();
       } catch (err) { toast('删除失败: ' + err.message); }
     }
-  };
+  });
 
   // Cron bindings
-  $('refresh-cron-btn').onclick = loadCronAndQuota;
-  $('create-cron-btn').onclick = async () => {
+  bind('refresh-cron-btn', 'onclick', loadCronAndQuota);
+  bind('create-cron-btn', 'onclick', async () => {
     try {
       await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/cron', {
         method: 'POST',
@@ -326,6 +332,7 @@ function buildEventBindingsSection(): string {
           schedule: $('cron-schedule').value.trim(),
           timezone: $('cron-tz').value.trim() || 'auto',
           jobType: $('cron-type').value,
+          executionMode: $('cron-exec-mode')?.value || 'acp',
           model: $('cron-model').value.trim() || null,
           silentToken: $('cron-silent').value.trim() || null,
           channelId: $('cron-channel').value.trim(),
@@ -338,8 +345,8 @@ function buildEventBindingsSection(): string {
       toast('定时任务已创建');
       await loadCronAndQuota();
     } catch (e) { toast('创建失败: ' + e.message); }
-  };
-  $('cron-list').onclick = async (e) => {
+  });
+  bind('cron-list', 'onclick', async (e) => {
     const runsBtn = e.target.closest('[data-cron-runs]');
     const editBtn = e.target.closest('[data-cron-edit]');
     const runBtn = e.target.closest('[data-cron-run]');
@@ -367,10 +374,10 @@ function buildEventBindingsSection(): string {
         await loadCronAndQuota();
       }
     } catch (err) { toast('操作失败: ' + err.message); }
-  };
-  $('cron-modal-close').onclick = () => $('cron-modal').classList.add('hidden');
-  $('cron-modal-cancel').onclick = () => $('cron-modal').classList.add('hidden');
-  $('cron-modal-save').onclick = async () => {
+  });
+  bind('cron-modal-close', 'onclick', () => $('cron-modal')?.classList.add('hidden'));
+  bind('cron-modal-cancel', 'onclick', () => $('cron-modal')?.classList.add('hidden'));
+  bind('cron-modal-save', 'onclick', async () => {
     const jobId = $('edit-cron-id').value;
     try {
       await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/cron/' + encodeURIComponent(jobId), {
@@ -380,6 +387,7 @@ function buildEventBindingsSection(): string {
           schedule: $('edit-cron-schedule').value.trim(),
           timezone: $('edit-cron-tz').value.trim() || 'auto',
           jobType: $('edit-cron-type').value,
+          executionMode: $('edit-cron-exec-mode')?.value || 'acp',
           model: $('edit-cron-model').value.trim() || null,
           silentToken: $('edit-cron-silent').value.trim() || null,
           channelId: $('edit-cron-channel').value.trim(),
@@ -394,8 +402,8 @@ function buildEventBindingsSection(): string {
       toast('定时任务已更新');
       await loadCronAndQuota();
     } catch (e) { toast('更新失败: ' + e.message); }
-  };
-  $('save-quota-btn').onclick = async () => {
+  });
+  bind('save-quota-btn', 'onclick', async () => {
     try {
       await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/quota-alert', {
         method: 'PATCH',
@@ -410,26 +418,26 @@ function buildEventBindingsSection(): string {
       });
       toast('额度预警规则已保存');
     } catch (e) { toast('保存失败: ' + e.message); }
-  };
-  $('check-quota-now-btn').onclick = async () => {
+  });
+  bind('check-quota-now-btn', 'onclick', async () => {
     try {
       const r = await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/quota-alert/check', {
         method: 'POST', body: { force: true },
       });
       toast('检测完成: 发现 ' + (r.findings?.length || 0) + ' 项告警，已通知=' + Boolean(r.notified));
     } catch (e) { toast('检测失败: ' + e.message); }
-  };
+  });
 
   // Evolution bindings
-  $('refresh-evo-btn').onclick = loadEvolution;
-  $('proposal-status-chips').onclick = (e) => {
+  bind('refresh-evo-btn', 'onclick', loadEvolution);
+  bind('proposal-status-chips', 'onclick', (e) => {
     const chip = e.target.closest('.chip[data-status]');
     if (!chip) return;
     state.proposalFilter = chip.dataset.status;
     document.querySelectorAll('#proposal-status-chips .chip').forEach((c) => c.classList.toggle('active', c === chip));
     renderProposals();
-  };
-  $('proposals-list').onclick = async (e) => {
+  });
+  bind('proposals-list', 'onclick', async (e) => {
     const btn = e.target.closest('[data-prop-act]');
     if (!btn) return;
     try {
@@ -437,8 +445,8 @@ function buildEventBindingsSection(): string {
       toast('提案已处理');
       await loadEvolution();
     } catch (err) { toast('处理失败: ' + err.message); }
-  };
-  $('git-log-box').onclick = async (e) => {
+  });
+  bind('git-log-box', 'onclick', async (e) => {
     const btn = e.target.closest('[data-rollback]');
     if (!btn || !confirm('确认回滚当前 Bot 状态到 ' + btn.dataset.rollback.slice(0, 7) + '？')) return;
     try {
@@ -448,11 +456,11 @@ function buildEventBindingsSection(): string {
       toast('已回滚并创建快照');
       await loadEvolution();
     } catch (err) { toast('回滚失败: ' + err.message); }
-  };
+  });
 
   // Webhooks bindings
-  $('refresh-hooks-btn').onclick = loadWebhooks;
-  $('create-hook-btn').onclick = async () => {
+  bind('refresh-hooks-btn', 'onclick', loadWebhooks);
+  bind('create-hook-btn', 'onclick', async () => {
     try {
       const res = await api('/api/v1/bots/' + encodeURIComponent(state.botId) + '/hooks', {
         method: 'POST',
@@ -477,8 +485,8 @@ function buildEventBindingsSection(): string {
       }
       await loadWebhooks();
     } catch (e) { toast('创建失败: ' + e.message); }
-  };
-  $('hooks-list').onclick = async (e) => {
+  });
+  bind('hooks-list', 'onclick', async (e) => {
     const copyBtn = e.target.closest('[data-hook-copy]');
     const togBtn = e.target.closest('[data-hook-toggle]');
     const delBtn = e.target.closest('[data-hook-del]');
@@ -499,36 +507,36 @@ function buildEventBindingsSection(): string {
         await loadWebhooks();
       }
     } catch (err) { toast('操作失败: ' + err.message); }
-  };
+  });
 
   // Logs bindings
-  $('log-level-chips').onclick = (e) => {
+  bind('log-level-chips', 'onclick', (e) => {
     const chip = e.target.closest('.chip[data-level]');
     if (!chip) return;
     state.logLevelFilter = chip.dataset.level;
     document.querySelectorAll('#log-level-chips .chip').forEach((c) => c.classList.toggle('active', c === chip));
     renderLogs();
-  };
-  $('log-filter-input').oninput = renderLogs;
-  $('log-pause-btn').onclick = () => {
+  });
+  bind('log-filter-input', 'oninput', renderLogs);
+  bind('log-pause-btn', 'onclick', () => {
     state.logPaused = !state.logPaused;
     $('log-pause-btn').textContent = state.logPaused ? '▶️ 继续滚动' : '⏸️ 暂停滚动';
-  };
-  $('log-clear-btn').onclick = () => { state.logs = []; renderLogs(); };
-  $('log-copy-btn').onclick = async () => {
+  });
+  bind('log-clear-btn', 'onclick', () => { state.logs = []; renderLogs(); });
+  bind('log-copy-btn', 'onclick', async () => {
     const text = state.logs.map((l) => new Date(l.ts).toISOString() + ' [' + l.level + '] ' + l.source + ': ' + l.message).join('\\n');
     try { await navigator.clipboard.writeText(text); toast('已复制 ' + state.logs.length + ' 条日志'); }
     catch { toast('复制失败'); }
-  };
+  });
 
   // Global keyboard shortcuts
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      $('note-modal').classList.add('hidden');
-      $('cron-modal').classList.add('hidden');
+      $('note-modal')?.classList.add('hidden');
+      $('cron-modal')?.classList.add('hidden');
       $('drain-modal')?.classList.add('hidden');
       $('watchdog-popover')?.classList.add('hidden');
-      $('sidebar').classList.remove('open');
+      $('sidebar')?.classList.remove('open');
     }
   });`;
 }

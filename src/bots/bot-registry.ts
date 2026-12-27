@@ -103,7 +103,7 @@ export class BotRegistry {
     });
 
     this.workspaceSync.syncBotWorkspace(config);
-    writeJsonAtomic(paths.configFile, config);
+    writeJsonAtomic(paths.configFile, config, { mode: 0o600 });
     writeTextAtomic(paths.soulFile, input.soulText ?? defaultSoulMd(config.name, config.description));
     writeTextAtomic(paths.userFile, defaultUserMd());
     writeTextAtomic(paths.memoryFile, defaultMemoryMd());
@@ -120,7 +120,7 @@ export class BotRegistry {
     }
     const paths = getBotPaths(botId, this.customHome);
     this.workspaceSync.syncBotWorkspace(updated);
-    writeJsonAtomic(paths.configFile, updated);
+    writeJsonAtomic(paths.configFile, updated, { mode: 0o600 });
     new GitVersioner(botId, this.customHome).snapshot(`[config] Update bot.json for ${botId}`);
     return updated;
   }
@@ -140,7 +140,7 @@ export class BotRegistry {
       },
     });
     const paths = getBotPaths(botId, this.customHome);
-    writeJsonAtomic(paths.configFile, updated);
+    writeJsonAtomic(paths.configFile, updated, { mode: 0o600 });
     return updated;
   }
 

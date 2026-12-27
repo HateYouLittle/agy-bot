@@ -105,6 +105,12 @@ export function renderCronModal(): string {
           <option value="usage_report">usage_report (额度报告)</option>
         </select>
       </div>
+      <div class="field"><label>执行模式</label>
+        <select id="edit-cron-exec-mode">
+          <option value="acp">acp (复用 ACP 会话)</option>
+          <option value="headless">headless (独立 CLI)</option>
+        </select>
+      </div>
       <div class="field"><label>覆盖模型 (可选)</label><input id="edit-cron-model" placeholder="如 gemini-helium-medium" /></div>
       <div class="field"><label>静默标记</label><input id="edit-cron-silent" placeholder="[NO_ALERT]" /></div>
       <div class="field"><label>渠道 ID</label><input id="edit-cron-channel" /></div>
@@ -217,6 +223,7 @@ export function renderOverviewSection(): string {
                 <option value="medium">medium</option>
                 <option value="high">high</option>
                 <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
               </select>
             </div>
             <div class="field"><label>默认执行模式 (defaultMode)</label>
@@ -336,6 +343,12 @@ export function renderCronSection(): string {
                 <option value="prompt">prompt (AI执行)</option>
                 <option value="text">text (纯文本零消耗)</option>
                 <option value="usage_report">usage_report (额度报告)</option>
+              </select>
+            </div>
+            <div class="field"><label>执行模式</label>
+              <select id="cron-exec-mode">
+                <option value="acp">acp (复用 ACP 会话)</option>
+                <option value="headless">headless (独立 CLI)</option>
               </select>
             </div>
             <div class="field"><label>覆盖模型 (可选)</label><input id="cron-model" placeholder="如 gemini-helium-medium" /></div>

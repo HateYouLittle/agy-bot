@@ -1417,6 +1417,7 @@ export function buildCli(): Command {
         targetBotId: toBot,
         task,
         mode: opts.async ? 'async' : 'sync',
+        sourceChatKey: `cli:${fromBot}`,
       };
       if (opts.continue) body.continueLatest = true;
       if (opts.session !== undefined && String(opts.session).trim()) {
