@@ -4,6 +4,11 @@ import { getBotPaths } from '../config/paths.js';
 import { ensureDir } from '../config/store.js';
 import { basename, dirname } from 'node:path';
 import {
+  DelegationStore,
+  type DelegationSessionRecord,
+  type UpsertDelegationSessionInput,
+} from './delegation-store.js';
+import {
   TaskLedgerStore,
   type CreateTaskInput,
   type FinishTaskOutcome,
@@ -17,6 +22,7 @@ import {
 
 export type {
   CreateTaskInput,
+  DelegationSessionRecord,
   FinishTaskOutcome,
   ListTasksOptions,
   TaskKind,
@@ -24,6 +30,7 @@ export type {
   TaskStatus,
   TerminalTaskStatus,
   UpdateTaskPatch,
+  UpsertDelegationSessionInput,
 };
 
 export interface SessionRecord {
@@ -168,6 +175,7 @@ export interface QuotaAlertStateRecord {
 export class BotSqliteStore {
   private readonly db: DatabaseSync;
   readonly taskLedger: TaskLedgerStore;
+  readonly delegationStore: DelegationStore;
   private ftsEnabled = false;
 
   constructor(dbPath: string, botId?: string) {
@@ -180,6 +188,7 @@ export class BotSqliteStore {
     const resolvedBotId =
       botId?.trim() || (dirName && dirName !== '.' && dirName !== '/' ? dirName : 'default');
     this.taskLedger = new TaskLedgerStore(this.db, resolvedBotId);
+    this.delegationStore = new DelegationStore(this.db, resolvedBotId);
   }
 
   static forBot(botId: string, customHome?: string): BotSqliteStore {
@@ -1202,6 +1211,20 @@ export class BotSqliteStore {
 
   markRunningTasksInterrupted(reason?: string): number {
     return this.taskLedger.markRunningTasksInterrupted(reason);
+  }
+
+  // ── Delegation Session Forwarding Methods ────────────────────────────────
+
+  getDelegationSession(sourceChatKey: string, targetBotId: string): DelegationSessionRecord | null {
+    return this.delegationStore.getSession(sourceChatKey, targetBotId);
+  }
+
+  upsertDelegationSession(input: UpsertDelegationSessionInput): DelegationSessionRecord {
+    return this.delegationStore.upsertSession(input);
+  }
+
+  listDelegationSessions(limit?: number): DelegationSessionRecord[] {
+    return this.delegationStore.listSessions(limit);
   }
 
   // ── Webhook Run History ──────────────────────────────────────────────────
