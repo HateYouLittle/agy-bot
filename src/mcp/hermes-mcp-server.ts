@@ -4,6 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { BotRegistry } from '../bots/bot-registry.js';
+import type { BotConfig } from '../config/schema.js';
 import { getBotPaths } from '../config/paths.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
 import { syncBotMemoryMarkdown } from '../memory/markdown-sync.js';
@@ -85,6 +86,253 @@ async function notifyControlPlane(
   } catch {
     // Non-fatal: SQLite state still holds the record
   }
+}
+
+export function parseCallChainEnv(raw?: string): string[] {
+  const trimmed = raw?.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((item) => (typeof item === 'string' ? item.trim() : ''))
+          .filter(Boolean);
+      }
+    } catch {
+      // Fall through to comma-separated parsing
+    }
+  }
+  return trimmed
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function getControlPlaneConfig(): { baseUrl: string; token: string } | null {
+  const rawUrl = process.env.AGY_BOT_CONTROL_URL?.trim();
+  const token = process.env.AGY_BOT_CONTROL_TOKEN?.trim();
+  if (!rawUrl || !token) return null;
+  return { baseUrl: rawUrl.replace(/\/+$/, ''), token };
+}
+
+async function callControlPlaneJson(
+  method: 'GET' | 'POST',
+  path: string,
+  body?: Record<string, unknown>,
+): Promise<
+  | { ok: true; status: number; data: unknown }
+  | { ok: false; status: number; error: string }
+> {
+  const cfg = getControlPlaneConfig();
+  if (!cfg) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Control plane unavailable: AGY_BOT_CONTROL_URL or AGY_BOT_CONTROL_TOKEN is not set',
+    };
+  }
+  try {
+    const res = await fetch(`${cfg.baseUrl}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${cfg.token}`,
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = { raw: text };
+      }
+    }
+    if (!res.ok) {
+      const errMsg =
+        parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
+          ? (parsed as { error: string }).error
+          : `Control plane returned HTTP ${res.status}`;
+      return { ok: false, status: res.status, error: errMsg };
+    }
+    return { ok: true, status: res.status, data: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      error: `Control plane request failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+function loadBotConfigSafe(botId: string, customHome?: string): BotConfig | null {
+  try {
+    return new BotRegistry(customHome).getBot(botId);
+  } catch {
+    return null;
+  }
+}
+
+function formatToolJson(payload: unknown, isError = false) {
+  return {
+    ...(isError ? { isError: true } : {}),
+    content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }],
+  };
+}
+
+function registerDelegationTools(
+  server: McpServer,
+  botId: string,
+  bot: BotConfig,
+  customHome?: string,
+): void {
+  const allowedTargets = bot.delegation.allowedTargets;
+
+  server.tool(
+    'bot_list',
+    'List target bots that this bot is explicitly allowed to delegate tasks to, including their runtime status.',
+    {},
+    async () => {
+      if (!getControlPlaneConfig()) {
+        const registry = new BotRegistry(customHome);
+        const targets = allowedTargets.map((targetId) => {
+          try {
+            const target = registry.getBot(targetId);
+            return {
+              id: target.id,
+              name: target.name,
+              description: target.description,
+              running: false,
+              activeTurns: 0,
+            };
+          } catch {
+            return {
+              id: targetId,
+              name: targetId,
+              description: '',
+              running: false,
+              activeTurns: 0,
+            };
+          }
+        });
+        return formatToolJson({ targets, source: 'registry-fallback' });
+      }
+
+      const res = await callControlPlaneJson(
+        'GET',
+        `/api/v1/internal/delegations/targets?botId=${encodeURIComponent(botId)}`,
+      );
+      if (!res.ok) {
+        return formatToolJson({ ok: false, status: res.status, error: res.error }, true);
+      }
+      return formatToolJson(res.data);
+    },
+  );
+
+  server.tool(
+    'bot_delegate',
+    'Delegate a scoped subtask to an allowlisted target bot in sync or async mode.',
+    {
+      targetBotId: z.string().min(1),
+      task: z.string().min(1),
+      mode: z.enum(['sync', 'async']).optional(),
+      sessionId: z.string().min(1).optional(),
+      continueLatest: z.boolean().optional(),
+      timeoutSec: z.number().int().min(1).max(86400).optional(),
+    },
+    async ({ targetBotId, task, mode, sessionId, continueLatest, timeoutSec }) => {
+      if (!allowedTargets.includes(targetBotId)) {
+        return formatToolJson(
+          {
+            ok: false,
+            error: `Delegation denied: target "${targetBotId}" is not in allowedTargets for bot "${botId}"`,
+          },
+          true,
+        );
+      }
+
+      const callChain = parseCallChainEnv(process.env.AGY_BOT_CALL_CHAIN);
+      const originChatTypeRaw = process.env.AGY_BOT_ORIGIN_CHAT_TYPE;
+      const originChatType =
+        originChatTypeRaw === 'p2p' || originChatTypeRaw === 'group'
+          ? originChatTypeRaw
+          : undefined;
+
+      const payload: Record<string, unknown> = {
+        sourceBotId: botId,
+        targetBotId,
+        task,
+      };
+      if (mode !== undefined) payload.mode = mode;
+      if (sessionId !== undefined) payload.sessionId = sessionId;
+      if (continueLatest !== undefined) payload.continueLatest = continueLatest;
+      if (timeoutSec !== undefined) payload.timeoutSec = timeoutSec;
+      if (callChain.length > 0) payload.callChain = callChain;
+      if (process.env.AGY_BOT_PARENT_TASK_ID) {
+        payload.parentTaskId = process.env.AGY_BOT_PARENT_TASK_ID;
+      }
+      if (process.env.AGY_BOT_CHAT_KEY) {
+        payload.sourceChatKey = process.env.AGY_BOT_CHAT_KEY;
+      }
+      if (process.env.AGY_BOT_ORIGIN_CHANNEL_ID) {
+        payload.originChannelId = process.env.AGY_BOT_ORIGIN_CHANNEL_ID;
+      }
+      if (process.env.AGY_BOT_ORIGIN_CHAT_ID) {
+        payload.originChatId = process.env.AGY_BOT_ORIGIN_CHAT_ID;
+      }
+      if (originChatType) {
+        payload.originChatType = originChatType;
+      }
+      if (process.env.AGY_BOT_ORIGIN_USER_ID) {
+        payload.originUserId = process.env.AGY_BOT_ORIGIN_USER_ID;
+      }
+
+      const res = await callControlPlaneJson('POST', '/api/v1/internal/delegations/run', payload);
+      if (!res.ok) {
+        return formatToolJson({ ok: false, status: res.status, error: res.error }, true);
+      }
+      return formatToolJson(res.data);
+    },
+  );
+
+  server.tool(
+    'bot_task_status',
+    'Query the status, summary, and artifacts of a delegated task by taskId.',
+    {
+      taskId: z.string().min(1),
+    },
+    async ({ taskId }) => {
+      const res = await callControlPlaneJson(
+        'GET',
+        `/api/v1/internal/delegations/tasks/${encodeURIComponent(taskId)}?botId=${encodeURIComponent(botId)}`,
+      );
+      if (!res.ok) {
+        return formatToolJson({ ok: false, status: res.status, error: res.error }, true);
+      }
+      return formatToolJson(res.data);
+    },
+  );
+
+  server.tool(
+    'bot_task_cancel',
+    'Cancel an active delegated task by taskId.',
+    {
+      taskId: z.string().min(1),
+    },
+    async ({ taskId }) => {
+      const res = await callControlPlaneJson(
+        'POST',
+        `/api/v1/internal/delegations/tasks/${encodeURIComponent(taskId)}/cancel`,
+        { botId },
+      );
+      if (!res.ok) {
+        return formatToolJson({ ok: false, status: res.status, error: res.error }, true);
+      }
+      return formatToolJson(res.data);
+    },
+  );
 }
 
 export function createHermesMcpServer(botId: string, customHome?: string): McpServer {
@@ -346,6 +594,11 @@ export function createHermesMcpServer(botId: string, customHome?: string): McpSe
       };
     },
   );
+
+  const botConfig = loadBotConfigSafe(botId, customHome);
+  if (botConfig?.delegation?.enabled && botConfig.delegation.allowedTargets.length > 0) {
+    registerDelegationTools(server, botId, botConfig, customHome);
+  }
 
   return server;
 }

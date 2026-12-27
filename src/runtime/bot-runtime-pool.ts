@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { BotRegistry } from '../bots/bot-registry.js';
-import { WorkspaceSync } from '../bots/workspace-sync.js';
+import { WorkspaceSync, type DelegationMcpContext } from '../bots/workspace-sync.js';
 import { detectAgyBinary, getBotPaths } from '../config/paths.js';
 import { loadGlobalConfig } from '../config/store.js';
 import { AcpClient } from './acp-client.js';
@@ -307,12 +307,17 @@ export class BotRuntimePool {
     await Promise.all(all.map((c) => c.stop()));
   }
 
-  buildMcpServers(botId: string, activeTurnChatKey?: string) {
+  buildMcpServers(
+    botId: string,
+    activeTurnChatKey?: string,
+    delegationContext?: DelegationMcpContext,
+  ) {
     const bot = new BotRegistry(this.options.customHome).getBot(botId);
     return new WorkspaceSync(this.options.customHome).buildAcpMcpServers(bot, {
       controlUrl: this.options.controlUrl,
       controlToken: this.options.controlToken,
       activeTurnChatKey,
+      delegationContext,
     });
   }
 
