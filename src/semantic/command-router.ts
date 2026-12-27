@@ -10,7 +10,7 @@ import {
   formatMemoryHealthMarkdown,
   type MemoryCompactionResult,
 } from '../evolution/memory-consolidator.js';
-import type { CronJobType, EvolutionProposalRecord } from '../memory/sqlite-store.js';
+import type { CronJobType, EvolutionProposalRecord, TaskRunRecord } from '../memory/sqlite-store.js';
 import type { AcpConfigOption } from '../runtime/acp-protocol.js';
 import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
 import {
@@ -42,6 +42,7 @@ export interface CommandDependencies {
     botId: string,
     opts?: { dryRun?: boolean; force?: boolean },
   ) => Promise<{ result: MemoryCompactionResult; markdown: string }>;
+  onCancelTask?: (botId: string, taskId: string) => Promise<boolean> | boolean;
   fetchUsage?: (botId: string) => Promise<AgyUsageResult>;
 }
 
@@ -79,6 +80,7 @@ const BYPASS_COMMANDS = new Set([
   'wx',
   'cron',
   'quota',
+  'tasks',
 ]);
 
 export interface ParsedCronAddInput {
@@ -379,7 +381,17 @@ export class CommandRouter {
       }
 
       case 'model': {
+        const fbMatch = /^fallback(?:\s+([\s\S]*))?$/i.exec(parsed.args.trim());
+        if (fbMatch) {
+          await this.handleModelFallbackCommand(adapter, target, fbMatch[1] ?? '');
+          return true;
+        }
         await this.handleConfigSwitch(adapter, target, 'model', parsed.args, ensureSession);
+        return true;
+      }
+
+      case 'tasks': {
+        await this.handleTasksCommand(adapter, target, parsed.args);
         return true;
       }
 
@@ -714,6 +726,8 @@ export class CommandRouter {
                 '',
                 '**模型、审批与记忆**',
                 '- `/model [名称或序号]` / `/effort [等级]` / `/permission [模式]`',
+                '- `/model fallback [list|set|on|off|clear|quota]`：配置备用模型自动回退',
+                '- `/tasks [active|recent|cancel <ID>]`：查看或取消任务',
                 '- `/approval [smart|turbo|strict]`（快捷 `/turbo`、`/smart`）',
                 '- `/steer <指令>`：运行中补充纠偏',
                 '- `/memory [关键词|stats|compact]` / `/skills [audit]` / `/evo [list|show|approve|reject]`',
@@ -727,6 +741,8 @@ export class CommandRouter {
                 '- `/stop`（短别名 `/x`）：立即停止当前正在运行的任务',
                 '- `/steer <指令>`：在任务运行中补充纠偏指令',
                 '- `/model [名称或序号]`：查看或切换模型（自动保存为当前 Bot 默认）',
+                '- `/model fallback [list|set <m1,m2>|on|off|clear|quota <pct>]`：配置备用模型与低额度自动回退',
+                '- `/tasks [active|recent|cancel <ID>]`：查看或取消活跃/近期任务',
                 '- `/effort [等级或序号]`：查看或切换推理深度（自动保存为当前 Bot 默认）',
                 '- `/permission [模式或序号]`：查看或切换执行模式（`default` / `accept-edits` / `auto` / `plan`，自动保存为默认）',
                 '- `/approval [smart|turbo|strict]`（快捷 `/turbo`、`/smart`）：切换工具审批策略（自动保存为默认）',
@@ -1569,6 +1585,286 @@ export class CommandRouter {
 
     this.usageInFlight.set(botId, task);
     return await task;
+  }
+
+  private resolveTaskByRef(
+    tasks: TaskRunRecord[],
+    rawRef: string,
+  ): { task?: TaskRunRecord; error?: string } {
+    const ref = rawRef.trim();
+    if (!ref) return { error: '请提供任务 ID 或唯一前缀。' };
+    const exact = tasks.find((t) => t.taskId === ref);
+    if (exact) return { task: exact };
+    const lowered = ref.toLowerCase();
+    const matches = tasks.filter((t) => t.taskId.toLowerCase().startsWith(lowered));
+    if (matches.length === 1) return { task: matches[0] };
+    if (matches.length > 1) {
+      const candidates = matches
+        .slice(0, 5)
+        .map((t) => `\`${t.taskId.slice(0, 12)}\``)
+        .join('、');
+      return { error: `匹配到多个任务（${candidates}），请提供更完整的任务 ID。` };
+    }
+    return { error: `未找到任务 \`${ref}\`。` };
+  }
+
+  private formatTaskDuration(ms?: number | null): string {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
+    if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
+    const sec = ms / 1000;
+    if (sec < 60) return `${sec.toFixed(1)}s`;
+    const min = Math.floor(sec / 60);
+    const remSec = Math.round(sec % 60);
+    return `${min}m${remSec}s`;
+  }
+
+  private formatTaskLine(task: TaskRunRecord): string {
+    const iconMap: Record<TaskRunRecord['status'], string> = {
+      queued: '🕒',
+      running: '⏳',
+      succeeded: '✅',
+      failed: '❌',
+      cancelled: '🛑',
+      interrupted: '⚠️',
+    };
+    const icon = iconMap[task.status] ?? '•';
+    const shortId = task.taskId.slice(0, 12);
+    const modelLabel =
+      task.fallbackReason && task.actualModel
+        ? `\`${task.actualModel}\` ↳ from \`${task.requestedModel ?? 'default'}\``
+        : task.actualModel && task.requestedModel && task.actualModel !== task.requestedModel
+          ? `\`${task.actualModel}\` (req \`${task.requestedModel}\`)`
+          : `\`${task.actualModel ?? task.requestedModel ?? 'default'}\``;
+    const duration =
+      task.status === 'running' || task.status === 'queued'
+        ? this.formatTaskDuration(Date.now() - task.startedAt)
+        : this.formatTaskDuration(task.durationMs);
+    const titlePart = task.title ? ` — ${task.title.slice(0, 40)}` : '';
+    const errPart =
+      task.errorMessage && (task.status === 'failed' || task.status === 'interrupted')
+        ? `\n   错误：${task.errorMessage.slice(0, 100)}`
+        : task.fallbackReason
+          ? `\n   回退：${task.fallbackReason.slice(0, 100)}`
+          : '';
+    return `${icon} \`${shortId}\` · \`${task.kind}\` · ${modelLabel} · ${duration}${titlePart}${errPart}`;
+  }
+
+  private async handleTasksCommand(
+    adapter: ChannelAdapter,
+    target: DeliveryTarget,
+    args: string,
+  ): Promise<void> {
+    const botId = adapter.botId;
+    const bot = new BotRegistry(this.deps.customHome).getBot(botId);
+    const store = this.deps.sessionStore.getStore(botId);
+    const trimmed = args.trim();
+    const match = /^([a-zA-Z-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+    const sub = (match?.[1] ?? 'recent').toLowerCase();
+    const rest = (match?.[2] ?? '').trim();
+
+    if (sub === 'active' || sub === 'running') {
+      const tasks = store.listTaskRuns({ activeOnly: true, limit: 20 });
+      if (tasks.length === 0) {
+        await adapter.sendText(target, '当前没有正在运行或排队中的任务。');
+        return;
+      }
+      const lines = tasks.map((t) => this.formatTaskLine(t));
+      lines.push('', '_发送 `/tasks cancel <任务ID或前缀>` 可取消活跃任务。_');
+      await adapter.sendStatusCard(target, `活跃任务 · ${bot.name} (${tasks.length})`, lines.join('\n'));
+      return;
+    }
+
+    if (sub === 'recent' || sub === 'list' || sub === 'ls') {
+      const tasks = store.listTaskRuns({ limit: 10 });
+      if (tasks.length === 0) {
+        await adapter.sendText(target, '暂无任务记录。');
+        return;
+      }
+      const lines = tasks.map((t) => this.formatTaskLine(t));
+      lines.push('', '_发送 `/tasks active` 仅看活跃任务，`/tasks cancel <ID>` 取消任务。_');
+      await adapter.sendStatusCard(target, `近期任务 · ${bot.name} (${tasks.length})`, lines.join('\n'));
+      return;
+    }
+
+    if (sub === 'cancel' || sub === 'stop' || sub === 'abort') {
+      if (!rest) {
+        await adapter.sendText(target, '用法：`/tasks cancel <任务 ID 或唯一前缀>`');
+        return;
+      }
+      const resolved = this.resolveTaskByRef(store.listTaskRuns({ limit: 200 }), rest);
+      if (!resolved.task) {
+        await adapter.sendText(target, `❌ ${resolved.error ?? '未找到任务。'}`);
+        return;
+      }
+      const task = resolved.task;
+      if (task.status !== 'queued' && task.status !== 'running') {
+        await adapter.sendText(
+          target,
+          `任务 \`${task.taskId.slice(0, 12)}\` 已结束（当前状态：\`${task.status}\`），无需取消。`,
+        );
+        return;
+      }
+      let cancelled = false;
+      if (this.deps.onCancelTask) {
+        cancelled = Boolean(await this.deps.onCancelTask(botId, task.taskId));
+      }
+      if (!cancelled) {
+        store.finishTaskRun(task.taskId, {
+          status: 'cancelled',
+          errorMessage: 'Cancelled via /tasks cancel',
+        });
+      }
+      await adapter.sendText(target, `🛑 已取消任务 \`${task.taskId.slice(0, 12)}\`（\`${task.kind}\`）。`);
+      return;
+    }
+
+    await adapter.sendStatusCard(
+      target,
+      '📋 /tasks 任务管理用法',
+      [
+        '- `/tasks` 或 `/tasks recent` — 查看最近 10 条任务记录',
+        '- `/tasks active` — 查看当前活跃/排队中的任务',
+        '- `/tasks cancel <taskId>` — 按完整 ID 或唯一前缀取消活跃任务',
+      ].join('\n'),
+    );
+  }
+
+  private async handleModelFallbackCommand(
+    adapter: ChannelAdapter,
+    target: DeliveryTarget,
+    args: string,
+  ): Promise<void> {
+    const botId = adapter.botId;
+    const registry = new BotRegistry(this.deps.customHome);
+    const trimmed = args.trim();
+    const match = /^([a-zA-Z-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+    const sub = (match?.[1] ?? 'list').toLowerCase();
+    const rest = (match?.[2] ?? '').trim();
+
+    if (sub === 'list' || sub === 'show' || sub === 'status') {
+      const bot = registry.getBot(botId);
+      const fb = bot.runtime.autoFallback;
+      const models = bot.runtime.fallbackModels;
+      const md = [
+        `- **自动回退**: ${fb.enabled ? '✅ 已开启' : '⏸️ 已关闭'}`,
+        `- **主模型**: \`${bot.runtime.defaultModel ?? 'default'}\``,
+        `- **备用模型链 (${models.length})**: ${models.length ? models.map((m) => `\`${m}\``).join(' → ') : '_未配置_'}`,
+        `- **低额度预切换阈值**: ${fb.onQuotaBelowPct > 0 ? `≤ ${fb.onQuotaBelowPct}%` : '关闭 (0%)'}`,
+        `- **触发错误类型**: ${fb.onErrors.map((e) => `\`${e}\``).join('、') || '_无_'}`,
+        `- **回退提示**: ${fb.notifyOnFallback ? '开启' : '关闭'}`,
+        '',
+        '**用法**：',
+        '- `/model fallback set <m1,m2,...>` — 设置备用模型顺序',
+        '- `/model fallback on` / `off` — 开启或关闭自动回退',
+        '- `/model fallback quota <0-95>` — 设置低额度预切换阈值（%）',
+        '- `/model fallback clear` — 清空备用模型链',
+      ].join('\n');
+      await adapter.sendStatusCard(target, `模型回退配置 — ${bot.name}`, md);
+      return;
+    }
+
+    if (sub === 'set') {
+      const models = Array.from(
+        new Set(
+          rest
+            .split(',')
+            .map((m) => m.trim())
+            .filter(Boolean),
+        ),
+      );
+      if (models.length === 0) {
+        await adapter.sendText(target, '用法：`/model fallback set <m1,m2,...>`');
+        return;
+      }
+      const updated = registry.updateBot(botId, (current) => ({
+        ...current,
+        runtime: {
+          ...current.runtime,
+          fallbackModels: models,
+        },
+      }));
+      await adapter.sendText(
+        target,
+        `✅ 已保存备用模型链：${updated.runtime.fallbackModels.map((m) => `\`${m}\``).join(' → ')}${updated.runtime.autoFallback.enabled ? '' : '\n_提示：当前自动回退为关闭状态，可发送 `/model fallback on` 开启。_'}`,
+      );
+      return;
+    }
+
+    if (sub === 'on' || sub === 'enable') {
+      const updated = registry.updateBot(botId, (current) => ({
+        ...current,
+        runtime: {
+          ...current.runtime,
+          autoFallback: {
+            ...current.runtime.autoFallback,
+            enabled: true,
+          },
+        },
+      }));
+      const note =
+        updated.runtime.fallbackModels.length === 0
+          ? '\n_提示：尚未配置备用模型，请发送 `/model fallback set <m1,m2,...>` 添加。_'
+          : `\n当前备用链：${updated.runtime.fallbackModels.map((m) => `\`${m}\``).join(' → ')}`;
+      await adapter.sendText(target, `✅ 已开启自动模型回退。${note}`);
+      return;
+    }
+
+    if (sub === 'off' || sub === 'disable') {
+      registry.updateBot(botId, (current) => ({
+        ...current,
+        runtime: {
+          ...current.runtime,
+          autoFallback: {
+            ...current.runtime.autoFallback,
+            enabled: false,
+          },
+        },
+      }));
+      await adapter.sendText(target, '⏸️ 已关闭自动模型回退。');
+      return;
+    }
+
+    if (sub === 'clear') {
+      registry.updateBot(botId, (current) => ({
+        ...current,
+        runtime: {
+          ...current.runtime,
+          fallbackModels: [],
+        },
+      }));
+      await adapter.sendText(target, '🗑️ 已清空备用模型链。');
+      return;
+    }
+
+    if (sub === 'quota') {
+      const pct = Number(rest);
+      if (!rest || !Number.isInteger(pct) || pct < 0 || pct > 95) {
+        await adapter.sendText(target, '❌ 阈值需为 `0–95` 的整数百分比（`0` 表示关闭低额度预切换）。');
+        return;
+      }
+      registry.updateBot(botId, (current) => ({
+        ...current,
+        runtime: {
+          ...current.runtime,
+          autoFallback: {
+            ...current.runtime.autoFallback,
+            onQuotaBelowPct: pct,
+          },
+        },
+      }));
+      await adapter.sendText(
+        target,
+        pct === 0
+          ? '✅ 已关闭低额度预切换（仅在请求报错时触发回退）。'
+          : `✅ 已将低额度预切换阈值设置为 \`${pct}%\`。`,
+      );
+      return;
+    }
+
+    await adapter.sendText(
+      target,
+      '用法：`/model fallback [list|set <m1,m2,...>|on|off|clear|quota <pct>]`',
+    );
   }
 
   private async handleConfigSwitch(

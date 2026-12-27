@@ -32,6 +32,11 @@ export type QuestionHandler = (
   params: AcpQuestionParams,
 ) => Promise<Record<string, unknown>>;
 
+export interface SessionInteractionHandlers {
+  onPermission?: PermissionHandler;
+  onQuestion?: QuestionHandler;
+}
+
 interface PendingRequestEntry {
   method: string;
   sessionId?: string;
@@ -52,6 +57,7 @@ export class AcpClient extends EventEmitter {
   private initialized = false;
   private permissionHandler: PermissionHandler | null = null;
   private questionHandler: QuestionHandler | null = null;
+  private readonly sessionHandlers = new Map<string, SessionInteractionHandlers>();
   private static readonly MAX_STDOUT_BUFFER_CHARS = 16 * 1024 * 1024;
 
   constructor(private readonly options: AcpClientOptions) {
@@ -72,6 +78,23 @@ export class AcpClient extends EventEmitter {
 
   setQuestionHandler(handler: QuestionHandler): void {
     this.questionHandler = handler;
+  }
+
+  /**
+   * Registers per-session permission/question handlers that take precedence over global handlers.
+   * Returns an idempotent disposer that only removes this registration if it is still active.
+   */
+  registerSessionHandlers(sessionId: string, handlers: SessionInteractionHandlers): () => void {
+    const entry: SessionInteractionHandlers = { ...handlers };
+    this.sessionHandlers.set(sessionId, entry);
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      if (this.sessionHandlers.get(sessionId) === entry) {
+        this.sessionHandlers.delete(sessionId);
+      }
+    };
   }
 
   async start(): Promise<void> {
@@ -133,6 +156,7 @@ export class AcpClient extends EventEmitter {
       proc.on('exit', (code, signal) => {
         this.proc = null;
         this.initialized = false;
+        this.sessionHandlers.clear();
         const reason = new Error(
           `agy acp exited (code=${code}, signal=${signal})${this.stderrTail.length ? `: ${this.stderrTail.slice(-5).join(' | ')}` : ''}`,
         );
@@ -401,10 +425,14 @@ export class AcpClient extends EventEmitter {
     try {
       if (method === 'session/request_permission') {
         const permParams = params as AcpRequestPermissionParams;
-        if (this.permissionHandler) {
+        const sessionHandler = reqSessionId
+          ? this.sessionHandlers.get(reqSessionId)?.onPermission
+          : undefined;
+        const handler = sessionHandler ?? this.permissionHandler;
+        if (handler) {
           if (reqSessionId) this.pauseSessionPending(reqSessionId);
           try {
-            const outcome = await this.permissionHandler(permParams);
+            const outcome = await handler(permParams);
             sendReply(outcome);
           } finally {
             if (reqSessionId) this.resumeSessionPending(reqSessionId);
@@ -421,10 +449,14 @@ export class AcpClient extends EventEmitter {
       }
 
       if (method === 'elicitation/create' || method.includes('question') || method.includes('elicit')) {
-        if (this.questionHandler) {
+        const sessionHandler = reqSessionId
+          ? this.sessionHandlers.get(reqSessionId)?.onQuestion
+          : undefined;
+        const handler = sessionHandler ?? this.questionHandler;
+        if (handler) {
           if (reqSessionId) this.pauseSessionPending(reqSessionId);
           try {
-            const answer = await this.questionHandler(method, (params ?? {}) as AcpQuestionParams);
+            const answer = await handler(method, (params ?? {}) as AcpQuestionParams);
             sendReply(answer);
           } finally {
             if (reqSessionId) this.resumeSessionPending(reqSessionId);

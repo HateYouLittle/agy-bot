@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { detectSkillNamesFromToolEvent } from '../bots/skill-auditor.js';
 import { ensureIsolatedDirPermissions } from '../bots/workspace-sync.js';
@@ -15,6 +14,8 @@ import type {
   AcpStreamEvent,
 } from '../runtime/acp-protocol.js';
 import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
+import { DrainInProgressError, type GatewayDrainer } from '../runtime/gateway-drainer.js';
+import type { ModelRouter } from '../runtime/model-router.js';
 import { composeSystemPromptAppend } from '../runtime/prompt-composer.js';
 import type { SchedulerService } from '../scheduler/cron-service.js';
 import { BusyTurnDispatcher } from './busy-dispatcher.js';
@@ -27,20 +28,16 @@ import {
   resolveBase64ImageMimeType,
   stripBase64DataUrlPrefix,
 } from './image-mime.js';
-import { evaluateChannelAccess, evaluateInboundPreflightAccess } from './router.js';
+import { InteractionBridge } from './interaction-bridge.js';
 import type { SessionStore } from './session-store.js';
 import type {
-  ApprovalDecision,
-  ApprovalPrompt,
   CardActionEvent,
   ChannelStreamHandle,
   DeliveryTarget,
   InboundMessage,
-  InteractiveCardRef,
   OutboundArtifact,
-  QuestionAnswer,
-  QuestionPrompt,
 } from './types.js';
+import { evaluateChannelAccess } from './router.js';
 
 export function buildWeixinMobileFormattingHint(renderMode: 'native' | 'plain' = 'native'): string {
   if (renderMode === 'plain') {
@@ -61,14 +58,37 @@ This conversation is delivered to a Weixin mobile client with native Markdown su
 
 export const WEIXIN_MOBILE_FORMATTING_HINT = buildWeixinMobileFormattingHint('native');
 
-interface PendingInteraction {
-  kind: 'approval' | 'question';
+const DRAINING_NOTICE = '网关正在优雅排空重启，请稍后重试';
+
+interface ActiveTaskCancelEntry {
   botId: string;
+  taskId: string;
+  chatKey: string;
   sessionId: string;
-  target: DeliveryTarget;
-  cardRef: InteractiveCardRef;
-  prompt: ApprovalPrompt | QuestionPrompt;
-  resolve: (value: unknown) => void;
+  cancel: () => Promise<void>;
+}
+
+function hasRegisterSessionHandlers(
+  client: AcpClient,
+): client is AcpClient & {
+  registerSessionHandlers: AcpClient['registerSessionHandlers'];
+} {
+  return typeof (client as Partial<AcpClient>).registerSessionHandlers === 'function';
+}
+
+function summarizeTaskTitle(text: string, maxChars = 100): string {
+  const firstLine = text.replace(/\s+/g, ' ').trim();
+  if (!firstLine) return 'IM Turn';
+  return firstLine.length <= maxChars ? firstLine : `${firstLine.slice(0, maxChars - 1)}…`;
+}
+
+function rejectPermissionOutcome(
+  params: AcpRequestPermissionParams,
+): { outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } } {
+  const rejectOpt = params.options.find((o) => o.kind.startsWith('reject'));
+  return rejectOpt
+    ? { outcome: { outcome: 'selected', optionId: rejectOpt.optionId } }
+    : { outcome: { outcome: 'cancelled' } };
 }
 
 /** Build ACP prompt content blocks from an inbound message, normalizing image MIME types by magic bytes. */
@@ -282,6 +302,9 @@ export interface TurnCoordinatorOptions {
   channelManager: ChannelManager;
   scheduler?: SchedulerService;
   dispatcher?: BusyTurnDispatcher;
+  modelRouter?: ModelRouter;
+  drainer?: GatewayDrainer;
+  onEvent?: (event: { type: string; data: unknown }) => void;
   onTurnCompleted?: (payload: TurnCompletedHookPayload) => void;
   onEvolveRequested?: (botId: string, target: DeliveryTarget) => Promise<string>;
   onMemoryCompactRequested?: (
@@ -297,12 +320,14 @@ export interface TurnCoordinatorOptions {
 export class TurnCoordinator {
   readonly dispatcher: BusyTurnDispatcher;
   readonly commandRouter: CommandRouter;
-  private readonly pendingInteractions = new Map<string, PendingInteraction>();
+  readonly interactionBridge: InteractionBridge;
   private readonly loadedSessions = new WeakMap<AcpClient, Set<string>>();
+  private readonly activeTaskCancels = new Map<string, ActiveTaskCancelEntry>();
   private readonly activeSessionTargets = new Map<
     string,
     {
       botId: string;
+      taskId: string;
       adapter: ChannelAdapter;
       target: DeliveryTarget;
       stream: ChannelStreamHandle;
@@ -312,6 +337,7 @@ export class TurnCoordinator {
 
   constructor(private readonly options: TurnCoordinatorOptions) {
     this.dispatcher = options.dispatcher ?? new BusyTurnDispatcher();
+    this.interactionBridge = new InteractionBridge({ customHome: options.customHome });
     this.commandRouter = new CommandRouter({
       customHome: options.customHome,
       runtimePool: options.runtimePool,
@@ -321,7 +347,35 @@ export class TurnCoordinator {
       onCompactRequested: (botId, target) => this.compactSession(botId, target),
       onEvolveRequested: options.onEvolveRequested,
       onMemoryCompactRequested: options.onMemoryCompactRequested,
+      onCancelTask: (botId, taskId) => this.cancelTask(botId, taskId),
     });
+  }
+
+  async cancelTask(botId: string, taskId: string): Promise<boolean> {
+    const key = `${botId}:${taskId}`;
+    const active = this.activeTaskCancels.get(key);
+    if (active) {
+      await active.cancel();
+      return true;
+    }
+
+    const store = this.options.sessionStore.getStore(botId);
+    const record = store.getTaskRun(taskId);
+    if (!record || (record.status !== 'queued' && record.status !== 'running')) {
+      return false;
+    }
+    const updated = store.finishTaskRun(taskId, {
+      status: 'cancelled',
+      errorMessage: 'Cancelled by user',
+    });
+    if (updated) {
+      this.emitEvent('task_finished', updated);
+    }
+    return true;
+  }
+
+  private emitEvent(type: string, data: unknown): void {
+    this.options.onEvent?.({ type, data });
   }
 
   async handleInboundMessage(adapter: ChannelAdapter, message: InboundMessage): Promise<void> {
@@ -340,9 +394,15 @@ export class TurnCoordinator {
       opts?: { forceNew?: boolean; title?: string },
     ) => this.ensureAcpSession(botId, target, opts);
 
-    // Immediate control / read-only slash commands bypass the busy queue
+    // Immediate control / read-only slash commands bypass both busy queue and drain gate
     if (isBypassCommand(message.text)) {
       await this.commandRouter.handleTextCommand(adapter, message, ensureSession);
+      return;
+    }
+
+    // Politely reject new non-bypass work while gateway is draining for restart/shutdown
+    if (this.options.drainer?.isDraining()) {
+      await adapter.sendText(message.target, `⏳ ${DRAINING_NOTICE}`);
       return;
     }
 
@@ -370,26 +430,17 @@ export class TurnCoordinator {
     adapter: ChannelAdapter,
     action: CardActionEvent,
   ): Promise<Record<string, unknown> | void> {
-    // Verify operator authorization against channel access policy before executing any card action
-    const bot = new BotRegistry(this.options.customHome).getBot(adapter.botId);
-    const binding = bot.channels.find((c) => c.id === adapter.channelId);
-    if (binding) {
-      const actionTarget = this.resolveCardActionTarget(adapter, action);
-      const access = evaluateInboundPreflightAccess(binding, {
-        chatType: actionTarget.chatType,
-        chatId: actionTarget.chatId,
-        senderId: action.operatorId,
-        mentionsBot: true,
-      });
-      if (!access.allowed) {
-        return { toast: { type: 'error', content: '无权限操作此 Bot' } };
-      }
+    // Verify operator authorization fail-closed against channel access policy before any card action
+    const actionTarget = this.resolveCardActionTarget(adapter, action);
+    const auth = this.interactionBridge.validateOperatorAccess(adapter, action, actionTarget);
+    if (!auth.allowed) {
+      return { toast: { type: 'error', content: auth.reason ?? '无权限操作此 Bot' } };
     }
 
     const kind = String(action.value.kind ?? '');
 
     if (kind === 'stream_stop') {
-      const target = this.resolveCardActionTarget(adapter, action);
+      const target = actionTarget;
       const rawChatKey =
         typeof action.value.chatKey === 'string' ? action.value.chatKey.trim() : '';
       const validScopedKey =
@@ -416,61 +467,11 @@ export class TurnCoordinator {
     }
 
     if (kind === 'approval' || kind === 'question') {
-      const requestId = String(action.value.requestId ?? '');
-      const pending = this.pendingInteractions.get(requestId);
-      if (!pending) {
-        return { toast: { type: 'info', content: '该交互已过期或已处理' } };
-      }
-      this.pendingInteractions.delete(requestId);
-
-      if (pending.kind === 'approval') {
-        const optionId = String(action.value.optionId ?? '');
-        const label = String(action.value.label ?? optionId);
-        const decision: ApprovalDecision = optionId
-          ? { outcome: 'selected', optionId, label }
-          : { outcome: 'cancelled', label: '已取消' };
-        let cardPatch: Record<string, unknown> | void;
-        try {
-          cardPatch = await adapter.updateApprovalCard(
-            pending.cardRef,
-            pending.prompt as ApprovalPrompt,
-            decision,
-            { inCallback: true },
-          );
-        } finally {
-          pending.resolve({
-            outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' },
-          });
-        }
-        return { toast: { type: 'success', content: `已选择: ${label}` }, ...(cardPatch ?? {}) };
-      }
-
-      if (pending.kind === 'question') {
-        const selectedOptionId = action.selectedOption ?? (action.value.optionId ? String(action.value.optionId) : undefined);
-        const answer: QuestionAnswer = selectedOptionId
-          ? { action: 'accept', selectedOptionId, text: selectedOptionId }
-          : { action: 'cancel' };
-        let cardPatch: Record<string, unknown> | void;
-        try {
-          cardPatch = await adapter.updateQuestionCard(
-            pending.cardRef,
-            pending.prompt as QuestionPrompt,
-            answer,
-            { inCallback: true },
-          );
-        } finally {
-          pending.resolve(
-            answer.action === 'accept'
-              ? { action: 'accept', content: { selection: answer.selectedOptionId } }
-              : { action: 'cancel' },
-          );
-        }
-        return { toast: { type: 'success', content: '已提交回答' }, ...(cardPatch ?? {}) };
-      }
+      return await this.interactionBridge.handleCardAction(adapter, action, actionTarget);
     }
 
     if (kind === 'menu' || kind === 'usage' || kind === 'cron' || kind === 'quota') {
-      const target = this.resolveCardActionTarget(adapter, action);
+      const target = actionTarget;
       let feedback: string | null = null;
       if (kind === 'menu') {
         feedback = await this.commandRouter.handleMenuCardAction(
@@ -518,23 +519,39 @@ export class TurnCoordinator {
   private async ensureAcpSession(
     botId: string,
     target: DeliveryTarget,
-    opts?: { forceNew?: boolean; title?: string; extraPromptSection?: string },
+    opts?: {
+      forceNew?: boolean;
+      title?: string;
+      extraPromptSection?: string;
+      modelOverride?: string;
+      suppressModelPersist?: boolean;
+    },
   ): Promise<{ sessionId: string; configOptions: AcpConfigOption[] }> {
     const client = await this.options.runtimePool.getClient(botId);
-    this.wireClientInteractionHandlers(botId, client);
+    if (!hasRegisterSessionHandlers(client)) {
+      this.wireClientInteractionHandlers(botId, client);
+    }
 
     const bot = new BotRegistry(this.options.customHome).getBot(botId);
     const mcpServers = this.options.runtimePool.buildMcpServers(botId, target.chatKey);
     const existing = opts?.forceNew
       ? null
       : this.options.sessionStore.getSession(botId, target.chatKey);
+    const desiredModel = opts?.modelOverride ?? existing?.model ?? bot.runtime.defaultModel;
 
     if (existing) {
       const activeSet = this.loadedSessions.get(client);
       if (activeSet?.has(existing.agySessionId)) {
+        let liveOpts = this.commandRouter.getCachedConfigOptions(target.chatKey);
+        if (desiredModel && readLiveConfigValue(liveOpts, 'model') !== desiredModel) {
+          liveOpts = await applySessionRuntimeConfig(client, existing.agySessionId, liveOpts, {
+            model: desiredModel,
+          });
+          this.commandRouter.cacheConfigOptions(target.chatKey, liveOpts);
+        }
         return {
           sessionId: existing.agySessionId,
-          configOptions: this.commandRouter.getCachedConfigOptions(target.chatKey),
+          configOptions: liveOpts,
         };
       }
       try {
@@ -552,7 +569,7 @@ export class TurnCoordinator {
           existing.agySessionId,
           loaded.configOptions ?? [],
           {
-            model: existing.model ?? bot.runtime.defaultModel,
+            model: desiredModel,
             effort: existing.effort ?? bot.runtime.defaultEffort,
             mode: existing.mode ?? bot.runtime.defaultMode,
           },
@@ -562,7 +579,9 @@ export class TurnCoordinator {
           channelId: target.channelId,
           agySessionId: existing.agySessionId,
           title: existing.title,
-          model: readLiveConfigValue(configOptions, 'model') ?? existing.model ?? null,
+          model: opts?.suppressModelPersist
+            ? (existing.model ?? null)
+            : (readLiveConfigValue(configOptions, 'model') ?? existing.model ?? null),
           effort: readLiveConfigValue(configOptions, 'thought_level') ?? existing.effort ?? null,
           mode: readLiveConfigValue(configOptions, 'mode') ?? existing.mode ?? null,
         });
@@ -606,7 +625,7 @@ export class TurnCoordinator {
       created.sessionId,
       created.configOptions ?? [],
       {
-        model: bot.runtime.defaultModel,
+        model: opts?.modelOverride ?? bot.runtime.defaultModel,
         effort: bot.runtime.defaultEffort,
         mode: bot.runtime.defaultMode,
       },
@@ -618,10 +637,11 @@ export class TurnCoordinator {
       channelId: target.channelId,
       agySessionId: created.sessionId,
       title: opts?.title ?? existing?.title ?? '',
-      model:
-        readLiveConfigValue(configOptions, 'model') ??
-        created.models?.currentModelId ??
-        null,
+      model: opts?.suppressModelPersist
+        ? (bot.runtime.defaultModel ?? null)
+        : (readLiveConfigValue(configOptions, 'model') ??
+            created.models?.currentModelId ??
+            null),
       effort: readLiveConfigValue(configOptions, 'thought_level') ?? null,
       mode:
         readLiveConfigValue(configOptions, 'mode') ??
@@ -648,100 +668,67 @@ export class TurnCoordinator {
     return getBotPaths(botId, this.options.customHome).workspaceDir;
   }
 
+  private async handlePermissionForSession(
+    botId: string,
+    sessionId: string,
+    adapter: ChannelAdapter,
+    target: DeliveryTarget,
+    stream: ChannelStreamHandle,
+    params: AcpRequestPermissionParams,
+    taskId?: string,
+  ): Promise<{ outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }> {
+    const bot = new BotRegistry(this.options.customHome).getBot(botId);
+    const sess = this.options.sessionStore.getSession(botId, target.chatKey);
+    const effectiveMode = sess?.mode ?? bot.runtime.defaultMode;
+    const evaluation = evaluateApprovalPolicy(
+      bot.runtime.approvalPolicy,
+      params,
+      effectiveMode,
+    );
+    if (evaluation.autoApprove && evaluation.chosenOptionId) {
+      return { outcome: { outcome: 'selected', optionId: evaluation.chosenOptionId } };
+    }
+
+    return await this.interactionBridge.requestApproval({
+      botId,
+      sessionId,
+      adapter,
+      target,
+      params,
+      stream,
+      attribution: { sourceBotId: botId, taskId },
+    });
+  }
+
   private wireClientInteractionHandlers(botId: string, client: AcpClient): void {
     if (client.listenerCount('__wired') > 0) return;
     client.on('__wired', () => {});
 
     client.setPermissionHandler(async (params: AcpRequestPermissionParams) => {
       const ctx = this.activeSessionTargets.get(params.sessionId);
-      if (!ctx) {
-        const rejectOpt = params.options.find((o) => o.kind.startsWith('reject'));
-        return rejectOpt
-          ? { outcome: { outcome: 'selected', optionId: rejectOpt.optionId } }
-          : { outcome: { outcome: 'cancelled' } };
-      }
-
-      const bot = new BotRegistry(this.options.customHome).getBot(botId);
-      const sess = this.options.sessionStore.getSession(botId, ctx.target.chatKey);
-      const effectiveMode = sess?.mode ?? bot.runtime.defaultMode;
-      const evaluation = evaluateApprovalPolicy(
-        bot.runtime.approvalPolicy,
+      if (!ctx) return rejectPermissionOutcome(params);
+      return await this.handlePermissionForSession(
+        ctx.botId,
+        params.sessionId,
+        ctx.adapter,
+        ctx.target,
+        ctx.stream,
         params,
-        effectiveMode,
+        ctx.taskId,
       );
-      if (evaluation.autoApprove && evaluation.chosenOptionId) {
-        return { outcome: { outcome: 'selected', optionId: evaluation.chosenOptionId } };
-      }
-
-      const requestId = `perm_${randomUUID().slice(0, 8)}`;
-      const prompt: ApprovalPrompt = {
-        requestId,
-        botId,
-        toolTitle: params.toolCall?.title ?? '工具执行审批',
-        toolKind: params.toolCall?.kind,
-        inputSummary: params.toolCall?.rawInput
-          ? JSON.stringify(params.toolCall.rawInput, null, 2).slice(0, 800)
-          : '',
-        options: params.options,
-      };
-
-      // Rotate stream card so interaction card appears cleanly below progress, and new answer card appears below it
-      await ctx.stream.rotate();
-      let cardRef: InteractiveCardRef;
-      try {
-        cardRef = await ctx.adapter.sendApprovalCard(ctx.target, prompt);
-      } finally {
-        ctx.stream.interactionPresented();
-      }
-
-      return await new Promise((resolve) => {
-        this.pendingInteractions.set(requestId, {
-          kind: 'approval',
-          botId,
-          sessionId: params.sessionId,
-          target: ctx.target,
-          cardRef,
-          prompt,
-          resolve: resolve as (v: unknown) => void,
-        });
-      });
     });
 
     client.setQuestionHandler(async (_method: string, params: AcpQuestionParams) => {
       const ctx = this.activeSessionTargets.get(params.sessionId);
       if (!ctx) return { action: 'cancel' };
-
-      const requestId = `q_${randomUUID().slice(0, 8)}`;
-      const prompt: QuestionPrompt = {
-        requestId,
-        botId,
-        title: params.title ?? '需要你的确认',
-        prompt: params.message ?? params.prompt ?? '请选择或回复你的确认信息：',
-        options: (params.options ?? []).map((o, idx) => ({
-          id: o.id ?? o.value ?? String(idx),
-          label: o.label ?? o.value ?? `选项 ${idx + 1}`,
-          description: o.description,
-        })),
-      };
-
-      await ctx.stream.rotate();
-      let cardRef: InteractiveCardRef;
-      try {
-        cardRef = await ctx.adapter.sendQuestionCard(ctx.target, prompt);
-      } finally {
-        ctx.stream.interactionPresented();
-      }
-
-      return await new Promise((resolve) => {
-        this.pendingInteractions.set(requestId, {
-          kind: 'question',
-          botId,
-          sessionId: params.sessionId,
-          target: ctx.target,
-          cardRef,
-          prompt,
-          resolve: resolve as (v: unknown) => void,
-        });
+      return await this.interactionBridge.requestQuestion({
+        botId: ctx.botId,
+        sessionId: params.sessionId,
+        adapter: ctx.adapter,
+        target: ctx.target,
+        params,
+        stream: ctx.stream,
+        attribution: { sourceBotId: ctx.botId, taskId: ctx.taskId },
       });
     });
   }
@@ -751,17 +738,100 @@ export class TurnCoordinator {
     message: InboundMessage,
     steerNotes: string[],
   ): Promise<void> {
+    const botId = adapter.botId;
+    const target = message.target;
+    const run = async () => {
+      const releasePoolTurn = this.options.runtimePool.acquireTurn(botId);
+      try {
+        await this.executeTurnInner(adapter, message, steerNotes);
+      } finally {
+        releasePoolTurn();
+      }
+    };
+
+    if (this.options.drainer) {
+      try {
+        await this.options.drainer.track(`im_turn:${botId}:${target.chatKey}`, run);
+      } catch (err) {
+        if (err instanceof DrainInProgressError) {
+          await adapter.sendText(target, `⏳ ${DRAINING_NOTICE}`);
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+
+    await run();
+  }
+
+  private async executeTurnInner(
+    adapter: ChannelAdapter,
+    message: InboundMessage,
+    steerNotes: string[],
+  ): Promise<void> {
     const turnStartedAt = Date.now();
     const botId = adapter.botId;
     const target = message.target;
-    const { sessionId } = await this.ensureAcpSession(botId, target);
+    const botCfg = new BotRegistry(this.options.customHome).getBot(botId);
+    const existingSession = this.options.sessionStore.getSession(botId, target.chatKey);
+
+    const modelSelection = this.options.modelRouter
+      ? await this.options.modelRouter.resolveInitialModel(
+          botCfg,
+          'chat',
+          existingSession?.model ?? undefined,
+        )
+      : {
+          model: existingSession?.model ?? botCfg.runtime.defaultModel,
+          requestedModel: existingSession?.model ?? botCfg.runtime.defaultModel,
+          fallbackUsed: false,
+          fallbackReason: undefined,
+          candidates: [],
+        };
+
+    const requestedModel = modelSelection.requestedModel;
+    let currentModel = modelSelection.model;
+    let fallbackUsed = modelSelection.fallbackUsed;
+    let fallbackReason = modelSelection.fallbackReason;
+    const triedModels: string[] = [];
+    if (currentModel) triedModels.push(currentModel);
+
+    const { sessionId, configOptions: initialConfigOptions } = await this.ensureAcpSession(
+      botId,
+      target,
+      {
+        modelOverride: currentModel,
+        suppressModelPersist: fallbackUsed,
+      },
+    );
     const client = await this.options.runtimePool.getClient(botId);
+    let actualModel = readLiveConfigValue(initialConfigOptions, 'model') ?? currentModel;
 
     const activeHandle = this.dispatcher.getActiveTurn(target.chatKey);
     if (activeHandle) {
       activeHandle.botId = botId;
       activeHandle.sessionId = sessionId;
     }
+
+    const botStore = this.options.sessionStore.getStore(botId);
+    const taskRecord = botStore.createTaskRun({
+      kind: 'im_turn',
+      status: 'running',
+      title: summarizeTaskTitle(message.text),
+      sourceChannelId: target.channelId,
+      sourceChatId: target.chatId,
+      sessionId,
+      requestedModel: requestedModel ?? null,
+      actualModel: actualModel ?? null,
+      fallbackReason: fallbackReason ?? null,
+      startedAt: turnStartedAt,
+    });
+    const taskId = taskRecord.taskId;
+    const cancelKey = `${botId}:${taskId}`;
+    let cancelledByTask = false;
+    let taskFinished = false;
+    this.emitEvent('task_started', taskRecord);
 
     if (adapter.addReaction && message.messageId) {
       void adapter.addReaction(message.messageId, 'THINKING').catch(() => undefined);
@@ -774,6 +844,7 @@ export class TurnCoordinator {
 
     const sessionCtx = {
       botId,
+      taskId,
       adapter,
       target,
       stream,
@@ -781,10 +852,67 @@ export class TurnCoordinator {
     };
     this.activeSessionTargets.set(sessionId, sessionCtx);
 
+    let disposeSessionHandlers: (() => void) | null = null;
+    if (hasRegisterSessionHandlers(client)) {
+      disposeSessionHandlers = client.registerSessionHandlers(sessionId, {
+        onPermission: async (params) =>
+          await this.handlePermissionForSession(
+            botId,
+            sessionId,
+            adapter,
+            target,
+            stream,
+            params,
+            taskId,
+          ),
+        onQuestion: async (_method, params) =>
+          await this.interactionBridge.requestQuestion({
+            botId,
+            sessionId,
+            adapter,
+            target,
+            params,
+            stream,
+            attribution: { sourceBotId: botId, taskId },
+          }),
+      });
+    }
+
+    const finishTaskOnce = (outcome: Parameters<typeof botStore.finishTaskRun>[1]) => {
+      if (taskFinished) return null;
+      taskFinished = true;
+      const finished = botStore.finishTaskRun(taskId, outcome);
+      if (finished) {
+        this.emitEvent('task_finished', finished);
+      }
+      return finished;
+    };
+
+    this.activeTaskCancels.set(cancelKey, {
+      botId,
+      taskId,
+      chatKey: target.chatKey,
+      sessionId,
+      cancel: async () => {
+        cancelledByTask = true;
+        activeHandle?.abortController.abort(new Error(`Task cancelled (${taskId})`));
+        void client.cancel(sessionId).catch(() => undefined);
+        this.interactionBridge.cancelTaskInteractions(taskId, adapter, '任务已取消');
+        finishTaskOnce({
+          status: 'cancelled',
+          durationMs: Date.now() - turnStartedAt,
+          actualModel: actualModel ?? null,
+          fallbackReason: fallbackReason ?? null,
+          toolCallsCount: sessionCtx.toolCallCount,
+          errorMessage: 'Cancelled by user',
+        });
+      },
+    });
+
     let fullText = '';
+    let hasOutputOrSideEffect = false;
     const toolSummaries: string[] = [];
     const recordedSkillsThisTurn = new Set<string>();
-    const botStore = this.options.sessionStore.getStore(botId);
     const toolStates = new Map<
       string,
       { title: string; kind?: string; argsText: string; outputText: string; ended: boolean }
@@ -792,12 +920,15 @@ export class TurnCoordinator {
 
     const onUpdate = (evt: AcpStreamEvent) => {
       if (evt.sessionId !== sessionId) return;
+      this.options.runtimePool.touch(botId);
       if (evt.type === 'text_delta') {
+        if (evt.text) hasOutputOrSideEffect = true;
         fullText += evt.text;
         void stream.setContent(fullText);
       } else if (evt.type === 'thought_delta') {
         void stream.pushProgress?.({ kind: 'thought', title: '思考中', detail: evt.text });
       } else if (evt.type === 'tool_call') {
+        hasOutputOrSideEffect = true;
         sessionCtx.toolCallCount += 1;
         for (const skillName of detectSkillNamesFromToolEvent(
           evt.rawInput,
@@ -862,6 +993,7 @@ export class TurnCoordinator {
         let state = toolStates.get(toolCallId);
 
         if (!state) {
+          hasOutputOrSideEffect = true;
           sessionCtx.toolCallCount += 1;
           state = {
             title: evt.title ?? 'tool',
@@ -905,13 +1037,15 @@ export class TurnCoordinator {
         }
       } else if (evt.type === 'config_options_update') {
         this.commandRouter.cacheConfigOptions(target.chatKey, evt.configOptions);
+        const liveModel = readLiveConfigValue(evt.configOptions, 'model');
+        if (liveModel) actualModel = liveModel;
         const currentSession = this.options.sessionStore.getSession(botId, target.chatKey);
         if (currentSession) {
           this.options.sessionStore.saveSession(botId, {
             chatKey: target.chatKey,
             channelId: target.channelId,
             agySessionId: currentSession.agySessionId,
-            model: readLiveConfigValue(evt.configOptions, 'model') ?? currentSession.model,
+            model: fallbackUsed ? currentSession.model : (liveModel ?? currentSession.model),
             effort:
               readLiveConfigValue(evt.configOptions, 'thought_level') ?? currentSession.effort,
             mode: readLiveConfigValue(evt.configOptions, 'mode') ?? currentSession.mode,
@@ -927,14 +1061,59 @@ export class TurnCoordinator {
       const broadcastCtx = message.quote?.messageId
         ? botStore.getBroadcastMessage(message.quote.messageId)
         : null;
-      const botCfg = new BotRegistry(this.options.customHome).getBot(botId);
       let recalledContext = '';
       if (botCfg.hindsight.enabled && botCfg.hindsight.autoRecall) {
         const recalled = await recallHindsight(botCfg.hindsight, message.text).catch(() => []);
         recalledContext = formatHindsightRecallBlock(recalled, botCfg.hindsight.recallMaxChars);
       }
       const contentBlocks = buildInboundPromptBlocks(message, broadcastCtx, recalledContext);
-      await client.prompt(sessionId, contentBlocks);
+
+      while (true) {
+        try {
+          await client.prompt(sessionId, contentBlocks);
+          break;
+        } catch (promptErr) {
+          const isCancelled = cancelledByTask || Boolean(activeHandle?.abortController.signal.aborted);
+          if (!isCancelled && !hasOutputOrSideEffect && this.options.modelRouter) {
+            const next = this.options.modelRouter.selectNextFallback(botCfg, triedModels, promptErr);
+            if (next) {
+              const fromModel = currentModel;
+              currentModel = next.nextModel;
+              if (!triedModels.includes(currentModel)) triedModels.push(currentModel);
+              fallbackUsed = true;
+              fallbackReason = next.reason;
+
+              const updatedOpts = await applySessionRuntimeConfig(
+                client,
+                sessionId,
+                this.commandRouter.getCachedConfigOptions(target.chatKey),
+                { model: currentModel },
+              );
+              this.commandRouter.cacheConfigOptions(target.chatKey, updatedOpts);
+              actualModel = readLiveConfigValue(updatedOpts, 'model') ?? currentModel;
+
+              botStore.updateTaskRun(taskId, {
+                actualModel: actualModel ?? null,
+                fallbackReason,
+              });
+              this.emitEvent('model_fallback', {
+                botId,
+                taskId,
+                sessionId,
+                fromModel,
+                toModel: actualModel ?? currentModel,
+                reason: fallbackReason,
+              });
+              void stream.setContent(
+                `🔄 主模型暂不可用，正在切换至备用模型 \`${actualModel ?? currentModel}\`…`,
+                { transient: true },
+              );
+              continue;
+            }
+          }
+          throw promptErr;
+        }
+      }
 
       // If user sent /steer notes during execution, run follow-up prompt in same turn loop
       while (steerNotes.length > 0) {
@@ -943,17 +1122,24 @@ export class TurnCoordinator {
         await client.prompt(sessionId, [{ type: 'text', text: `[用户补充引导指令]\n${extra}` }]);
       }
 
-      const finalResponse = fullText.trim() || '（本轮执行完成，无文本输出）';
+      let finalResponse = fullText.trim() || '（本轮执行完成，无文本输出）';
       const liveOpts = this.commandRouter.getCachedConfigOptions(target.chatKey);
       const sessInfo = this.options.sessionStore.getSession(botId, target.chatKey);
-      const activeModel =
-        readLiveConfigValue(liveOpts, 'model') ??
+      const effectiveModel =
+        (fallbackUsed ? actualModel : readLiveConfigValue(liveOpts, 'model')) ??
+        actualModel ??
         sessInfo?.model ??
-        new BotRegistry(this.options.customHome).getBot(botId).runtime.defaultModel;
+        botCfg.runtime.defaultModel;
+      if (fallbackUsed && effectiveModel && botCfg.runtime.autoFallback?.notifyOnFallback !== false) {
+        const fromLabel = requestedModel ? `\`${requestedModel}\`` : '主模型';
+        const reasonSuffix = fallbackReason ? `（${fallbackReason}）` : '';
+        finalResponse = `${finalResponse}\n\n_↳ 已从 ${fromLabel} 自动切换至 \`${effectiveModel}\`${reasonSuffix}_`;
+      }
+      const durationMs = Date.now() - turnStartedAt;
       await stream.finish(finalResponse, {
-        durationMs: Date.now() - turnStartedAt,
+        durationMs,
         toolCallCount: sessionCtx.toolCallCount,
-        model: activeModel,
+        model: effectiveModel,
       });
 
       // Persist conversation transcript in SQLite FTS5
@@ -964,6 +1150,15 @@ export class TurnCoordinator {
         role: 'assistant',
         content: finalResponse,
         toolSummaryJson: toolSummaries.length ? JSON.stringify(toolSummaries) : null,
+      });
+
+      finishTaskOnce({
+        status: 'succeeded',
+        durationMs,
+        actualModel: effectiveModel ?? null,
+        fallbackReason: fallbackReason ?? null,
+        toolCallsCount: sessionCtx.toolCallCount,
+        summary: finalResponse.slice(0, 200),
       });
 
       // Deliver any outbound artifacts explicitly registered via artifact_send MCP tool
@@ -1001,41 +1196,31 @@ export class TurnCoordinator {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      void client.cancel(sessionId).catch(() => undefined);
-      if (adapter.addReaction && message.messageId) {
+      const isCancelled = cancelledByTask || Boolean(activeHandle?.abortController.signal.aborted);
+      if (!cancelledByTask) {
+        void client.cancel(sessionId).catch(() => undefined);
+      }
+      finishTaskOnce({
+        status: isCancelled ? 'cancelled' : 'failed',
+        durationMs: Date.now() - turnStartedAt,
+        actualModel: actualModel ?? null,
+        fallbackReason: fallbackReason ?? null,
+        toolCallsCount: sessionCtx.toolCallCount,
+        errorMessage: isCancelled ? 'Cancelled by user' : msg,
+      });
+      if (!isCancelled && adapter.addReaction && message.messageId) {
         void adapter.addReaction(message.messageId, 'CrossMark').catch(() => undefined);
       }
-      await stream.abort(msg);
-      await adapter.sendText(target, `❌ 执行出错：${msg}`);
+      await stream.abort(isCancelled ? '任务已取消' : msg);
+      if (!isCancelled) {
+        await adapter.sendText(target, `❌ 执行出错：${msg}`);
+      }
     } finally {
-      for (const [reqId, pending] of this.pendingInteractions) {
-        if (pending.sessionId === sessionId) {
-          this.pendingInteractions.delete(reqId);
-          if (pending.kind === 'approval') {
-            const cancelledDecision: ApprovalDecision = {
-              outcome: 'cancelled',
-              label: '任务已结束或超时',
-            };
-            pending.resolve({ outcome: { outcome: 'cancelled' } });
-            void adapter
-              .updateApprovalCard(
-                pending.cardRef,
-                pending.prompt as ApprovalPrompt,
-                cancelledDecision,
-              )
-              .catch(() => undefined);
-          } else {
-            const cancelledAnswer: QuestionAnswer = { action: 'cancel' };
-            pending.resolve(cancelledAnswer);
-            void adapter
-              .updateQuestionCard(
-                pending.cardRef,
-                pending.prompt as QuestionPrompt,
-                cancelledAnswer,
-              )
-              .catch(() => undefined);
-          }
-        }
+      this.activeTaskCancels.delete(cancelKey);
+      this.interactionBridge.cancelSessionInteractions(sessionId, adapter, '任务已结束或超时');
+      if (disposeSessionHandlers) {
+        disposeSessionHandlers();
+        disposeSessionHandlers = null;
       }
       ensureIsolatedDirPermissions(getBotPaths(botId, this.options.customHome).geminiIsolatedDir);
       client.off('session_update', onUpdate);

@@ -61,13 +61,21 @@ interface ClientHandlerRegistry {
   sessions: Map<string, SessionNonInteractiveHandlers>;
 }
 
-const clientRegistries = new WeakMap<AcpClient, ClientHandlerRegistry>();
+const legacyClientRegistries = new WeakMap<AcpClient, ClientHandlerRegistry>();
 
-function ensureClientRegistry(client: AcpClient): ClientHandlerRegistry {
-  let registry = clientRegistries.get(client);
+function hasRegisterSessionHandlers(
+  client: AcpClient,
+): client is AcpClient & {
+  registerSessionHandlers: AcpClient['registerSessionHandlers'];
+} {
+  return typeof (client as Partial<AcpClient>).registerSessionHandlers === 'function';
+}
+
+function ensureLegacyClientRegistry(client: AcpClient): ClientHandlerRegistry {
+  let registry = legacyClientRegistries.get(client);
   if (!registry) {
     registry = { installed: false, sessions: new Map() };
-    clientRegistries.set(client, registry);
+    legacyClientRegistries.set(client, registry);
   }
   if (!registry.installed) {
     const activeRegistry = registry;
@@ -215,7 +223,6 @@ export async function runEphemeralAcpPrompt(
   const releaseTurn = options.pool.acquireTurn(options.botId);
   try {
     const client = await options.pool.getClient(options.botId);
-    const registry = ensureClientRegistry(client);
     const mcpServers = options.pool.buildMcpServers(options.botId, options.activeTurnChatKey);
     const permissionHandler = createNonInteractivePermissionHandler(bot, effectiveMode);
     const questionHandler: QuestionHandler = async () => ({ action: 'cancel' });
@@ -258,6 +265,7 @@ export async function runEphemeralAcpPrompt(
       client.on('session_update', onUpdate);
       let abortListener: (() => void) | null = null;
       let timeoutHandle: NodeJS.Timeout | null = null;
+      let disposeHandlers: (() => void) | null = null;
 
       try {
         const remainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
@@ -273,10 +281,21 @@ export async function runEphemeralAcpPrompt(
           },
         });
         sessionId = session.sessionId;
-        registry.sessions.set(sessionId, {
-          permission: permissionHandler,
-          question: questionHandler,
-        });
+        if (hasRegisterSessionHandlers(client)) {
+          disposeHandlers = client.registerSessionHandlers(sessionId, {
+            onPermission: permissionHandler,
+            onQuestion: questionHandler,
+          });
+        } else {
+          const registry = ensureLegacyClientRegistry(client);
+          registry.sessions.set(sessionId, {
+            permission: permissionHandler,
+            question: questionHandler,
+          });
+          disposeHandlers = () => {
+            registry.sessions.delete(sessionId);
+          };
+        }
 
         const updatedOpts = await applySessionConfig(client, sessionId, session.configOptions, {
           model: currentModel,
@@ -362,8 +381,9 @@ export async function runEphemeralAcpPrompt(
           options.signal.removeEventListener('abort', abortListener);
         }
         client.off('session_update', onUpdate);
-        if (sessionId) {
-          registry.sessions.delete(sessionId);
+        if (disposeHandlers) {
+          disposeHandlers();
+          disposeHandlers = null;
         }
       }
     }
