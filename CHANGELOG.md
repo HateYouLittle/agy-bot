@@ -2,6 +2,21 @@
 
 All notable changes to `agy-bot` (`HateYouLittle/agy-bot`) are documented in this file.
 
+## [Unreleased]
+
+### Added — v0.3 Stability, Routing & Modular Architecture
+- **ACP Runtime Kernel**: Idle process reaping (`runtime.idleTimeoutMs`), unexpected-exit crash-loop tracking with cooldowns, single-flight startup, per-session permission/question handler routing (`AcpClient.registerSessionHandlers`), and graceful `GatewayDrainer` (`SIGINT`/`SIGTERM` 60s drain with second-signal immediate exit).
+- **Model Fallback Router (`ModelRouter`)**: Quota-threshold initial routing (`runtime.autoFallback.onQuotaBelowPct`), entrypoint overrides (`chat`/`cron`/`webhook`/`delegation`), and automatic pre-side-effect retry on `429`/quota/`5xx`/timeout errors without clobbering persisted `session.model`.
+- **SQLite Task Ledger & Watchdog**: Pure standard SQLite `task_runs` table (Node 22.14 portable, no FTS5) tracking IM turns, cron, webhook, and delegation runs with boot/shutdown interruption recovery, plus `WatchdogService` monitoring channel disconnects, ACP crash loops, auth failures, and Hindsight outages with cross-bot healthy channel alert fallback.
+- **Ephemeral Background ACP Runners**: Cron jobs and external webhooks now support `executionMode: 'acp' | 'headless'` (default `'acp'` with backward-compatible `'headless'` fallback obeying `--mode accept-edits --dangerously-skip-permissions`), `[NO_ALERT]` suppression, artifact delivery, drain gating (`503` on webhooks before dedup), and active cancellation.
+- **Operator Controls & Modularization**: Added `/tasks [active|recent|cancel]`, `/model fallback`, Control Plane `/tasks`, `/watchdog`, `/drain`, `PATCH /api/v1/bots/:id`, CLI `tasks` & `service safe-restart`, and split `dashboard-html.ts` into zero-build `src/api/console/*` modules with hardened XSS escaping.
+
+### Added — v0.4 Multi-Bot Collaboration & Delegation
+- **Delegation Core (`DelegationStore` & `DelegationCoordinator`)**: Pure SQLite `delegation_sessions` reuse, fail-closed allowlists (`delegation.enabled`, `allowedTargets`), cycle & `maxDepth` detection, outgoing/incoming concurrency caps, warm ACP execution with `entrypoint: 'delegation'`, isolated prompt protocol, outbound artifact collection/delivery, sync timeouts, and async background completion with single-emit SSE events.
+- **Shared `InteractionBridge` & Live Approval Proxying**: Sub-bot tool approvals and questions proxy cleanly to the origin IM chat with caller attribution and fail-closed `originUserId` operator checks, and can also be resolved via Control Plane `POST /api/v1/interactions/:id/respond`.
+- **Conditional MCP Delegation Tools & Context Propagation**: Conditionally registers `bot_list`, `bot_delegate`, `bot_task_status`, and `bot_task_cancel` in `hermes-memory` MCP only when delegation is enabled with non-empty `allowedTargets`, propagating `AGY_BOT_CALL_CHAIN`, `AGY_BOT_PARENT_TASK_ID`, and `AGY_BOT_ORIGIN_*` across live IM turns and nested delegation chains.
+- **Slash Commands, Console Panel & CLI**: Added `/ask <botId> [--async] [--continue] <task>`, cycle-safe parent-child `/tasks` tree, modular `src/semantic/commands/*`, Control Plane delegation/graph/interaction endpoints, Console `🤝 协作委派` tab, and CLI `bot delegation show|set` & `delegate`.
+
 ## [0.2.0] - 2026-12-25
 
 First official public release of `agy-bot` — turning Google Antigravity CLI (`agy`) into a 24/7 multi-bot, multi-IM, self-evolving AI gateway.

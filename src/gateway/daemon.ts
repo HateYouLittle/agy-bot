@@ -17,6 +17,8 @@ import {
   type WatchdogHindsightEndpoint,
 } from '../scheduler/watchdog-service.js';
 import { ChannelManager, type ChannelAdapter } from '../semantic/channel-adapter.js';
+import { DelegationCoordinator } from '../semantic/delegation-coordinator.js';
+import { InteractionBridge } from '../semantic/interaction-bridge.js';
 import { SessionStore } from '../semantic/session-store.js';
 import { TurnCoordinator } from '../semantic/turn-coordinator.js';
 import type { DeliveryTarget } from '../semantic/types.js';
@@ -84,6 +86,8 @@ export class AgyBotGateway {
   readonly evolutionEngine: EvolutionEngine;
   readonly scheduler: SchedulerService;
   readonly webhookService: WebhookService;
+  readonly interactionBridge: InteractionBridge;
+  readonly delegationCoordinator: DelegationCoordinator;
   readonly turnCoordinator: TurnCoordinator;
   readonly watchdogService: WatchdogService;
   readonly controlServer: ControlPlaneServer;
@@ -147,6 +151,20 @@ export class AgyBotGateway {
       onEvent: (evt) => this.controlServer?.emitEvent(evt),
       onLog: this.log,
     });
+    this.interactionBridge = new InteractionBridge({
+      customHome: options.customHome,
+    });
+    this.delegationCoordinator = new DelegationCoordinator({
+      customHome: options.customHome,
+      runtimePool: this.runtimePool,
+      sessionStore: this.sessionStore,
+      channelManager: this.channelManager,
+      interactionBridge: this.interactionBridge,
+      modelRouter: this.modelRouter,
+      drainer: this.drainer,
+      onEvent: (evt) => this.controlServer?.emitEvent(evt),
+      onLog: this.log,
+    });
     this.turnCoordinator = new TurnCoordinator({
       customHome: options.customHome,
       runtimePool: this.runtimePool,
@@ -155,6 +173,8 @@ export class AgyBotGateway {
       scheduler: this.scheduler,
       modelRouter: this.modelRouter,
       drainer: this.drainer,
+      interactionBridge: this.interactionBridge,
+      onDelegate: (req) => this.delegationCoordinator.delegate(req),
       onEvent: (evt) => this.controlServer?.emitEvent(evt),
       onCancelTask: (botId, taskId) => this.cancelTask(botId, taskId),
       onTurnCompleted: (payload) => this.evolutionEngine.handleTurnCompleted(payload),
@@ -191,6 +211,10 @@ export class AgyBotGateway {
       runtimePool: this.runtimePool,
       drainer: this.drainer,
       watchdogService: this.watchdogService,
+      delegationBridge: this.delegationCoordinator,
+      listPendingInteractions: () => this.interactionBridge.listPendingSummaries(),
+      onRespondInteraction: (id, payload) =>
+        this.interactionBridge.respondFromControlPlane(id, payload),
       onCancelTask: (botId, taskId) => this.cancelTask(botId, taskId),
       onDrainShutdown: () => this.stop(),
       onReloadChannels: (botId) => this.syncChannels(botId),
@@ -198,15 +222,18 @@ export class AgyBotGateway {
   }
 
   /**
-   * Unified task cancellation across active cron, webhook, and IM turn runners.
-   * Checks active-only runners (cron, webhook) first so TurnCoordinator's stale-ledger
-   * fallback never marks an in-flight background task cancelled without aborting it.
+   * Unified task cancellation across active cron, webhook, delegation, and IM turn runners.
+   * Checks active-only runners first so TurnCoordinator's stale-ledger fallback never masks
+   * an in-flight background or delegated task without aborting it.
    */
   async cancelTask(botId: string, taskId: string): Promise<boolean> {
     if (this.scheduler.cancelTask(botId, taskId)) {
       return true;
     }
     if (this.webhookService.cancelTask(botId, taskId)) {
+      return true;
+    }
+    if (await this.delegationCoordinator.cancelTask(botId, taskId)) {
       return true;
     }
     return this.turnCoordinator.cancelTask(botId, taskId);
@@ -485,6 +512,7 @@ export class AgyBotGateway {
         this.scheduler.stop();
         this.evolutionEngine.stop();
         await this.channelManager.stopAll();
+        this.interactionBridge.cancelAll('网关正在关闭');
         await this.runtimePool.stopAll();
         await this.controlServer.stop();
         this.sessionStore.closeAll();

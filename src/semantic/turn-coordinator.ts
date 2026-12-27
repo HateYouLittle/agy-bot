@@ -1,6 +1,6 @@
 import { BotRegistry } from '../bots/bot-registry.js';
 import { detectSkillNamesFromToolEvent } from '../bots/skill-auditor.js';
-import { ensureIsolatedDirPermissions } from '../bots/workspace-sync.js';
+import { ensureIsolatedDirPermissions, type DelegationMcpContext } from '../bots/workspace-sync.js';
 import { getBotPaths } from '../config/paths.js';
 import type { MemoryCompactionResult } from '../evolution/memory-consolidator.js';
 import { formatHindsightRecallBlock, recallHindsight } from '../memory/hindsight-client.js';
@@ -21,7 +21,7 @@ import type { SchedulerService } from '../scheduler/cron-service.js';
 import { BusyTurnDispatcher } from './busy-dispatcher.js';
 import { evaluateApprovalPolicy } from './approval-policy.js';
 import type { ChannelAdapter, ChannelManager } from './channel-adapter.js';
-import { CommandRouter, isBypassCommand } from './command-router.js';
+import { CommandRouter, isBypassCommand, type CommandDependencies } from './command-router.js';
 import {
   detectImageFormatFromFile,
   isFeishuUploadableImageMime,
@@ -304,6 +304,8 @@ export interface TurnCoordinatorOptions {
   dispatcher?: BusyTurnDispatcher;
   modelRouter?: ModelRouter;
   drainer?: GatewayDrainer;
+  interactionBridge?: InteractionBridge;
+  onDelegate?: CommandDependencies['onDelegate'];
   onEvent?: (event: { type: string; data: unknown }) => void;
   onCancelTask?: (botId: string, taskId: string) => Promise<boolean>;
   onTurnCompleted?: (payload: TurnCompletedHookPayload) => void;
@@ -338,7 +340,7 @@ export class TurnCoordinator {
 
   constructor(private readonly options: TurnCoordinatorOptions) {
     this.dispatcher = options.dispatcher ?? new BusyTurnDispatcher();
-    this.interactionBridge = new InteractionBridge({ customHome: options.customHome });
+    this.interactionBridge = options.interactionBridge ?? new InteractionBridge({ customHome: options.customHome });
     this.commandRouter = new CommandRouter({
       customHome: options.customHome,
       runtimePool: options.runtimePool,
@@ -349,6 +351,7 @@ export class TurnCoordinator {
       onEvolveRequested: options.onEvolveRequested,
       onMemoryCompactRequested: options.onMemoryCompactRequested,
       onCancelTask: options.onCancelTask ?? ((botId, taskId) => this.cancelTask(botId, taskId)),
+      onDelegate: options.onDelegate,
     });
   }
 
@@ -526,6 +529,7 @@ export class TurnCoordinator {
       extraPromptSection?: string;
       modelOverride?: string;
       suppressModelPersist?: boolean;
+      delegationContext?: DelegationMcpContext;
     },
   ): Promise<{ sessionId: string; configOptions: AcpConfigOption[] }> {
     const client = await this.options.runtimePool.getClient(botId);
@@ -534,7 +538,11 @@ export class TurnCoordinator {
     }
 
     const bot = new BotRegistry(this.options.customHome).getBot(botId);
-    const mcpServers = this.options.runtimePool.buildMcpServers(botId, target.chatKey);
+    const mcpServers = this.options.runtimePool.buildMcpServers(
+      botId,
+      target.chatKey,
+      opts?.delegationContext,
+    );
     const existing = opts?.forceNew
       ? null
       : this.options.sessionStore.getSession(botId, target.chatKey);
@@ -798,23 +806,6 @@ export class TurnCoordinator {
     const triedModels: string[] = [];
     if (currentModel) triedModels.push(currentModel);
 
-    const { sessionId, configOptions: initialConfigOptions } = await this.ensureAcpSession(
-      botId,
-      target,
-      {
-        modelOverride: currentModel,
-        suppressModelPersist: fallbackUsed,
-      },
-    );
-    const client = await this.options.runtimePool.getClient(botId);
-    let actualModel = readLiveConfigValue(initialConfigOptions, 'model') ?? currentModel;
-
-    const activeHandle = this.dispatcher.getActiveTurn(target.chatKey);
-    if (activeHandle) {
-      activeHandle.botId = botId;
-      activeHandle.sessionId = sessionId;
-    }
-
     const botStore = this.options.sessionStore.getStore(botId);
     const taskRecord = botStore.createTaskRun({
       kind: 'im_turn',
@@ -822,9 +813,8 @@ export class TurnCoordinator {
       title: summarizeTaskTitle(message.text),
       sourceChannelId: target.channelId,
       sourceChatId: target.chatId,
-      sessionId,
       requestedModel: requestedModel ?? null,
-      actualModel: actualModel ?? null,
+      actualModel: currentModel ?? null,
       fallbackReason: fallbackReason ?? null,
       startedAt: turnStartedAt,
     });
@@ -833,6 +823,47 @@ export class TurnCoordinator {
     let cancelledByTask = false;
     let taskFinished = false;
     this.emitEvent('task_started', taskRecord);
+
+    let sessionId: string;
+    let initialConfigOptions: AcpConfigOption[];
+    let client: AcpClient;
+    try {
+      const ensured = await this.ensureAcpSession(botId, target, {
+        modelOverride: currentModel,
+        suppressModelPersist: fallbackUsed,
+        delegationContext: {
+          callChain: [botId],
+          parentTaskId: taskId,
+          originChannelId: adapter.channelId,
+          originChatId: target.chatId,
+          originChatType: target.chatType,
+          originUserId: message.senderId,
+        },
+      });
+      sessionId = ensured.sessionId;
+      initialConfigOptions = ensured.configOptions;
+      client = await this.options.runtimePool.getClient(botId);
+    } catch (err) {
+      botStore.finishTaskRun(taskId, {
+        status: 'failed',
+        durationMs: Math.max(0, Date.now() - turnStartedAt),
+        errorMessage: err instanceof Error ? err.message : String(err),
+      });
+      this.emitEvent('task_finished', botStore.getTaskRun(taskId) ?? taskRecord);
+      throw err;
+    }
+
+    let actualModel = readLiveConfigValue(initialConfigOptions, 'model') ?? currentModel;
+    botStore.updateTaskRun(taskId, {
+      sessionId,
+      actualModel: actualModel ?? null,
+    });
+
+    const activeHandle = this.dispatcher.getActiveTurn(target.chatKey);
+    if (activeHandle) {
+      activeHandle.botId = botId;
+      activeHandle.sessionId = sessionId;
+    }
 
     if (adapter.addReaction && message.messageId) {
       void adapter.addReaction(message.messageId, 'THINKING').catch(() => undefined);

@@ -637,7 +637,18 @@ You are handling a delegated task inside an isolated bot runtime.
     try {
       const client = await this.options.runtimePool.getClient(targetBot.id);
       entry.client = client;
-      const mcpServers = this.options.runtimePool.buildMcpServers(targetBot.id, delegationChatKey);
+      const mcpServers = this.options.runtimePool.buildMcpServers(
+        targetBot.id,
+        delegationChatKey,
+        {
+          callChain,
+          parentTaskId: taskId,
+          originChannelId: originTarget?.channelId ?? request.originChannelId,
+          originChatId: originTarget?.chatId ?? request.originChatId,
+          originChatType: originTarget?.chatType ?? request.originChatType,
+          originUserId: request.originUserId,
+        },
+      );
       const effectiveMode = targetBot.runtime.defaultMode;
       const effectiveEffort = targetBot.runtime.defaultEffort;
 
@@ -1272,7 +1283,11 @@ You are handling a delegated task inside an isolated bot runtime.
 
     const store = this.options.sessionStore.getStore(botId);
     const existing = store.getTaskRun(taskId);
-    if (!existing || (existing.status !== 'running' && existing.status !== 'queued')) {
+    if (
+      !existing ||
+      existing.kind !== 'delegation' ||
+      (existing.status !== 'running' && existing.status !== 'queued')
+    ) {
       return false;
     }
     store.finishTaskRun(taskId, {

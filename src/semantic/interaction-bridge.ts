@@ -25,6 +25,17 @@ export interface InteractionAttribution {
   label?: string;
 }
 
+export interface PendingInteractionSummary {
+  interactionId: string;
+  kind: 'approval' | 'question';
+  botId: string;
+  delegatedByBotId?: string;
+  taskId?: string;
+  title: string;
+  summary?: string;
+  createdAt: number;
+}
+
 export interface PendingInteraction {
   kind: 'approval' | 'question';
   requestId: string;
@@ -121,6 +132,134 @@ export class InteractionBridge {
       if (filter.taskId && item.attribution?.taskId !== filter.taskId) return false;
       return true;
     });
+  }
+
+  listPendingSummaries(filter?: {
+    botId?: string;
+    sessionId?: string;
+    taskId?: string;
+  }): PendingInteractionSummary[] {
+    return this.listPending(filter).map((p) => {
+      const title =
+        p.kind === 'approval'
+          ? (p.prompt as ApprovalPrompt).toolTitle
+          : (p.prompt as QuestionPrompt).title;
+      const summary =
+        p.kind === 'approval'
+          ? (p.prompt as ApprovalPrompt).inputSummary
+          : (p.prompt as QuestionPrompt).prompt;
+      return {
+        interactionId: p.requestId,
+        kind: p.kind,
+        botId: p.botId,
+        delegatedByBotId: p.attribution?.delegatedByBotId,
+        taskId: p.attribution?.taskId,
+        title,
+        summary,
+        createdAt: p.createdAt,
+      };
+    });
+  }
+
+  /**
+   * Resolves a pending approval or question card from the Bearer-authenticated Control Plane API.
+   * Updates the mirrored IM card (best-effort) and unblocks the waiting ACP session immediately.
+   */
+  async respondFromControlPlane(
+    interactionId: string,
+    payload: { decision?: 'allow' | 'deny'; optionId?: string; answer?: string },
+  ): Promise<{ ok: boolean; error?: string }> {
+    const pending = this.pending.get(interactionId);
+    if (!pending) {
+      return { ok: false, error: 'Interaction not found or already resolved' };
+    }
+
+    if (pending.kind === 'approval') {
+      const prompt = pending.prompt as ApprovalPrompt;
+      const options = prompt.options ?? [];
+      let selected: { optionId: string; name: string } | null = null;
+
+      if (payload.optionId) {
+        const match = options.find((o) => o.optionId === payload.optionId);
+        selected = { optionId: payload.optionId, name: match?.name ?? payload.optionId };
+      } else if (payload.decision === 'allow') {
+        const allowOpt =
+          options.find((o) => o.kind === 'allow_once') ??
+          options.find((o) => o.kind.startsWith('allow')) ??
+          options[0];
+        if (allowOpt) {
+          selected = { optionId: allowOpt.optionId, name: allowOpt.name };
+        }
+      } else if (payload.decision === 'deny') {
+        const rejectOpt = options.find((o) => o.kind.startsWith('reject'));
+        if (rejectOpt) {
+          selected = { optionId: rejectOpt.optionId, name: rejectOpt.name };
+        }
+      } else {
+        return { ok: false, error: 'Missing decision ("allow"|"deny") or optionId for approval interaction' };
+      }
+
+      this.pending.delete(interactionId);
+      const decision: ApprovalDecision = selected
+        ? { outcome: 'selected', optionId: selected.optionId, label: selected.name }
+        : { outcome: 'cancelled', label: '已通过控制台拒绝' };
+      try {
+        await pending.adapter.updateApprovalCard(pending.cardRef, prompt, decision);
+      } catch {
+        // Best-effort IM card refresh; still unblock ACP waiter.
+      } finally {
+        pending.resolve({
+          outcome: selected
+            ? { outcome: 'selected', optionId: selected.optionId }
+            : { outcome: 'cancelled' },
+        });
+      }
+      return { ok: true };
+    }
+
+    const prompt = pending.prompt as QuestionPrompt;
+    if (payload.decision === 'deny' && !payload.optionId && !payload.answer) {
+      this.pending.delete(interactionId);
+      const answer: QuestionAnswer = { action: 'cancel' };
+      try {
+        await pending.adapter.updateQuestionCard(pending.cardRef, prompt, answer);
+      } catch {
+        // Best-effort IM card refresh.
+      } finally {
+        pending.resolve(answer);
+      }
+      return { ok: true };
+    }
+
+    let selectedOptionId = payload.optionId;
+    const textAnswer = payload.answer;
+    if (!selectedOptionId && !textAnswer) {
+      if (payload.decision === 'allow' && prompt.options.length > 0) {
+        selectedOptionId = prompt.options[0].id;
+      } else {
+        return { ok: false, error: 'Missing answer or optionId for question interaction' };
+      }
+    }
+
+    this.pending.delete(interactionId);
+    const answer: QuestionAnswer = {
+      action: 'accept',
+      selectedOptionId,
+      text: textAnswer ?? selectedOptionId,
+    };
+    try {
+      await pending.adapter.updateQuestionCard(pending.cardRef, prompt, answer);
+    } catch {
+      // Best-effort IM card refresh.
+    } finally {
+      pending.resolve({
+        action: 'accept',
+        content: selectedOptionId
+          ? { selection: selectedOptionId, ...(textAnswer ? { text: textAnswer } : {}) }
+          : { text: textAnswer },
+      });
+    }
+    return { ok: true };
   }
 
   /**
