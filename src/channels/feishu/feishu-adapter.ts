@@ -363,12 +363,12 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     const chatType: 'p2p' | 'group' = rawChatType === 'group' ? 'group' : 'p2p';
     const messageType = String(msg.message_type ?? 'text');
     const contentJson = String(msg.content ?? '{}');
+    // Plain quote-replies carry root_id/parent_id without thread_id; only treat
+    // messages with a native Feishu thread_id (omt_...) as topic/thread replies.
     const threadId =
-      typeof msg.thread_id === 'string' && msg.thread_id
-        ? msg.thread_id
-        : typeof msg.root_id === 'string' && msg.root_id
-          ? msg.root_id
-          : undefined;
+      typeof msg.thread_id === 'string' && msg.thread_id.trim()
+        ? msg.thread_id.trim()
+        : undefined;
     const mentions = Array.isArray(msg.mentions)
       ? (msg.mentions as Array<{ key?: string; id?: { open_id?: string }; name?: string }>)
       : undefined;
