@@ -11,6 +11,16 @@ export interface ActiveTurnHandle {
 
 export type TurnExecutor = (message: InboundMessage, steerNotes: string[]) => Promise<void>;
 
+interface QueuedTurn {
+  message: InboundMessage;
+  executor: TurnExecutor;
+}
+
+export interface BusyTurnDispatcherOptions {
+  maxQueuePerChat?: number;
+  onError?: (err: unknown, message: InboundMessage) => void;
+}
+
 /**
  * Per-chatKey busy-state scheduler inspired by dsh-im's BusyMessageDispatcher:
  * - Immediate control commands (/stop, /status, /permission, /m) bypass the queue.
@@ -19,11 +29,14 @@ export type TurnExecutor = (message: InboundMessage, steerNotes: string[]) => Pr
  */
 export class BusyTurnDispatcher {
   private readonly active = new Map<string, ActiveTurnHandle>();
-  private readonly queues = new Map<string, InboundMessage[]>();
+  private readonly queues = new Map<string, QueuedTurn[]>();
+  private readonly loopPromises = new Map<string, Promise<void>>();
   private readonly maxQueuePerChat: number;
+  private readonly onError?: (err: unknown, message: InboundMessage) => void;
 
-  constructor(options?: { maxQueuePerChat?: number }) {
+  constructor(options?: BusyTurnDispatcherOptions) {
     this.maxQueuePerChat = Math.max(1, options?.maxQueuePerChat ?? 20);
+    this.onError = options?.onError;
   }
 
   isBusy(chatKey: string): boolean {
@@ -52,6 +65,43 @@ export class BusyTurnDispatcher {
     return turn;
   }
 
+  cancelAll(reason = 'Cancelled during shutdown'): ActiveTurnHandle[] {
+    this.queues.clear();
+    const cancelled: ActiveTurnHandle[] = [];
+    for (const turn of this.active.values()) {
+      turn.abortController.abort(new Error(reason));
+      cancelled.push(turn);
+    }
+    return cancelled;
+  }
+
+  async waitForIdle(timeoutMs?: number): Promise<boolean> {
+    const pending = Array.from(this.loopPromises.values());
+    if (pending.length === 0) return true;
+
+    const allSettled = Promise.allSettled(pending).then(() => true);
+    if (timeoutMs === undefined || timeoutMs <= 0) {
+      return await allSettled;
+    }
+
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(false);
+      }, timeoutMs);
+      timer.unref?.();
+
+      void allSettled.then(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+  }
+
   /**
    * Enqueues or runs a turn for chatKey.
    * Returns `{ queued: true, position }` if another turn is already running,
@@ -68,7 +118,7 @@ export class BusyTurnDispatcher {
       if (q.length >= this.maxQueuePerChat) {
         return { queued: true, position: q.length, dropped: true, done: Promise.resolve() };
       }
-      q.push(message);
+      q.push({ message, executor });
       this.queues.set(chatKey, q);
       const position = q.length;
       if (onQueued) {
@@ -77,16 +127,18 @@ export class BusyTurnDispatcher {
       return { queued: true, position, done: Promise.resolve() };
     }
 
-    const done = this.runLoop(chatKey, message, executor);
+    const done = this.runLoop(chatKey, { message, executor });
+    this.loopPromises.set(chatKey, done);
+    void done.finally(() => {
+      if (this.loopPromises.get(chatKey) === done) {
+        this.loopPromises.delete(chatKey);
+      }
+    });
     return { queued: false, position: 0, done };
   }
 
-  private async runLoop(
-    chatKey: string,
-    initialMessage: InboundMessage,
-    executor: TurnExecutor,
-  ): Promise<void> {
-    let current: InboundMessage | undefined = initialMessage;
+  private async runLoop(chatKey: string, initialItem: QueuedTurn): Promise<void> {
+    let current: QueuedTurn | undefined = initialItem;
     while (current) {
       const abortController = new AbortController();
       const handle: ActiveTurnHandle = {
@@ -99,7 +151,17 @@ export class BusyTurnDispatcher {
       };
       this.active.set(chatKey, handle);
       try {
-        await executor(current, handle.steerBuffer);
+        await current.executor(current.message, handle.steerBuffer);
+      } catch (err) {
+        try {
+          if (this.onError) {
+            this.onError(err, current.message);
+          } else {
+            console.error(`[agy-bot] BusyTurnDispatcher executor error (${chatKey}):`, err);
+          }
+        } catch {
+          // Never allow error handler failure to abort the queue drain loop
+        }
       } finally {
         this.active.delete(chatKey);
       }

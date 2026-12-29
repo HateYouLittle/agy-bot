@@ -1,7 +1,9 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
+
+const SAFE_BOT_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export function resolveAgyBotHome(customHome?: string): string {
   const raw = customHome ?? process.env.AGY_BOT_HOME ?? join(homedir(), '.agy-bot');
@@ -55,8 +57,16 @@ export interface BotPaths {
 }
 
 export function getBotPaths(botId: string, customHome?: string): BotPaths {
+  if (typeof botId !== 'string' || !SAFE_BOT_ID_REGEX.test(botId)) {
+    throw new Error(`Invalid botId "${String(botId)}": must match ^[a-z0-9][a-z0-9_-]{0,63}$`);
+  }
   const { botsDir } = getHomePaths(customHome);
-  const rootDir = join(botsDir, botId);
+  const resolvedBotsDir = resolve(botsDir);
+  const rootDir = resolve(resolvedBotsDir, botId);
+  const rel = relative(resolvedBotsDir, rootDir);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel) || rel !== botId) {
+    throw new Error(`Security violation: botId "${botId}" escapes bots directory`);
+  }
   const workspaceDir = join(rootDir, 'workspace');
   const agentsDir = join(workspaceDir, '.agents');
   const evolutionDir = join(rootDir, 'evolution');

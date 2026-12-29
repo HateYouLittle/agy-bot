@@ -3,7 +3,7 @@ import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
 import { auditBotSkills, formatSkillAuditMarkdown } from '../bots/skill-auditor.js';
 import { getBotPaths } from '../config/paths.js';
-import type { BotConfig, QuotaAlertConfig } from '../config/schema.js';
+import type { BotConfig, ChannelBinding, QuotaAlertConfig } from '../config/schema.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
 import {
   analyzeMemoryHealth,
@@ -27,6 +27,7 @@ import {
 import type { ApprovalPolicyMode } from './approval-policy.js';
 import type { BusyTurnDispatcher } from './busy-dispatcher.js';
 import type { ChannelAdapter } from './channel-adapter.js';
+import { evaluateAdminAccess, type AccessDecision } from './router.js';
 import type { SessionStore } from './session-store.js';
 import type { CardActionEvent, DeliveryTarget, InboundMessage, MenuState } from './types.js';
 
@@ -292,15 +293,41 @@ export function isBypassCommand(text: string): boolean {
 }
 
 export class CommandRouter {
+  private static readonly MAX_CONFIG_CACHE_ENTRIES = 500;
   private readonly lastConfigOptions = new Map<string, AcpConfigOption[]>();
   private readonly usageInFlight = new Map<string, Promise<AgyUsageResult>>();
   private readonly usageCardRefreshing = new Set<string>();
+  private readonly evolveInFlight = new Set<string>();
 
   constructor(private readonly deps: CommandDependencies) {}
 
+  private checkAdminAccess(
+    adapter: ChannelAdapter,
+    ctx: { chatType: 'p2p' | 'group'; senderId?: string; requireExplicitOwnerForHighRisk?: boolean },
+  ): AccessDecision {
+    let binding: ChannelBinding | undefined;
+    try {
+      const bot = new BotRegistry(this.deps.customHome).getBot(adapter.botId);
+      binding = bot.channels.find((c) => c.id === adapter.channelId);
+    } catch {
+      binding = undefined;
+    }
+    if (!binding) {
+      return { allowed: false, reason: '渠道未配置或已移除，管理命令已拒绝' };
+    }
+    return evaluateAdminAccess(binding, ctx);
+  }
+
   cacheConfigOptions(chatKey: string, options?: AcpConfigOption[]): void {
-    if (options && options.length > 0) {
-      this.lastConfigOptions.set(chatKey, options);
+    if (!options || options.length === 0) return;
+    if (this.lastConfigOptions.has(chatKey)) {
+      this.lastConfigOptions.delete(chatKey);
+    }
+    this.lastConfigOptions.set(chatKey, options);
+    while (this.lastConfigOptions.size > CommandRouter.MAX_CONFIG_CACHE_ENTRIES) {
+      const oldestKey = this.lastConfigOptions.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.lastConfigOptions.delete(oldestKey);
     }
   }
 
@@ -358,7 +385,13 @@ export class CommandRouter {
         }
         const client = this.deps.runtimePool.getRunningClient(botId);
         if (client && active.sessionId) {
-          await client.cancel(active.sessionId);
+          try {
+            await client.cancel(active.sessionId);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            await adapter.sendText(target, `⚠️ 已标记本地中止，但通知运行时取消失败：${msg}`);
+            return true;
+          }
         }
         await adapter.sendText(target, '🛑 已发送停止信号，正在中止当前任务…');
         return true;
@@ -391,6 +424,14 @@ export class CommandRouter {
       case 'permission':
       case 'mode': {
         if (['smart', 'turbo', 'strict'].includes(parsed.args.toLowerCase())) {
+          const adminCheck = this.checkAdminAccess(adapter, {
+            chatType: message.chatType,
+            senderId: message.senderId,
+          });
+          if (!adminCheck.allowed) {
+            await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限修改审批策略'}`);
+            return true;
+          }
           await this.handleApprovalSwitch(adapter, target, parsed.args.toLowerCase());
         } else {
           await this.handleConfigSwitch(adapter, target, 'mode', parsed.args, ensureSession);
@@ -399,16 +440,40 @@ export class CommandRouter {
       }
 
       case 'approval': {
+        const adminCheck = this.checkAdminAccess(adapter, {
+          chatType: message.chatType,
+          senderId: message.senderId,
+        });
+        if (!adminCheck.allowed) {
+          await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限修改审批策略'}`);
+          return true;
+        }
         await this.handleApprovalSwitch(adapter, target, parsed.args);
         return true;
       }
 
       case 'turbo': {
+        const adminCheck = this.checkAdminAccess(adapter, {
+          chatType: message.chatType,
+          senderId: message.senderId,
+        });
+        if (!adminCheck.allowed) {
+          await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限修改审批策略'}`);
+          return true;
+        }
         await this.handleApprovalSwitch(adapter, target, 'turbo');
         return true;
       }
 
       case 'smart': {
+        const adminCheck = this.checkAdminAccess(adapter, {
+          chatType: message.chatType,
+          senderId: message.senderId,
+        });
+        if (!adminCheck.allowed) {
+          await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限修改审批策略'}`);
+          return true;
+        }
         await this.handleApprovalSwitch(adapter, target, 'smart');
         return true;
       }
@@ -455,6 +520,14 @@ export class CommandRouter {
       }
 
       case 'memory': {
+        const adminCheck = this.checkAdminAccess(adapter, {
+          chatType: message.chatType,
+          senderId: message.senderId,
+        });
+        if (!adminCheck.allowed) {
+          await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限访问长期记忆管理'}`);
+          return true;
+        }
         const store = this.deps.sessionStore.getStore(botId);
         const trimmedArgs = parsed.args.trim();
         const lowerArgs = trimmedArgs.toLowerCase();
@@ -568,17 +641,45 @@ export class CommandRouter {
       }
 
       case 'evolve': {
+        const adminCheck = this.checkAdminAccess(adapter, {
+          chatType: message.chatType,
+          senderId: message.senderId,
+        });
+        if (!adminCheck.allowed) {
+          await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限触发自进化反思'}`);
+          return true;
+        }
         if (!this.deps.onEvolveRequested) {
           await adapter.sendText(target, '自进化引擎尚未启用。');
           return true;
         }
-        await adapter.sendText(target, '🧬 正在启动后台反思与自进化分析，请稍候…');
-        const summary = await this.deps.onEvolveRequested(botId, target);
-        await adapter.sendStatusCard(target, '自进化反思完成', summary);
+        if (this.evolveInFlight.has(botId)) {
+          await adapter.sendText(target, '⏳ 当前 Bot 正在执行自进化反思，请等待本次完成后再试。');
+          return true;
+        }
+        this.evolveInFlight.add(botId);
+        try {
+          await adapter.sendText(target, '🧬 正在启动后台反思与自进化分析，请稍候…');
+          const summary = await this.deps.onEvolveRequested(botId, target);
+          await adapter.sendStatusCard(target, '自进化反思完成', summary);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await adapter.sendText(target, `❌ 自进化反思失败：${msg}`).catch(() => undefined);
+        } finally {
+          this.evolveInFlight.delete(botId);
+        }
         return true;
       }
 
       case 'evo': {
+        const adminCheck = this.checkAdminAccess(adapter, {
+          chatType: message.chatType,
+          senderId: message.senderId,
+        });
+        if (!adminCheck.allowed) {
+          await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限管理自进化提案'}`);
+          return true;
+        }
         await this.handleEvoCommand(adapter, target, parsed.args);
         return true;
       }
@@ -598,28 +699,41 @@ export class CommandRouter {
       }
 
       case 'rollback': {
-        const git = new GitVersioner(botId, this.deps.customHome);
-        if (!parsed.args || parsed.args === 'log') {
-          const commits = git.log(8);
-          if (commits.length === 0) {
-            await adapter.sendText(target, '暂无 Git 快照记录。');
-            return true;
-          }
-          const list = commits
-            .map((c, i) => `${i}. \`${c.shortSha}\` ${c.message} (${c.date.slice(0, 16)})`)
-            .join('\n');
-          await adapter.sendStatusCard(
-            target,
-            '演化快照历史（发送 /rollback <序号或SHA> 回滚）',
-            list,
-          );
+        const adminCheck = this.checkAdminAccess(adapter, {
+          chatType: message.chatType,
+          senderId: message.senderId,
+        });
+        if (!adminCheck.allowed) {
+          await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限执行回滚操作'}`);
           return true;
         }
-        const { targetSha, commitSha } = git.rollback(parsed.args);
-        await adapter.sendText(
-          target,
-          `⏪ 已回滚 Bot 状态至 \`${targetSha.slice(0, 7)}\`${commitSha ? `（新快照 \`${commitSha.slice(0, 7)}\`）` : ''}。\n建议发送 \`/new\` 以全新上下文加载回滚后的技能与记忆。`,
-        );
+        const git = new GitVersioner(botId, this.deps.customHome);
+        try {
+          if (!parsed.args || parsed.args === 'log') {
+            const commits = git.log(8);
+            if (commits.length === 0) {
+              await adapter.sendText(target, '暂无 Git 快照记录。');
+              return true;
+            }
+            const list = commits
+              .map((c, i) => `${i}. \`${c.shortSha}\` ${c.message} (${c.date.slice(0, 16)})`)
+              .join('\n');
+            await adapter.sendStatusCard(
+              target,
+              '演化快照历史（发送 /rollback <序号或SHA> 回滚）',
+              list,
+            );
+            return true;
+          }
+          const { targetSha, commitSha } = git.rollback(parsed.args);
+          await adapter.sendText(
+            target,
+            `⏪ 已回滚 Bot 状态至 \`${targetSha.slice(0, 7)}\`${commitSha ? `（新快照 \`${commitSha.slice(0, 7)}\`）` : ''}。\n建议发送 \`/new\` 以全新上下文加载回滚后的技能与记忆。`,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await adapter.sendText(target, `❌ 回滚失败：${msg}`);
+        }
         return true;
       }
 
@@ -689,7 +803,18 @@ export class CommandRouter {
       }
 
       case 'cron': {
-        await this.handleCronCommand(adapter, target, parsed.args);
+        const adminCheck = this.checkAdminAccess(adapter, {
+          chatType: message.chatType,
+          senderId: message.senderId,
+        });
+        if (!adminCheck.allowed) {
+          await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限管理定时任务'}`);
+          return true;
+        }
+        await this.handleCronCommand(adapter, target, parsed.args, {
+          chatType: message.chatType,
+          senderId: message.senderId,
+        });
         return true;
       }
 
@@ -969,25 +1094,62 @@ export class CommandRouter {
       const active = this.deps.dispatcher.cancelActiveTurn(target.chatKey);
       if (active) {
         const client = this.deps.runtimePool.getRunningClient(botId);
-        if (client && active.sessionId) await client.cancel(active.sessionId);
+        if (client && active.sessionId) {
+          try {
+            await client.cancel(active.sessionId);
+          } catch {
+            // best effort cancellation
+          }
+        }
         return '🛑 已发送停止信号';
       }
       return '当前没有运行中的任务';
     }
 
     if (act === 'menu_compact') {
+      const adminCheck = this.checkAdminAccess(adapter, {
+        chatType: target.chatType,
+        senderId: action.operatorId,
+      });
+      if (!adminCheck.allowed) {
+        return `🔒 ${adminCheck.reason ?? '无权限执行会话压缩'}`;
+      }
+      if (this.deps.dispatcher.isBusy(target.chatKey)) {
+        return '⚠️ 当前任务运行中，请等待完成或先 /stop 后再压缩上下文。';
+      }
       if (this.deps.onCompactRequested) {
-        void this.deps.onCompactRequested(botId, target);
+        void this.deps.onCompactRequested(botId, target).catch(async (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          await adapter.sendText(target, `❌ 会话压缩失败：${msg}`).catch(() => undefined);
+        });
         return '🗜️ 已开始后台压缩交接';
       }
       return null;
     }
 
     if (act === 'menu_evolve') {
+      const adminCheck = this.checkAdminAccess(adapter, {
+        chatType: target.chatType,
+        senderId: action.operatorId,
+      });
+      if (!adminCheck.allowed) {
+        return `🔒 ${adminCheck.reason ?? '无权限触发自进化反思'}`;
+      }
       if (this.deps.onEvolveRequested) {
-        void this.deps.onEvolveRequested(botId, target).then((summary) =>
-          adapter.sendStatusCard(target, '自进化反思完成', summary),
-        );
+        if (this.evolveInFlight.has(botId)) {
+          return '⏳ 当前 Bot 正在执行自进化反思，请稍候…';
+        }
+        this.evolveInFlight.add(botId);
+        void this.deps
+          .onEvolveRequested(botId, target)
+          .then((summary) => adapter.sendStatusCard(target, '自进化反思完成', summary))
+          .catch(async (err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            await adapter.sendText(target, `❌ 自进化反思失败：${msg}`).catch(() => undefined);
+          })
+          .finally(() => {
+            this.evolveInFlight.delete(botId);
+          });
         return '🧬 已启动自进化反思分析';
       }
       return null;
@@ -1054,6 +1216,13 @@ export class CommandRouter {
     }
 
     if (act === 'menu_set_approval' && action.selectedOption) {
+      const adminCheck = this.checkAdminAccess(adapter, {
+        chatType: target.chatType,
+        senderId: action.operatorId,
+      });
+      if (!adminCheck.allowed) {
+        return `🔒 ${adminCheck.reason ?? '无权限修改审批策略'}`;
+      }
       const mode = action.selectedOption as ApprovalPolicyMode;
       if (!['smart', 'turbo', 'strict'].includes(mode)) {
         return `无效的审批策略：${action.selectedOption}`;
@@ -1109,6 +1278,7 @@ export class CommandRouter {
     adapter: ChannelAdapter,
     target: DeliveryTarget,
     args: string,
+    actor: { chatType: 'p2p' | 'group'; senderId?: string },
   ): Promise<void> {
     const scheduler = this.deps.scheduler;
     if (!scheduler) {
@@ -1117,21 +1287,37 @@ export class CommandRouter {
     }
 
     const botId = adapter.botId;
-    const bot = new BotRegistry(this.deps.customHome).getBot(botId);
+    let bot: BotConfig;
+    try {
+      bot = new BotRegistry(this.deps.customHome).getBot(botId);
+    } catch (err) {
+      await adapter.sendText(
+        target,
+        `❌ 无法加载 Bot 配置：${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
     const trimmed = args.trim();
     const match = /^([a-zA-Z-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
     const sub = (match?.[1] ?? 'list').toLowerCase();
     const rest = (match?.[2] ?? '').trim();
 
     if (sub === 'list' || sub === 'ls') {
-      const jobs = scheduler.listJobs(botId);
-      if (adapter.sendCronListCard) {
-        await adapter.sendCronListCard(target, jobs, bot.name);
-      } else {
-        await adapter.sendStatusCard(
+      try {
+        const jobs = scheduler.listJobs(botId);
+        if (adapter.sendCronListCard) {
+          await adapter.sendCronListCard(target, jobs, bot.name);
+        } else {
+          await adapter.sendStatusCard(
+            target,
+            `⏰ 定时任务 · ${bot.name}`,
+            formatCronJobListMarkdown(jobs, bot.name),
+          );
+        }
+      } catch (err) {
+        await adapter.sendText(
           target,
-          `⏰ 定时任务 · ${bot.name}`,
-          formatCronJobListMarkdown(jobs, bot.name),
+          `❌ 获取定时任务列表失败：${err instanceof Error ? err.message : String(err)}`,
         );
       }
       return;
@@ -1140,6 +1326,20 @@ export class CommandRouter {
     if (sub === 'add' || sub === 'create') {
       try {
         const parsed = parseCronAddArgs(rest);
+        if (parsed.preflightCmd) {
+          const highRiskCheck = this.checkAdminAccess(adapter, {
+            chatType: actor.chatType,
+            senderId: actor.senderId,
+            requireExplicitOwnerForHighRisk: true,
+          });
+          if (!highRiskCheck.allowed) {
+            await adapter.sendText(
+              target,
+              `🔒 ${highRiskCheck.reason ?? '高危 --preflight 命令需配置 allowedUsers 或通过 CLI/Web Console 添加'}`,
+            );
+            return;
+          }
+        }
         const created = scheduler.createJob(botId, {
           name: parsed.name,
           schedule: parsed.schedule,
@@ -1411,6 +1611,14 @@ export class CommandRouter {
     action: CardActionEvent,
     target: DeliveryTarget,
   ): Promise<string | null> {
+    const adminCheck = this.checkAdminAccess(adapter, {
+      chatType: target.chatType,
+      senderId: action.operatorId,
+    });
+    if (!adminCheck.allowed) {
+      return `🔒 ${adminCheck.reason ?? '无权限管理定时任务'}`;
+    }
+
     const scheduler = this.deps.scheduler;
     if (!scheduler) return '定时任务引擎未启用';
 

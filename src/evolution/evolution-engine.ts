@@ -11,7 +11,7 @@ import type { ChannelAdapter, ChannelManager } from '../semantic/channel-adapter
 import type { SessionStore } from '../semantic/session-store.js';
 import type { CardActionEvent, DeliveryTarget, EvolutionProposalView } from '../semantic/types.js';
 import type { TurnCompletedHookPayload } from '../semantic/turn-coordinator.js';
-import { ProposalManager } from './proposal-manager.js';
+import { buildSkillMarkdown, ProposalManager } from './proposal-manager.js';
 import {
   analyzeMemoryHealth,
   compactBotMemory,
@@ -178,9 +178,11 @@ export function resolveReflectionModel(
 }
 
 export class EvolutionEngine {
+  private static readonly MAX_CONCURRENT_HINDSIGHT_RETAINS = 4;
   private readonly proposalManager: ProposalManager;
   private readonly inFlight = new Set<string>();
   private readonly timers: NodeJS.Timeout[] = [];
+  private hindsightRetainInFlight = 0;
 
   constructor(private readonly options: EvolutionEngineOptions) {
     this.proposalManager = new ProposalManager(options.customHome);
@@ -194,13 +196,45 @@ export class EvolutionEngine {
       if (intervalMin > 0) {
         const timer = setInterval(() => {
           void (async () => {
-            await this.runReflection(bot.id).catch(() => undefined);
-            const store = this.options.sessionStore.getStore(bot.id);
-            const health = analyzeMemoryHealth(bot.id, store, {
-              customHome: this.options.customHome,
-            });
-            if (health.recommendCompact) {
-              await this.compactMemory(bot.id).catch(() => undefined);
+            try {
+              const registry = new BotRegistry(this.options.customHome);
+              if (!registry.hasBot(bot.id)) return;
+              await this.runReflection(bot.id).catch((err) => {
+                this.options.onEvent?.({
+                  type: 'evolution_background_error',
+                  data: {
+                    botId: bot.id,
+                    phase: 'reflection',
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                });
+              });
+              if (!registry.hasBot(bot.id)) return;
+              const store = this.options.sessionStore.getStore(bot.id);
+              const health = analyzeMemoryHealth(bot.id, store, {
+                customHome: this.options.customHome,
+              });
+              if (health.recommendCompact) {
+                await this.compactMemory(bot.id).catch((err) => {
+                  this.options.onEvent?.({
+                    type: 'evolution_background_error',
+                    data: {
+                      botId: bot.id,
+                      phase: 'compaction',
+                      error: err instanceof Error ? err.message : String(err),
+                    },
+                  });
+                });
+              }
+            } catch (err) {
+              this.options.onEvent?.({
+                type: 'evolution_background_error',
+                data: {
+                  botId: bot.id,
+                  phase: 'consolidator',
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              });
             }
           })();
         }, intervalMin * 60_000);
@@ -256,26 +290,59 @@ export class EvolutionEngine {
   }
 
   handleTurnCompleted(payload: TurnCompletedHookPayload): void {
-    const bot = new BotRegistry(this.options.customHome).getBot(payload.botId);
+    const registry = new BotRegistry(this.options.customHome);
+    if (!registry.hasBot(payload.botId)) return;
+    const bot = registry.getBot(payload.botId);
 
-    // Fire-and-forget semantic graph retention to Hindsight when enabled
+    // Bounded fire-and-forget semantic graph retention to Hindsight when enabled
     if (bot.hindsight.enabled && bot.hindsight.autoRetain) {
-      void retainHindsightTurn(bot.hindsight, {
-        botId: payload.botId,
-        sessionId: payload.sessionId,
-        chatKey: payload.chatKey,
-        userText: payload.userText,
-        assistantText: payload.assistantText,
-      })
-        .then((res) => {
-          if (res.retained) {
-            this.options.onEvent?.({
-              type: 'hindsight_retained',
-              data: { botId: payload.botId, bankId: bot.hindsight.bankId, sessionId: payload.sessionId },
-            });
-          }
+      if (this.hindsightRetainInFlight >= EvolutionEngine.MAX_CONCURRENT_HINDSIGHT_RETAINS) {
+        this.options.onEvent?.({
+          type: 'hindsight_retain_skipped',
+          data: {
+            botId: payload.botId,
+            sessionId: payload.sessionId,
+            reason: 'concurrency_limit',
+          },
+        });
+      } else {
+        this.hindsightRetainInFlight += 1;
+        void retainHindsightTurn(bot.hindsight, {
+          botId: payload.botId,
+          sessionId: payload.sessionId,
+          chatKey: payload.chatKey,
+          userText: payload.userText,
+          assistantText: payload.assistantText,
         })
-        .catch(() => undefined);
+          .then((res) => {
+            if (res.retained) {
+              this.options.onEvent?.({
+                type: 'hindsight_retained',
+                data: {
+                  botId: payload.botId,
+                  bankId: bot.hindsight.bankId,
+                  sessionId: payload.sessionId,
+                },
+              });
+            }
+          })
+          .catch((err) => {
+            const message = err instanceof Error ? err.message : String(err);
+            this.options.onEvent?.({
+              type: 'hindsight_retain_error',
+              data: {
+                botId: payload.botId,
+                bankId: bot.hindsight.bankId,
+                sessionId: payload.sessionId,
+                error: message,
+              },
+            });
+            console.warn(`[evolution] Hindsight retain failed for bot "${payload.botId}": ${message}`);
+          })
+          .finally(() => {
+            this.hindsightRetainInFlight = Math.max(0, this.hindsightRetainInFlight - 1);
+          });
+      }
     }
 
     if (!bot.evolution.reflectAfterComplexTurn) return;
@@ -283,7 +350,13 @@ export class EvolutionEngine {
     if (this.inFlight.has(payload.botId)) return;
 
     const target = this.resolveTargetFromChatKey(payload.botId, payload.chatKey);
-    void this.runReflection(payload.botId, target ?? undefined).catch(() => undefined);
+    void this.runReflection(payload.botId, target ?? undefined).catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      this.options.onEvent?.({
+        type: 'evolution_reflection_error',
+        data: { botId: payload.botId, error: message },
+      });
+    });
   }
 
   async runReflection(botId: string, notifyTarget?: DeliveryTarget): Promise<string> {
@@ -363,7 +436,11 @@ export class EvolutionEngine {
         customHome: this.options.customHome,
       });
 
-      const parsed = ReflectionOutputSchema.parse(result.structured_output ?? {});
+      if (result.structured_output === undefined || result.structured_output === null) {
+        throw new Error(`Reflection runner returned empty structured_output for bot "${botId}"`);
+      }
+
+      const parsed = ReflectionOutputSchema.parse(result.structured_output);
       const summary = await this.applyReflectionOutput(botId, parsed, notifyTarget);
       if (latestMessageId > lastReflectedMessageId) {
         store.setKv('last_reflected_message_id', String(latestMessageId));
@@ -425,39 +502,61 @@ export class EvolutionEngine {
     let skippedDuplicates = 0;
     if (bot.evolution.skillGovernance !== 'manual') {
       for (const sp of output.skill_proposals) {
-        const content = sp.content.trimStart().startsWith('---')
-          ? sp.content
-          : `---\nname: ${sp.name}\ndescription: ${sp.description || sp.rationale}\n---\n\n${sp.content}\n`;
-        const res = this.proposalManager.createOrApplyProposal({
-          botId,
-          targetType: sp.action === 'patch' ? 'skill_patch' : 'skill_create',
-          targetName: sp.name,
-          rationale: sp.rationale,
-          fullContent: content,
-          notifyChatKey: notifyTarget?.chatKey ?? null,
-          store,
-        });
-        if (res.proposal) {
-          createdProposals.push({ proposal: res.proposal, autoApplied: res.autoApplied });
-        } else if (res.skipped) {
-          skippedDuplicates += 1;
+        try {
+          const content = buildSkillMarkdown(sp.name, sp.description || sp.rationale, sp.content);
+          const res = this.proposalManager.createOrApplyProposal({
+            botId,
+            targetType: sp.action === 'patch' ? 'skill_patch' : 'skill_create',
+            targetName: sp.name,
+            rationale: sp.rationale,
+            fullContent: content,
+            notifyChatKey: notifyTarget?.chatKey ?? null,
+            store,
+          });
+          if (res.proposal) {
+            createdProposals.push({ proposal: res.proposal, autoApplied: res.autoApplied });
+          } else if (res.skipped) {
+            skippedDuplicates += 1;
+          }
+        } catch (err) {
+          this.options.onEvent?.({
+            type: 'evolution_proposal_invalid',
+            data: {
+              botId,
+              targetType: sp.action === 'patch' ? 'skill_patch' : 'skill_create',
+              targetName: sp.name,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          });
         }
       }
 
       for (const rp of output.rule_proposals) {
-        const res = this.proposalManager.createOrApplyProposal({
-          botId,
-          targetType: 'rule_update',
-          targetName: rp.name,
-          rationale: rp.rationale,
-          fullContent: rp.content,
-          notifyChatKey: notifyTarget?.chatKey ?? null,
-          store,
-        });
-        if (res.proposal) {
-          createdProposals.push({ proposal: res.proposal, autoApplied: res.autoApplied });
-        } else if (res.skipped) {
-          skippedDuplicates += 1;
+        try {
+          const res = this.proposalManager.createOrApplyProposal({
+            botId,
+            targetType: 'rule_update',
+            targetName: rp.name,
+            rationale: rp.rationale,
+            fullContent: rp.content,
+            notifyChatKey: notifyTarget?.chatKey ?? null,
+            store,
+          });
+          if (res.proposal) {
+            createdProposals.push({ proposal: res.proposal, autoApplied: res.autoApplied });
+          } else if (res.skipped) {
+            skippedDuplicates += 1;
+          }
+        } catch (err) {
+          this.options.onEvent?.({
+            type: 'evolution_proposal_invalid',
+            data: {
+              botId,
+              targetType: 'rule_update',
+              targetName: rp.name,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          });
         }
       }
     }
@@ -563,7 +662,14 @@ export class EvolutionEngine {
     action: CardActionEvent,
   ): Promise<Record<string, unknown>> {
     const act = String(action.value.action ?? '');
-    const botId = String(action.value.botId ?? adapter.botId);
+    const requestedBotId =
+      action.value.botId !== undefined && action.value.botId !== null
+        ? String(action.value.botId).trim()
+        : '';
+    if (requestedBotId && requestedBotId !== adapter.botId) {
+      return { toast: { type: 'error', content: '无权限操作其他 Bot 的提案' } };
+    }
+    const botId = adapter.botId;
     const proposalId = String(action.value.proposalId ?? '');
 
     const store = this.options.sessionStore.getStore(botId);

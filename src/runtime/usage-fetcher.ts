@@ -1,6 +1,8 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { detectAgyBinary } from '../config/paths.js';
+import { join } from 'node:path';
+import { BotRegistry } from '../bots/bot-registry.js';
+import { detectAgyBinary, getBotPaths } from '../config/paths.js';
 import { loadGlobalConfig } from '../config/store.js';
 
 export interface AgyUsageBucket {
@@ -29,6 +31,10 @@ export interface AgyUsageResult {
 
 export interface FetchAgyUsageOptions {
   customHome?: string;
+  botId?: string;
+  geminiDir?: string;
+  appDataDir?: string;
+  includeDefaultCustomizations?: boolean;
   agyBinary?: string;
   cwd?: string;
   timeoutMs?: number;
@@ -126,6 +132,22 @@ export function tryParseJsonObjectFromText(raw: string): Record<string, unknown>
   return null;
 }
 
+function killUsageProcessTree(proc: ChildProcess, signal: NodeJS.Signals): void {
+  if (process.platform !== 'win32' && proc.pid) {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {
+      // fall back to direct child kill
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    // ignore kill failure
+  }
+}
+
 /**
  * Parses the JSON output produced by `agy usage --json`.
  */
@@ -139,7 +161,6 @@ export function parseAgyUsageOutput(stdout: string): AgyUsageResult {
   if (!parsed) {
     throw new Error(`Failed to parse agy usage JSON output; raw=${trimmed.slice(0, 400)}`);
   }
-  const status = typeof parsed.status === 'string' ? parsed.status : 'SUCCESS';
   const response = typeof parsed.response === 'string' ? parsed.response : undefined;
   const error = typeof parsed.error === 'string' ? parsed.error : undefined;
 
@@ -156,9 +177,37 @@ export function parseAgyUsageOutput(stdout: string): AgyUsageResult {
       ? (command.data as Record<string, unknown>)
       : undefined;
 
-  const groups = Array.isArray(data?.groups)
-    ? data.groups.map(normalizeGroup).filter((g): g is AgyUsageGroup => g !== null)
-    : [];
+  const rawGroups = Array.isArray(data?.groups)
+    ? data.groups
+    : Array.isArray(parsed.groups)
+      ? parsed.groups
+      : null;
+  const rawBuckets = Array.isArray(data?.buckets)
+    ? data.buckets
+    : Array.isArray(parsed.buckets)
+      ? parsed.buckets
+      : null;
+
+  const hasStructuredQuota = rawGroups !== null || rawBuckets !== null;
+  const explicitSuccess = parsed.status === 'SUCCESS';
+  if (!explicitSuccess && !hasStructuredQuota) {
+    throw new Error(
+      error || response || 'Unexpected agy usage JSON payload (missing status and quota groups)',
+    );
+  }
+
+  const status = typeof parsed.status === 'string' ? parsed.status : 'SUCCESS';
+  let groups: AgyUsageGroup[];
+  if (rawGroups !== null) {
+    groups = rawGroups.map(normalizeGroup).filter((g): g is AgyUsageGroup => g !== null);
+  } else if (rawBuckets !== null) {
+    const buckets = rawBuckets
+      .map(normalizeBucket)
+      .filter((b): b is AgyUsageBucket => b !== null);
+    groups = buckets.length > 0 ? [{ name: 'Quota', buckets }] : [];
+  } else {
+    groups = [];
+  }
 
   return {
     status,
@@ -179,14 +228,52 @@ export async function fetchAgyUsage(options?: FetchAgyUsageOptions): Promise<Agy
   const cwd = options?.cwd && existsSync(options.cwd) ? options.cwd : undefined;
   const timeoutMs = options?.timeoutMs ?? 30_000;
 
+  let geminiDir = options?.geminiDir;
+  let appDataDir = options?.appDataDir;
+  let includeDefaultCustomizations = options?.includeDefaultCustomizations;
+
+  if (options?.botId) {
+    try {
+      const bot = new BotRegistry(options.customHome).getBot(options.botId);
+      const botPaths = getBotPaths(options.botId, options.customHome);
+      const hasExplicitDir = options.geminiDir !== undefined || options.appDataDir !== undefined;
+      if (!hasExplicitDir) {
+        if (bot.isolation.shieldHostGeminiConfig) {
+          geminiDir = botPaths.geminiIsolatedDir;
+        } else {
+          appDataDir = join(botPaths.geminiIsolatedDir, 'antigravity-cli');
+        }
+      }
+      if (includeDefaultCustomizations === undefined) {
+        includeDefaultCustomizations = bot.isolation.includeDefaultCustomizations;
+      }
+    } catch {
+      // Allow usage fetch even if bot config cannot be loaded
+    }
+  }
+
+  const args = ['usage', '--json'];
+  if (includeDefaultCustomizations === false) {
+    args.push('--include-default-customizations=false');
+  }
+  if (geminiDir) {
+    args.push('--gemini-dir', geminiDir);
+  }
+  if (appDataDir) {
+    args.push('--app-data-dir', appDataDir);
+  }
+
   return await new Promise<AgyUsageResult>((resolve, reject) => {
-    const proc = spawn(agyBin, ['usage', '--json'], {
+    const proc = spawn(agyBin, args, {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
     });
 
-    let stdout = '';
-    let stderr = '';
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let settled = false;
     let killTimer: NodeJS.Timeout | null = null;
 
@@ -205,31 +292,38 @@ export async function fetchAgyUsage(options?: FetchAgyUsageOptions): Promise<Agy
     };
 
     const timer = setTimeout(() => {
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // ignore kill failure
-      }
+      killUsageProcessTree(proc, 'SIGTERM');
       killTimer = setTimeout(() => {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore kill failure
-        }
+        killUsageProcessTree(proc, 'SIGKILL');
       }, 2000);
-      killTimer.unref();
+      killTimer.unref?.();
       finishReject(new Error(`agy usage timed out after ${timeoutMs}ms`));
     }, timeoutMs);
+    timer.unref?.();
 
     proc.stdout.on('data', (chunk: Buffer) => {
-      if (stdout.length < MAX_USAGE_BUFFER_BYTES) {
-        stdout += chunk.toString('utf8').slice(0, MAX_USAGE_BUFFER_BYTES - stdout.length);
+      const remaining = MAX_USAGE_BUFFER_BYTES - stdoutBytes;
+      if (remaining <= 0) return;
+      const chunkLen = Buffer.byteLength(chunk);
+      if (chunkLen <= remaining) {
+        stdoutChunks.push(chunk);
+        stdoutBytes += chunkLen;
+      } else {
+        stdoutChunks.push(chunk.subarray(0, remaining));
+        stdoutBytes += remaining;
       }
     });
 
     proc.stderr.on('data', (chunk: Buffer) => {
-      if (stderr.length < MAX_USAGE_BUFFER_BYTES) {
-        stderr += chunk.toString('utf8').slice(0, MAX_USAGE_BUFFER_BYTES - stderr.length);
+      const remaining = MAX_USAGE_BUFFER_BYTES - stderrBytes;
+      if (remaining <= 0) return;
+      const chunkLen = Buffer.byteLength(chunk);
+      if (chunkLen <= remaining) {
+        stderrChunks.push(chunk);
+        stderrBytes += chunkLen;
+      } else {
+        stderrChunks.push(chunk.subarray(0, remaining));
+        stderrBytes += remaining;
       }
     });
 
@@ -243,6 +337,8 @@ export async function fetchAgyUsage(options?: FetchAgyUsageOptions): Promise<Agy
         killTimer = null;
       }
       if (settled) return;
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
       if (code !== 0) {
         const trimmedStdout = stdout.trim();
         const errJson = tryParseJsonObjectFromText(trimmedStdout);

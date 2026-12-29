@@ -260,6 +260,7 @@ export async function withTimeout<T>(
     const timer = setTimeout(() => {
       reject(new Error(`Feishu ${stage} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
+    timer.unref?.();
 
     const onAbort = () => {
       clearTimeout(timer);
@@ -334,7 +335,9 @@ export class FeishuStreamSession implements ChannelStreamHandle {
   private activeView: string;
   private activeTextPrefix: string | null = null;
   private frozenContent: string | null = null;
+  private closing = false;
   private finished = false;
+  private rotatedForCot = false;
   private lastFlushAt = 0;
   private flushTimer: NodeJS.Timeout | null = null;
   private pendingSnapshot: { content: string; transient: boolean } | null = null;
@@ -408,6 +411,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
   private async ensureActiveCard(
     initialContent?: string,
     includeStopButton = this.showStopButton,
+    signal: AbortSignal | null = this.signal ?? null,
   ): Promise<CardInstance> {
     if (this.activeCard && !this.rotating) return this.activeCard;
     const cardInitial = streamPreview(initialContent ?? this.initialText);
@@ -415,7 +419,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
       this.client,
       this.target,
       cardInitial,
-      this.signal,
+      signal ?? undefined,
       includeStopButton,
     );
     this.activeCard = card;
@@ -427,19 +431,24 @@ export class FeishuStreamSession implements ChannelStreamHandle {
   }
 
   async pushProgress(event: ProgressEvent): Promise<void> {
-    if (this.progress) {
-      const wasOpened = this.progress.hasOpened;
-      await this.progress.push(event);
-      if (
-        !wasOpened &&
-        this.progress.hasOpened &&
-        this.activeCard &&
-        !this.rotating &&
-        !this.finished
-      ) {
-        await this.rotate();
-        this.interactionPresented();
-      }
+    if (!this.progress) return;
+    await this.progress.push(event);
+    if (!this.rotatedForCot && this.progress.hasOpened && !this.finished && !this.closing) {
+      this.rotatedForCot = true;
+      this.clearFlushTimer();
+      const pending = this.pendingSnapshot;
+      this.pendingSnapshot = null;
+      await this.enqueue(async () => {
+        if (this.finished || this.closing) return;
+        if (!this.activeCard || this.rotating) {
+          if (pending) {
+            await this.flushSnapshot(pending.content, pending.transient).catch(() => undefined);
+          }
+          return;
+        }
+        await this.rotateLocked(pending);
+        this.awaitingPresentation = false;
+      });
     }
   }
 
@@ -451,7 +460,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
   }
 
   private async flushSnapshot(content: string, transient: boolean): Promise<void> {
-    if (this.finished) return;
+    if (this.finished || this.closing) return;
     this.lastContent = content;
     this.lastContentIsTransient = transient;
 
@@ -479,11 +488,9 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     content: string,
     opts?: { transient?: boolean; final?: boolean },
   ): Promise<void> {
-    if (this.finished) return;
+    if (this.finished || this.closing) return;
     const transient = opts?.transient ?? false;
     const next = String(content ?? '') || '…';
-    this.lastContent = next;
-    this.lastContentIsTransient = transient;
 
     if (this.minUpdateIntervalMs <= 0 || opts?.final) {
       this.clearFlushTimer();
@@ -504,42 +511,50 @@ export class FeishuStreamSession implements ChannelStreamHandle {
         this.flushTimer = null;
         const snap = this.pendingSnapshot;
         this.pendingSnapshot = null;
-        if (snap && !this.finished) {
+        if (snap && !this.finished && !this.closing) {
           void this.enqueue(() => this.flushSnapshot(snap.content, snap.transient));
         }
       }, waitMs);
+      this.flushTimer.unref?.();
+    }
+  }
+
+  private async rotateLocked(
+    pending: { content: string; transient: boolean } | null,
+  ): Promise<void> {
+    if (this.rotating || this.finished || this.closing) return;
+    if (!this.activeCard) {
+      this.awaitingPresentation = true;
+      return;
+    }
+    if (pending) {
+      await this.flushSnapshot(pending.content, pending.transient).catch(() => undefined);
+    }
+    this.rotating = true;
+    this.awaitingPresentation = true;
+    const cardToClose = this.activeCard;
+    const shownPrefix = this.shownPrefixOf(this.activeView);
+    try {
+      await this.updateCardContent(
+        cardToClose,
+        `${streamPreview(shownPrefix)}\n\n⤵️ 最终结果见下方`,
+      );
+      if (this.activeTextPrefix !== null) {
+        this.frozenContent = this.activeTextPrefix;
+      }
+    } catch {
+      // Non-fatal: do not block approval/question presentation
+    } finally {
+      await this.finishCard(cardToClose, null, null).catch(() => undefined);
     }
   }
 
   async rotate(): Promise<void> {
+    if (this.finished || this.closing) return;
     this.clearFlushTimer();
     const pending = this.pendingSnapshot;
     this.pendingSnapshot = null;
-    return this.enqueue(async () => {
-      if (this.rotating || this.finished) return;
-      if (!this.activeCard) {
-        this.awaitingPresentation = true;
-        return;
-      }
-      if (pending) {
-        await this.flushSnapshot(pending.content, pending.transient).catch(() => undefined);
-      }
-      this.rotating = true;
-      this.awaitingPresentation = true;
-      const shownPrefix = this.shownPrefixOf(this.activeView);
-      try {
-        await this.updateCardContent(
-          this.activeCard,
-          `${streamPreview(shownPrefix)}\n\n⤵️ 最终结果见下方`,
-        );
-        if (this.activeTextPrefix !== null) {
-          this.frozenContent = this.activeTextPrefix;
-        }
-        await this.finishCard(this.activeCard);
-      } catch {
-        // Non-fatal: do not block approval/question presentation
-      }
-    });
+    return this.enqueue(() => this.rotateLocked(pending));
   }
 
   interactionPresented(): void {
@@ -550,13 +565,20 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     finalContent: string,
     meta?: StreamFinishMeta,
   ): Promise<{ providerMessageIds: string[] }> {
+    this.closing = true;
     this.clearFlushTimer();
+    const pending = this.pendingSnapshot;
     this.pendingSnapshot = null;
     await this.progress?.finish('completed');
     const result = await this.enqueue(async () => {
+      if (this.finished) {
+        return {
+          providerMessageIds: this.cards.map((c) => c.messageId),
+        };
+      }
       this.finished = true;
       this.awaitingPresentation = false;
-      this.lastContent = finalContent || this.lastContent;
+      this.lastContent = finalContent || pending?.content || this.lastContent;
       this.lastContentIsTransient = false;
 
       const finalView = this.applyFrozenDedup(this.lastContent) || this.lastContent;
@@ -569,22 +591,32 @@ export class FeishuStreamSession implements ChannelStreamHandle {
         let card: CardInstance;
         if (i === 0) {
           const isNewCard = !this.activeCard || this.rotating;
-          card = await this.ensureActiveCard(chunk, false);
+          card = await this.ensureActiveCard(chunk, false, null);
           if (!isNewCard) {
-            await this.updateCardContent(card, chunk);
+            try {
+              await this.updateCardContent(card, chunk, null);
+            } catch (err) {
+              await this.finishCard(card, isLastChunk ? footerText : null, null).catch(() => undefined);
+              throw err;
+            }
           }
         } else {
           card = await FeishuStreamSession.createCard(
             this.client,
             this.target,
             chunk,
-            this.signal,
+            undefined,
             false,
           );
           this.cards.push(card);
-          await this.updateCardContent(card, chunk);
+          try {
+            await this.updateCardContent(card, chunk, null);
+          } catch (err) {
+            await this.finishCard(card, isLastChunk ? footerText : null, null).catch(() => undefined);
+            throw err;
+          }
         }
-        await this.finishCard(card, isLastChunk ? footerText : null);
+        await this.finishCard(card, isLastChunk ? footerText : null, null);
       }
       return {
         providerMessageIds: this.cards.map((c) => c.messageId),
@@ -602,11 +634,15 @@ export class FeishuStreamSession implements ChannelStreamHandle {
   }
 
   async abort(reason?: string): Promise<void> {
+    this.closing = true;
+    this.clearFlushTimer();
+    this.pendingSnapshot = null;
     await this.progress?.finish('error', reason);
     await this.enqueue(async () => {
       if (this.finished) return;
       this.finished = true;
       this.awaitingPresentation = false;
+      let card: CardInstance | null = null;
       try {
         const prefix =
           !this.activeCard || this.rotating || this.lastContentIsTransient
@@ -614,13 +650,15 @@ export class FeishuStreamSession implements ChannelStreamHandle {
             : `${this.activeView}\n\n`;
         const abortText = `${prefix}⚠️ 任务已中止：${reason || '已取消'}`;
         const isNewCard = !this.activeCard || this.rotating;
-        const card = await this.ensureActiveCard(abortText, false);
+        card = await this.ensureActiveCard(abortText, false, null);
         if (!isNewCard) {
-          await this.updateCardContent(card, abortText);
+          await this.updateCardContent(card, abortText, null).catch(() => undefined);
         }
-        await this.finishCard(card);
+        await this.finishCard(card, null, null);
       } catch {
-        // ignore cleanup failure
+        if (card) {
+          await this.finishCard(card, null, null).catch(() => undefined);
+        }
       }
     });
   }
@@ -634,13 +672,14 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     card: CardInstance,
     op: string,
     fn: (seq: number) => Promise<T>,
+    signal: AbortSignal | null = this.signal ?? null,
   ): Promise<T> {
     let seqRetries = 0;
     let transientRetries = 0;
     while (true) {
       const seq = ++card.sequence;
       try {
-        const resp = await withTimeout(fn(seq), CARD_OPERATION_TIMEOUT_MS, op, this.signal);
+        const resp = await withTimeout(fn(seq), CARD_OPERATION_TIMEOUT_MS, op, signal ?? undefined);
         if (resp?.code && resp.code !== 0) {
           if (seqRetries === 0 && isSequenceConflictError(resp)) {
             card.sequence += 10;
@@ -671,37 +710,52 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     }
   }
 
-  private async patchCardElementContent(card: CardInstance, content: string): Promise<void> {
-    const resp = await this.callCardKitWithSequenceRetry(card, 'cardElement.patch', (seq) =>
-      this.client.cardkit.v1.cardElement.patch({
-        path: { card_id: card.cardId, element_id: STREAM_ELEMENT_ID },
-        data: {
-          partial_element: JSON.stringify({ content }),
-          sequence: seq,
-          uuid: `patch_${card.cardId}_${seq}`,
-        },
-      }),
+  private async patchCardElementContent(
+    card: CardInstance,
+    content: string,
+    signal: AbortSignal | null = this.signal ?? null,
+  ): Promise<void> {
+    const resp = await this.callCardKitWithSequenceRetry(
+      card,
+      'cardElement.patch',
+      (seq) =>
+        this.client.cardkit.v1.cardElement.patch({
+          path: { card_id: card.cardId, element_id: STREAM_ELEMENT_ID },
+          data: {
+            partial_element: JSON.stringify({ content }),
+            sequence: seq,
+            uuid: `patch_${card.cardId}_${seq}`,
+          },
+        }),
+      signal,
     );
     assertFeishuOk('cardElement.patch', resp);
     card.content = content;
   }
 
-  private async tryReopenStreamingMode(card: CardInstance): Promise<boolean> {
+  private async tryReopenStreamingMode(
+    card: CardInstance,
+    signal: AbortSignal | null = this.signal ?? null,
+  ): Promise<boolean> {
     try {
-      const resp = await this.callCardKitWithSequenceRetry(card, 'card.settings(reopen)', (seq) =>
-        this.client.cardkit.v1.card.settings({
-          path: { card_id: card.cardId },
-          data: {
-            settings: JSON.stringify({
-              config: {
-                update_multi: true,
-                streaming_mode: true,
-              },
-            }),
-            sequence: seq,
-            uuid: `reopen_${card.cardId}_${seq}`,
-          },
-        }),
+      const resp = await this.callCardKitWithSequenceRetry(
+        card,
+        'card.settings(reopen)',
+        (seq) =>
+          this.client.cardkit.v1.card.settings({
+            path: { card_id: card.cardId },
+            data: {
+              settings: JSON.stringify({
+                config: {
+                  update_multi: true,
+                  streaming_mode: true,
+                },
+              }),
+              sequence: seq,
+              uuid: `reopen_${card.cardId}_${seq}`,
+            },
+          }),
+        signal,
       );
       return !resp?.code || resp.code === 0;
     } catch {
@@ -709,24 +763,32 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     }
   }
 
-  private async updateCardContent(card: CardInstance, content: string): Promise<void> {
+  private async updateCardContent(
+    card: CardInstance,
+    content: string,
+    signal: AbortSignal | null = this.signal ?? null,
+  ): Promise<void> {
     if (content === card.content) return;
 
     if (card.streamingClosedByServer) {
-      await this.patchCardElementContent(card, content);
+      await this.patchCardElementContent(card, content, signal);
       return;
     }
 
     const sendStreamContent = () =>
-      this.callCardKitWithSequenceRetry(card, 'cardElement.content', (seq) =>
-        this.client.cardkit.v1.cardElement.content({
-          path: { card_id: card.cardId, element_id: STREAM_ELEMENT_ID },
-          data: {
-            content,
-            sequence: seq,
-            uuid: `content_${card.cardId}_${seq}`,
-          },
-        }),
+      this.callCardKitWithSequenceRetry(
+        card,
+        'cardElement.content',
+        (seq) =>
+          this.client.cardkit.v1.cardElement.content({
+            path: { card_id: card.cardId, element_id: STREAM_ELEMENT_ID },
+            data: {
+              content,
+              sequence: seq,
+              uuid: `content_${card.cardId}_${seq}`,
+            },
+          }),
+        signal,
       );
 
     let firstFailure: unknown = null;
@@ -749,7 +811,7 @@ export class FeishuStreamSession implements ChannelStreamHandle {
 
     // Feishu auto-closes streaming mode after ~10 minutes. Try reopening once; if that
     // fails (or streaming update still rejects), switch this card to in-place element PATCH.
-    const reopened = await this.tryReopenStreamingMode(card);
+    const reopened = await this.tryReopenStreamingMode(card, signal);
     if (reopened) {
       try {
         const retryResp = await sendStreamContent();
@@ -767,10 +829,13 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     }
 
     card.streamingClosedByServer = true;
-    await this.patchCardElementContent(card, content);
+    await this.patchCardElementContent(card, content, signal);
   }
 
-  private async removeStopButton(card: CardInstance): Promise<void> {
+  private async removeStopButton(
+    card: CardInstance,
+    signal: AbortSignal | null = null,
+  ): Promise<void> {
     if (!card.hasStopButton) return;
     const delFn = this.client.cardkit?.v1?.cardElement?.delete;
     if (typeof delFn !== 'function') {
@@ -778,14 +843,18 @@ export class FeishuStreamSession implements ChannelStreamHandle {
       return;
     }
     try {
-      await this.callCardKitWithSequenceRetry(card, 'cardElement.delete(stop)', (seq) =>
-        delFn.call(this.client.cardkit.v1.cardElement, {
-          path: { card_id: card.cardId, element_id: STOP_BAR_ELEMENT_ID },
-          data: {
-            sequence: seq,
-            uuid: `del_stop_${card.cardId}_${seq}`,
-          },
-        }),
+      await this.callCardKitWithSequenceRetry(
+        card,
+        'cardElement.delete(stop)',
+        (seq) =>
+          delFn.call(this.client.cardkit.v1.cardElement, {
+            path: { card_id: card.cardId, element_id: STOP_BAR_ELEMENT_ID },
+            data: {
+              sequence: seq,
+              uuid: `del_stop_${card.cardId}_${seq}`,
+            },
+          }),
+        signal,
       );
     } catch {
       // Non-fatal: removing the stop bar must never break card finalization
@@ -794,27 +863,35 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     }
   }
 
-  private async appendFooterStats(card: CardInstance, footerText: string): Promise<void> {
+  private async appendFooterStats(
+    card: CardInstance,
+    footerText: string,
+    signal: AbortSignal | null = null,
+  ): Promise<void> {
     const createFn = this.client.cardkit?.v1?.cardElement?.create;
     if (typeof createFn !== 'function') return;
     try {
-      await this.callCardKitWithSequenceRetry(card, 'cardElement.create(footer)', (seq) =>
-        createFn.call(this.client.cardkit.v1.cardElement, {
-          path: { card_id: card.cardId },
-          data: {
-            type: 'insert_after',
-            target_element_id: STREAM_ELEMENT_ID,
-            elements: JSON.stringify([
-              {
-                tag: 'markdown',
-                element_id: FOOTER_ELEMENT_ID,
-                content: `<font color='grey'>${footerText}</font>`,
-              },
-            ]),
-            sequence: seq,
-            uuid: `footer_${card.cardId}_${seq}`,
-          },
-        }),
+      await this.callCardKitWithSequenceRetry(
+        card,
+        'cardElement.create(footer)',
+        (seq) =>
+          createFn.call(this.client.cardkit.v1.cardElement, {
+            path: { card_id: card.cardId },
+            data: {
+              type: 'insert_after',
+              target_element_id: STREAM_ELEMENT_ID,
+              elements: JSON.stringify([
+                {
+                  tag: 'markdown',
+                  element_id: FOOTER_ELEMENT_ID,
+                  content: `<font color='grey'>${footerText}</font>`,
+                },
+              ]),
+              sequence: seq,
+              uuid: `footer_${card.cardId}_${seq}`,
+            },
+          }),
+        signal,
       );
     } catch {
       // Non-fatal: footer stats are decorative
@@ -850,10 +927,14 @@ export class FeishuStreamSession implements ChannelStreamHandle {
     }
   }
 
-  private async finishCard(card: CardInstance, footerText?: string | null): Promise<void> {
-    await this.removeStopButton(card);
+  private async finishCard(
+    card: CardInstance,
+    footerText?: string | null,
+    signal: AbortSignal | null = null,
+  ): Promise<void> {
+    await this.removeStopButton(card, signal);
     if (footerText) {
-      await this.appendFooterStats(card, footerText);
+      await this.appendFooterStats(card, footerText, signal);
     }
     const configPayload = card.streamingClosedByServer
       ? { summary: { content: summaryOf(card.content) } }
@@ -862,15 +943,19 @@ export class FeishuStreamSession implements ChannelStreamHandle {
           summary: { content: summaryOf(card.content) },
         };
     try {
-      const resp = await this.callCardKitWithSequenceRetry(card, 'card.settings', (seq) =>
-        this.client.cardkit.v1.card.settings({
-          path: { card_id: card.cardId },
-          data: {
-            settings: JSON.stringify({ config: configPayload }),
-            sequence: seq,
-            uuid: `settings_${card.cardId}_${seq}`,
-          },
-        }),
+      const resp = await this.callCardKitWithSequenceRetry(
+        card,
+        'card.settings',
+        (seq) =>
+          this.client.cardkit.v1.card.settings({
+            path: { card_id: card.cardId },
+            data: {
+              settings: JSON.stringify({ config: configPayload }),
+              sequence: seq,
+              uuid: `settings_${card.cardId}_${seq}`,
+            },
+          }),
+        signal,
       );
       if (resp?.code && resp.code !== 0) {
         if (isStreamingModeClosedError(resp)) {

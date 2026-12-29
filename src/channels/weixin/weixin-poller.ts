@@ -21,7 +21,7 @@ export interface WeixinPollerOptions {
   baseUrl: string;
   token: string;
   state: WeixinChannelStateStore;
-  onMessage: (message: WeixinMessage) => Promise<void> | void;
+  onMessage: (message: WeixinMessage) => Promise<boolean | void> | boolean | void;
   onLog?: (message: string) => void;
   logger?: { warn?: (message: string) => void; info?: (message: string) => void };
   startRetryDelaysMs?: readonly number[];
@@ -102,6 +102,8 @@ function isStaleTokenError(error: unknown): boolean {
 }
 
 const STALE_TOKEN_MESSAGE = '微信登录凭据已失效（-14），请重新执行终端扫码绑定';
+const MAX_POISON_MESSAGE_RETRIES = 3;
+const MAX_TRACKED_FAILED_MESSAGES = 200;
 
 export class WeixinPoller {
   private readonly api: WeixinPollerOptions['api'];
@@ -117,6 +119,7 @@ export class WeixinPoller {
 
   private abortController: AbortController | null = null;
   private loopPromise: Promise<void> | null = null;
+  private readonly messageFailureCounts = new Map<string, number>();
   private started = false;
   private status: WeixinPollerStatus = {
     connected: false,
@@ -159,8 +162,17 @@ export class WeixinPoller {
     this.status = { connected: false, state: 'connecting', lastError: null };
 
     const startResult = await this.notifyStartWithRetry(controller.signal);
-    if (startResult === 'stale' || controller.signal.aborted) {
-      if (controller.signal.aborted) {
+    if (startResult === 'stale') {
+      if (this.abortController === controller) {
+        this.abortController = null;
+        this.started = false;
+      }
+      return;
+    }
+    if (controller.signal.aborted || this.abortController !== controller) {
+      if (this.abortController === controller) {
+        this.abortController = null;
+        this.started = false;
         this.status = { connected: false, state: 'stopped', lastError: null };
       }
       return;
@@ -169,16 +181,23 @@ export class WeixinPoller {
       this.status = { connected: true, state: 'connected', lastError: null };
     }
     // Even when notifyStart failed transiently, keep long-polling so the poller self-heals.
-    this.loopPromise = this.runLoop(controller.signal).catch((error) => {
-      if (controller.signal.aborted) return;
-      const message = error instanceof Error ? error.message : String(error);
-      this.status = {
-        connected: false,
-        state: 'reconnecting',
-        lastError: redact(message, this.token),
-      };
-      this.log('warn', `[weixin] poller loop failed: ${message}`);
-    });
+    const loop = this.runLoop(controller)
+      .catch((error) => {
+        if (controller.signal.aborted || this.abortController !== controller) return;
+        const message = error instanceof Error ? error.message : String(error);
+        this.status = {
+          connected: false,
+          state: 'reconnecting',
+          lastError: redact(message, this.token),
+        };
+        this.log('warn', `[weixin] poller loop failed: ${message}`);
+      })
+      .finally(() => {
+        if (this.loopPromise === loop) {
+          this.loopPromise = null;
+        }
+      });
+    this.loopPromise = loop;
   }
 
   private async notifyStartWithRetry(
@@ -226,7 +245,8 @@ export class WeixinPoller {
     }
   }
 
-  private async runLoop(signal: AbortSignal): Promise<void> {
+  private async runLoop(controller: AbortController): Promise<void> {
+    const { signal } = controller;
     let consecutiveFailures = 0;
     while (!signal.aborted) {
       try {
@@ -254,26 +274,73 @@ export class WeixinPoller {
         this.status = { connected: true, state: 'connected', lastError: null };
 
         const messages = orderWeixinMessages(response?.msgs);
+        let hasRetryableMessageError = false;
         for (const message of messages) {
+          if (signal.aborted) return;
           if (!message || typeof message !== 'object') continue;
           if (message.message_type === 2) continue;
           const id = weixinMessageId(message);
           if (id && this.state.hasSeenMessage(id)) continue;
 
-          await this.onMessage(message);
-
-          if (id) {
-            await this.state.markSeenMessage(id);
+          try {
+            const handled = await this.onMessage(message);
+            if (id) {
+              this.messageFailureCounts.delete(id);
+              if (handled !== false) {
+                await this.state.markSeenMessage(id);
+              }
+            }
+          } catch (msgError) {
+            if (signal.aborted) return;
+            const errText = msgError instanceof Error ? msgError.message : String(msgError);
+            this.log('warn', `[weixin] onMessage failed for ${id ?? 'unknown'}: ${errText}`);
+            if (id) {
+              const failures = (this.messageFailureCounts.get(id) ?? 0) + 1;
+              if (failures >= MAX_POISON_MESSAGE_RETRIES) {
+                this.messageFailureCounts.delete(id);
+                await this.state.markSeenMessage(id);
+                this.log(
+                  'warn',
+                  `[weixin] skipping poison message ${id} after ${failures} consecutive failures`,
+                );
+              } else {
+                this.messageFailureCounts.delete(id);
+                this.messageFailureCounts.set(id, failures);
+                while (this.messageFailureCounts.size > MAX_TRACKED_FAILED_MESSAGES) {
+                  const oldest = this.messageFailureCounts.keys().next().value;
+                  if (oldest === undefined) break;
+                  this.messageFailureCounts.delete(oldest);
+                }
+                hasRetryableMessageError = true;
+              }
+            } else {
+              const noIdKey = '__no_id__';
+              const failures = (this.messageFailureCounts.get(noIdKey) ?? 0) + 1;
+              if (failures >= MAX_POISON_MESSAGE_RETRIES) {
+                this.messageFailureCounts.delete(noIdKey);
+                this.log(
+                  'warn',
+                  `[weixin] skipping unidentifiable poison message after ${failures} consecutive failures`,
+                );
+              } else {
+                this.messageFailureCounts.set(noIdKey, failures);
+                hasRetryableMessageError = true;
+              }
+            }
           }
         }
 
-        if (typeof response?.get_updates_buf === 'string') {
+        if (typeof response?.get_updates_buf === 'string' && !hasRetryableMessageError) {
           // Persist the cursor only after every message in this batch has been handled.
           await this.state.setUpdatesBuf(response.get_updates_buf);
         }
       } catch (error) {
         if (signal.aborted) return;
         if (isStaleTokenError(error)) {
+          if (this.abortController === controller) {
+            this.abortController = null;
+            this.started = false;
+          }
           this.status = { connected: false, state: 'stale-token', lastError: STALE_TOKEN_MESSAGE };
           this.log('warn', `[weixin] ${STALE_TOKEN_MESSAGE}`);
           return;
@@ -305,7 +372,11 @@ export class WeixinPoller {
 
   async stop(): Promise<void> {
     const controller = this.abortController;
-    this.abortController = null;
+    const wasStarted = this.started;
+    if (this.abortController === controller) {
+      this.abortController = null;
+    }
+    this.started = false;
     controller?.abort();
     const loop = this.loopPromise;
     this.loopPromise = null;
@@ -313,7 +384,7 @@ export class WeixinPoller {
       await loop.catch(() => undefined);
     }
 
-    if (this.started) {
+    if (wasStarted) {
       try {
         await this.api.notifyStop({
           baseUrl: this.baseUrl,
@@ -324,7 +395,8 @@ export class WeixinPoller {
         // best effort notifyStop; never surface token-bearing errors
       }
     }
-    this.started = false;
-    this.status = { connected: false, state: 'stopped', lastError: null };
+    if (this.abortController === null) {
+      this.status = { connected: false, state: 'stopped', lastError: null };
+    }
   }
 }

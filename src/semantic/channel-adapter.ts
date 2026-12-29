@@ -106,6 +106,13 @@ export class ChannelManager {
   private readonly adapters = new Map<string, ChannelAdapter>();
 
   register(adapter: ChannelAdapter): void {
+    const existing = this.adapters.get(adapter.channelId);
+    if (existing && existing !== adapter) {
+      console.warn(
+        `[agy-bot] ChannelManager.register: channel "${adapter.channelId}" already registered; stopping previous adapter before replacing`,
+      );
+      void existing.stop().catch(() => undefined);
+    }
     this.adapters.set(adapter.channelId, adapter);
   }
 

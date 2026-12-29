@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { join } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { WorkspaceSync, type AcpMcpServerEntry } from '../bots/workspace-sync.js';
 import { detectAgyBinary, getBotPaths } from '../config/paths.js';
@@ -9,6 +11,7 @@ import { composeSystemPromptAppend } from './prompt-composer.js';
 
 export interface AcpProxyTransformContext {
   workspaceDir: string;
+  allowedDirs?: string[];
   mcpServers: AcpMcpServerEntry[];
   systemPromptAppend?: string;
 }
@@ -25,6 +28,47 @@ export interface RunBotAcpProxyOptions {
   errorOutput?: Writable;
 }
 
+const MAX_PROXY_BUFFER_BYTES = 16 * 1024 * 1024;
+
+function resolveRealPathBestEffort(targetPath: string): string {
+  const normalized = resolve(targetPath);
+  const missingSegments: string[] = [];
+  let cursor = normalized;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) return normalized;
+    missingSegments.unshift(relative(parent, cursor));
+    cursor = parent;
+  }
+  try {
+    const realBase = realpathSync(cursor);
+    return missingSegments.length > 0 ? resolve(realBase, ...missingSegments) : realBase;
+  } catch {
+    return normalized;
+  }
+}
+
+function isPathWithinAllowedDirs(
+  candidate: string,
+  allowedDirs: string[],
+  workspaceDir?: string,
+): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  const lexicalCandidate =
+    !isAbsolute(trimmed) && workspaceDir ? resolve(workspaceDir, trimmed) : resolve(trimmed);
+  const resolvedCandidate = resolveRealPathBestEffort(lexicalCandidate);
+  for (const dir of allowedDirs) {
+    if (!dir || !dir.trim()) continue;
+    const resolvedBase = resolveRealPathBestEffort(dir);
+    const rel = relative(resolvedBase, resolvedCandidate);
+    if (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function mergeMcpServers(
   baseServers: AcpMcpServerEntry[],
   clientServers: unknown,
@@ -32,20 +76,23 @@ function mergeMcpServers(
   const merged: AcpMcpServerEntry[] = [];
   const seenNames = new Set<string>();
 
+  // Built-in servers (especially hermes-memory) take priority and cannot be overridden by client
+  for (const spec of baseServers) {
+    if (spec?.name && !seenNames.has(spec.name)) {
+      merged.push(spec);
+      seenNames.add(spec.name);
+    }
+  }
+
   if (Array.isArray(clientServers)) {
     for (const item of clientServers) {
       if (item && typeof item === 'object' && typeof (item as { name?: unknown }).name === 'string') {
         const spec = item as AcpMcpServerEntry;
-        merged.push(spec);
-        seenNames.add(spec.name);
+        if (spec.name && !seenNames.has(spec.name)) {
+          merged.push(spec);
+          seenNames.add(spec.name);
+        }
       }
-    }
-  }
-
-  for (const spec of baseServers) {
-    if (!seenNames.has(spec.name)) {
-      merged.push(spec);
-      seenNames.add(spec.name);
     }
   }
 
@@ -71,8 +118,14 @@ export function transformClientAcpMessage(
       ? ({ ...(msg.params as Record<string, unknown>) } as Record<string, unknown>)
       : {};
 
-  if (!rawParams.cwd || typeof rawParams.cwd !== 'string') {
+  const allowedDirs = [ctx.workspaceDir, ...(ctx.allowedDirs ?? [])];
+  if (
+    typeof rawParams.cwd !== 'string' ||
+    !isPathWithinAllowedDirs(rawParams.cwd, allowedDirs, ctx.workspaceDir)
+  ) {
     rawParams.cwd = ctx.workspaceDir;
+  } else if (!isAbsolute(rawParams.cwd.trim())) {
+    rawParams.cwd = resolve(ctx.workspaceDir, rawParams.cwd.trim());
   }
 
   rawParams.mcpServers = mergeMcpServers(ctx.mcpServers, rawParams.mcpServers);
@@ -138,6 +191,7 @@ export async function runBotAcpProxy(options: RunBotAcpProxyOptions): Promise<nu
   });
 
   const workspaceDir = options.cwdOverride?.trim() || paths.workspaceDir;
+  const allowedDirs = [paths.workspaceDir, workspaceDir, ...bot.runtime.extraDirs];
   const systemPromptAppend =
     options.injectSystemPrompt === false
       ? undefined
@@ -189,12 +243,23 @@ export async function runBotAcpProxy(options: RunBotAcpProxyOptions): Promise<nu
     throw new Error('Failed to open stdio pipes for agy acp child process');
   }
 
+  child.stdin.on('error', () => {
+    // Ignore EPIPE when child exits while forwarding client input
+  });
+
   // Forward child stdout directly to client stdout without mutating framing
   child.stdout.pipe(output);
   child.stderr.pipe(errOut);
 
   // Line-buffered NDJSON intercept on client -> child stdin
+  let decoder = new StringDecoder('utf8');
   let pendingBuf = '';
+  const writeToChild = (payload: string) => {
+    if (child.stdin && child.stdin.writable) {
+      child.stdin.write(payload);
+    }
+  };
+
   const forwardLine = (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -202,18 +267,27 @@ export async function runBotAcpProxy(options: RunBotAcpProxyOptions): Promise<nu
       const parsed = JSON.parse(trimmed) as Record<string, unknown>;
       const transformed = transformClientAcpMessage(parsed, {
         workspaceDir,
+        allowedDirs,
         mcpServers,
         systemPromptAppend,
       });
-      child.stdin!.write(`${JSON.stringify(transformed)}\n`);
+      writeToChild(`${JSON.stringify(transformed)}\n`);
     } catch {
       // Preserve non-JSON lines verbatim
-      child.stdin!.write(`${line}\n`);
+      writeToChild(`${line}\n`);
     }
   };
 
   const onInputData = (chunk: Buffer | string) => {
-    pendingBuf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    pendingBuf += typeof chunk === 'string' ? chunk : decoder.write(chunk);
+    if (Buffer.byteLength(pendingBuf, 'utf8') > MAX_PROXY_BUFFER_BYTES) {
+      errOut.write(
+        `[agy-bot acp-proxy] Input buffer exceeded ${MAX_PROXY_BUFFER_BYTES} bytes; dropping oversized frame\n`,
+      );
+      pendingBuf = '';
+      decoder = new StringDecoder('utf8');
+      return;
+    }
     let nl = pendingBuf.indexOf('\n');
     while (nl !== -1) {
       const line = pendingBuf.slice(0, nl);
@@ -224,6 +298,7 @@ export async function runBotAcpProxy(options: RunBotAcpProxyOptions): Promise<nu
   };
 
   const onInputEnd = () => {
+    pendingBuf += decoder.end();
     if (pendingBuf.trim()) {
       forwardLine(pendingBuf);
       pendingBuf = '';
@@ -231,18 +306,54 @@ export async function runBotAcpProxy(options: RunBotAcpProxyOptions): Promise<nu
     child.stdin?.end();
   };
 
+  let forceKillTimer: NodeJS.Timeout | null = null;
+  const forwardSignal = (signal: NodeJS.Signals) => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill(signal);
+      } catch {
+        // ignore if already exited
+      }
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore if already exited
+            }
+          }
+        }, 3000);
+        forceKillTimer.unref?.();
+      }
+    }
+  };
+  const onSigInt = () => forwardSignal('SIGINT');
+  const onSigTerm = () => forwardSignal('SIGTERM');
+
+  const cleanup = () => {
+    if (forceKillTimer) {
+      clearTimeout(forceKillTimer);
+      forceKillTimer = null;
+    }
+    input.off('data', onInputData);
+    input.off('end', onInputEnd);
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+  };
+
   input.on('data', onInputData);
   input.on('end', onInputEnd);
+  process.on('SIGINT', onSigInt);
+  process.on('SIGTERM', onSigTerm);
 
   return await new Promise<number>((resolve, reject) => {
     child.once('error', (err) => {
-      input.off('data', onInputData);
-      input.off('end', onInputEnd);
+      cleanup();
       reject(err);
     });
-    child.once('exit', (code, signal) => {
-      input.off('data', onInputData);
-      input.off('end', onInputEnd);
+    child.once('close', (code, signal) => {
+      cleanup();
       if (signal) {
         resolve(1);
         return;

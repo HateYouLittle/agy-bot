@@ -54,12 +54,15 @@ const WEEKDAY_SHORT_TO_NUM: Record<string, number> = {
   Sat: 6,
 };
 
+const MAX_DAYS_IN_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
 function parseValue(
   token: string,
   min: number,
   max: number,
   aliases?: Record<string, number>,
   allowSevenAsZero = false,
+  keepSeven = false,
 ): number {
   const lowered = token.trim().toLowerCase();
   if (aliases && lowered in aliases) {
@@ -70,7 +73,7 @@ function parseValue(
   }
   const num = Number(lowered);
   if (allowSevenAsZero && num === 7) {
-    return 0;
+    return keepSeven ? 7 : 0;
   }
   if (num < min || num > max) {
     throw new Error(`Cron value "${token}" out of range (${min}-${max})`);
@@ -104,9 +107,16 @@ function parseField(
       throw new Error(`Invalid step syntax in cron field "${field}"`);
     }
     const base = slashParts[0];
-    const step = slashParts.length === 2 ? Number(slashParts[1]) : 1;
-    if (!Number.isInteger(step) || step <= 0) {
-      throw new Error(`Invalid step "${slashParts[1]}" in cron field "${field}"`);
+    let step = 1;
+    if (slashParts.length === 2) {
+      const rawStep = slashParts[1].trim();
+      if (!/^\d+$/.test(rawStep)) {
+        throw new Error(`Invalid step "${slashParts[1]}" in cron field "${field}"`);
+      }
+      step = Number(rawStep);
+      if (!Number.isSafeInteger(step) || step <= 0) {
+        throw new Error(`Invalid step "${slashParts[1]}" in cron field "${field}"`);
+      }
     }
 
     if (base === '*') {
@@ -121,13 +131,8 @@ function parseField(
       if (bounds.length !== 2) {
         throw new Error(`Invalid range "${base}" in cron field "${field}"`);
       }
-      const start = parseValue(bounds[0], min, max, aliases, allowSevenAsZero);
-      // Keep 7 as 7 when used as range end (e.g. 5-7 -> Fri, Sat, Sun)
-      const rawEnd = bounds[1].trim().toLowerCase();
-      const end =
-        allowSevenAsZero && rawEnd === '7'
-          ? 7
-          : parseValue(bounds[1], min, max, aliases, allowSevenAsZero);
+      const start = parseValue(bounds[0], min, max, aliases, allowSevenAsZero, true);
+      const end = parseValue(bounds[1], min, max, aliases, allowSevenAsZero, true);
       if (start > end) {
         throw new Error(`Invalid range "${base}": start > end`);
       }
@@ -137,13 +142,14 @@ function parseField(
       continue;
     }
 
-    const single = parseValue(base, min, max, aliases, allowSevenAsZero);
+    const single = parseValue(base, min, max, aliases, allowSevenAsZero, allowSevenAsZero);
     if (slashParts.length === 2) {
-      for (let v = single; v <= max; v += step) {
+      const upper = allowSevenAsZero && single === 7 ? 7 : max;
+      for (let v = single; v <= upper; v += step) {
         values.add(allowSevenAsZero && v === 7 ? 0 : v);
       }
     } else {
-      values.add(single);
+      values.add(allowSevenAsZero && single === 7 ? 0 : single);
     }
   }
 
@@ -185,7 +191,7 @@ export function parseCronExpression(expr: string): ParsedCronExpression {
   const hour = parseField(fields[1], 0, 23);
   const dom = parseField(fields[2], 1, 31);
   const month = parseField(fields[3], 1, 12, MONTH_ALIASES);
-  const dow = parseField(fields[4], 0, 7, DOW_ALIASES, true);
+  const dow = parseField(fields[4], 0, 6, DOW_ALIASES, true);
 
   return {
     raw: trimmed,
@@ -199,9 +205,28 @@ export function parseCronExpression(expr: string): ParsedCronExpression {
   };
 }
 
+function hasReachableCalendarDate(parsed: ParsedCronExpression): boolean {
+  if (parsed.domWildcard || !parsed.dowWildcard) {
+    return true;
+  }
+  for (const month of parsed.months) {
+    const maxDay = MAX_DAYS_IN_MONTH[month] ?? 0;
+    for (const day of parsed.daysOfMonth) {
+      if (day <= maxDay) return true;
+    }
+  }
+  return false;
+}
+
 export function validateCronExpression(expr: string, timeZone?: string): ParsedCronExpression {
-  normalizeTimeZone(timeZone);
-  return parseCronExpression(expr);
+  const tz = normalizeTimeZone(timeZone);
+  const parsed = parseCronExpression(expr);
+  if (getNextRunAt(parsed, Date.now(), tz) === null) {
+    throw new Error(
+      `Cron expression "${expr}" has no reachable execution date within the next 4 years`,
+    );
+  }
+  return parsed;
 }
 
 interface ZonedParts {
@@ -288,6 +313,9 @@ export function getNextRunAt(
   const parsed =
     typeof exprOrParsed === 'string' ? parseCronExpression(exprOrParsed) : exprOrParsed;
   const tz = normalizeTimeZone(timeZone);
+  if (!hasReachableCalendarDate(parsed)) {
+    return null;
+  }
 
   // Start at the next whole minute strictly after afterMs
   let cursorMs = Math.floor(afterMs / 60_000) * 60_000 + 60_000;

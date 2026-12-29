@@ -20,5 +20,9 @@ export function createChannelAdapter(
   if (channel.type === 'telegram') {
     return new TelegramChannelAdapter(botId, channel, options);
   }
-  return new WeixinChannelAdapter(botId, channel, options);
+  if (channel.type === 'weixin') {
+    return new WeixinChannelAdapter(botId, channel, options);
+  }
+  const unknownType = (channel as { type?: unknown }).type;
+  throw new Error(`Unsupported channel type: ${String(unknownType)}`);
 }

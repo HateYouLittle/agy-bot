@@ -293,7 +293,7 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
                         {
                           message_id: 'om_parent_card',
                           msg_type: 'interactive',
-                          sender: { id: 'cli_bot', sender_type: 'app' },
+                          sender: { id: 'cli_1', sender_type: 'app' },
                           body: {
                             content: JSON.stringify({
                               title: '诊断报告',
@@ -383,7 +383,7 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
           appId: 'cli_1',
           appSecret: 'sec',
           domain: 'feishu',
-          access: { dmPolicy: 'open', allowedUsers: [], groupPolicy: 'open', allowedGroups: [] },
+          access: { dmPolicy: 'open', allowedUsers: [], groupPolicy: 'mention', allowedGroups: [] },
           ux: { enableLiveCot: true, enableSlashPanelSync: true, showToolDetails: true },
         },
         { customHome: tmpRoot },
@@ -535,7 +535,7 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
                         {
                           message_id: 'om_bot_parent',
                           msg_type: 'text',
-                          sender: { id: 'cli_bot', sender_type: 'app' },
+                          sender: { id: 'cli_test', sender_type: 'app' },
                           body: { content: JSON.stringify({ text: '机器人回复' }) },
                         },
                       ],

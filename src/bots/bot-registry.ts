@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { getBotPaths, getHomePaths } from '../config/paths.js';
 import {
   BotConfigSchema,
+  BotIdSchema,
   type BotConfig,
   type ChannelBinding,
   type WebhookEndpointConfig,
@@ -63,9 +64,15 @@ export class BotRegistry {
     const bots: BotConfig[] = [];
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      const paths = getBotPaths(entry.name, this.customHome);
-      if (!existsSync(paths.configFile)) continue;
-      bots.push(readJsonValidated(paths.configFile, BotConfigSchema));
+      if (!BotIdSchema.safeParse(entry.name).success) continue;
+      try {
+        const paths = getBotPaths(entry.name, this.customHome);
+        if (!existsSync(paths.configFile)) continue;
+        bots.push(readJsonValidated(paths.configFile, BotConfigSchema));
+      } catch {
+        // Isolate malformed bot.json or invalid directory so other bots remain accessible
+        continue;
+      }
     }
     return bots.sort((a, b) => a.id.localeCompare(b.id));
   }
@@ -79,16 +86,12 @@ export class BotRegistry {
   }
 
   hasBot(botId: string): boolean {
+    if (!BotIdSchema.safeParse(botId).success) return false;
     return existsSync(getBotPaths(botId, this.customHome).configFile);
   }
 
   createBot(input: CreateBotInput): BotConfig {
     initHomeStorage(this.customHome);
-    const paths = getBotPaths(input.id, this.customHome);
-    if (existsSync(paths.configFile)) {
-      throw new Error(`Bot "${input.id}" already exists`);
-    }
-
     const config = BotConfigSchema.parse({
       id: input.id,
       name: input.name ?? input.id,
@@ -102,8 +105,13 @@ export class BotRegistry {
       },
     });
 
+    const paths = getBotPaths(config.id, this.customHome);
+    if (existsSync(paths.configFile)) {
+      throw new Error(`Bot "${config.id}" already exists`);
+    }
+
     this.workspaceSync.syncBotWorkspace(config);
-    writeJsonAtomic(paths.configFile, config);
+    writeJsonAtomic(paths.configFile, config, { mode: 0o600 });
     writeTextAtomic(paths.soulFile, input.soulText ?? defaultSoulMd(config.name, config.description));
     writeTextAtomic(paths.userFile, defaultUserMd());
     writeTextAtomic(paths.memoryFile, defaultMemoryMd());
@@ -119,8 +127,13 @@ export class BotRegistry {
       throw new Error('Cannot change bot id');
     }
     const paths = getBotPaths(botId, this.customHome);
-    this.workspaceSync.syncBotWorkspace(updated);
-    writeJsonAtomic(paths.configFile, updated);
+    writeJsonAtomic(paths.configFile, updated, { mode: 0o600 });
+    try {
+      this.workspaceSync.syncBotWorkspace(updated);
+    } catch (err) {
+      writeJsonAtomic(paths.configFile, current, { mode: 0o600 });
+      throw err;
+    }
     new GitVersioner(botId, this.customHome).snapshot(`[config] Update bot.json for ${botId}`);
     return updated;
   }
@@ -140,7 +153,7 @@ export class BotRegistry {
       },
     });
     const paths = getBotPaths(botId, this.customHome);
-    writeJsonAtomic(paths.configFile, updated);
+    writeJsonAtomic(paths.configFile, updated, { mode: 0o600 });
     return updated;
   }
 

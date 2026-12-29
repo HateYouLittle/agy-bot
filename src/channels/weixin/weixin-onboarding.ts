@@ -1,4 +1,5 @@
-import { existsSync, unlinkSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BotRegistry } from '../../bots/bot-registry.js';
@@ -17,8 +18,10 @@ import {
   WEIXIN_QR_BASE_URL,
   type WeixinApi,
 } from './weixin-api.js';
+import { delayWithAbort } from './weixin-poller.js';
 
 export const WEIXIN_QR_TTL_MS = 5 * 60_000;
+export const DEFAULT_WEIXIN_WAIT_BACKOFF_MS = 500;
 
 export interface WeixinExistingBinding {
   botId: string;
@@ -50,6 +53,7 @@ export interface LoginWeixinViaQrOptions {
   promptVerifyCode?: () => Promise<string>;
   log?: (message: string) => void;
   now?: () => number;
+  waitBackoffMs?: number;
 }
 
 function nonEmptyString(value: unknown): string | null {
@@ -134,10 +138,21 @@ export async function loginWeixinViaQr(
   };
   attachCancelWatcher();
 
-  const qrPngPath =
-    options.qrPngPath ??
-    join(tmpdir(), `agy-bot-weixin-qr-${process.pid}-${Date.now()}.png`);
+  let privateQrDir: string | null = null;
+  let qrPngPath = options.qrPngPath;
+  if (!qrPngPath) {
+    privateQrDir = join(tmpdir(), `agy-bot-weixin-qr-${randomBytes(8).toString('hex')}`);
+    mkdirSync(privateQrDir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(privateQrDir, 0o700);
+    } catch {
+      // best effort on exotic filesystems
+    }
+    qrPngPath = join(privateQrDir, `qr-${randomBytes(8).toString('hex')}.png`);
+  }
+  const waitBackoffMs = Math.max(0, options.waitBackoffMs ?? DEFAULT_WEIXIN_WAIT_BACKOFF_MS);
   let createdPng = false;
+  let renderedPngPath: string | undefined;
 
   try {
     if (signal.aborted) throw abortReasonToCancelled(signal, cancelReason);
@@ -157,10 +172,18 @@ export async function loginWeixinViaQr(
     const { qrcode, qrcodeUrl } = begin;
     const expiresAt = now() + WEIXIN_QR_TTL_MS;
     const rendered = await renderQr(qrcodeUrl, qrPngPath);
-    createdPng = Boolean(rendered.pngPath ?? qrPngPath);
+    renderedPngPath = rendered.pngPath ?? qrPngPath;
+    createdPng = Boolean(renderedPngPath);
+    if (renderedPngPath && existsSync(renderedPngPath)) {
+      try {
+        chmodSync(renderedPngPath, 0o600);
+      } catch {
+        // best effort on exotic filesystems
+      }
+    }
     log('\n请使用微信 App 扫描下方二维码登录（二维码 5 分钟内有效，按 Esc 或 Ctrl+C 取消）：\n');
     log(rendered.terminalText);
-    log(`📌 临时二维码图片：${rendered.pngPath ?? qrPngPath}`);
+    log(`📌 临时二维码图片：${renderedPngPath}`);
     log('');
 
     let currentBaseUrl = normalizeWeixinApiBaseUrl(options.baseUrl ?? WEIXIN_QR_BASE_URL);
@@ -169,6 +192,7 @@ export async function loginWeixinViaQr(
 
     while (now() < expiresAt) {
       if (signal.aborted) throw abortReasonToCancelled(signal, cancelReason);
+      const pollStartedAt = now();
       let response;
       try {
         response = await api.pollLogin({
@@ -184,8 +208,19 @@ export async function loginWeixinViaQr(
       if (signal.aborted) throw abortReasonToCancelled(signal, cancelReason);
 
       switch (response.status) {
-        case 'wait':
+        case 'wait': {
+          const elapsed = now() - pollStartedAt;
+          const remainingDelay = waitBackoffMs - elapsed;
+          if (remainingDelay > 0) {
+            try {
+              await delayWithAbort(remainingDelay, signal);
+            } catch (error) {
+              if (isAbortLike(error, signal)) throw abortReasonToCancelled(signal, cancelReason);
+              throw error;
+            }
+          }
           break;
+        }
         case 'scaned':
           verifyCode = undefined;
           if (!scanedLogged) {
@@ -278,9 +313,17 @@ export async function loginWeixinViaQr(
     throw new WeixinApiError('qr-expired', '二维码已过期，请重新执行命令申请新的二维码。');
   } finally {
     stopWatching();
-    if (createdPng || existsSync(qrPngPath)) {
+    const targetPng = renderedPngPath ?? qrPngPath;
+    if (createdPng || (targetPng && existsSync(targetPng))) {
       try {
-        if (existsSync(qrPngPath)) unlinkSync(qrPngPath);
+        if (targetPng && existsSync(targetPng)) unlinkSync(targetPng);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+    if (privateQrDir) {
+      try {
+        rmSync(privateQrDir, { recursive: true, force: true });
       } catch {
         // ignore cleanup failure
       }

@@ -140,16 +140,30 @@ export interface QuotaAlertStateRecord {
   notifiedAt: number;
 }
 
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
 export class BotSqliteStore {
   private readonly db: DatabaseSync;
   private ftsEnabled = false;
+  private txDepth = 0;
 
   constructor(dbPath: string) {
     ensureDir(dirname(dbPath));
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    this.migrate();
+    try {
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.migrate();
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+        // ignore close error on init failure
+      }
+      throw err;
+    }
   }
 
   static forBot(botId: string, customHome?: string): BotSqliteStore {
@@ -158,6 +172,39 @@ export class BotSqliteStore {
 
   close(): void {
     this.db.close();
+  }
+
+  runInTransaction<T>(fn: () => T): T {
+    const depth = this.txDepth;
+    if (depth === 0) {
+      this.db.exec('BEGIN IMMEDIATE;');
+    } else {
+      this.db.exec(`SAVEPOINT agy_sp_${depth};`);
+    }
+    this.txDepth = depth + 1;
+    try {
+      const result = fn();
+      if (depth === 0) {
+        this.db.exec('COMMIT;');
+      } else {
+        this.db.exec(`RELEASE SAVEPOINT agy_sp_${depth};`);
+      }
+      return result;
+    } catch (err) {
+      try {
+        if (depth === 0) {
+          this.db.exec('ROLLBACK;');
+        } else {
+          this.db.exec(`ROLLBACK TO SAVEPOINT agy_sp_${depth};`);
+          this.db.exec(`RELEASE SAVEPOINT agy_sp_${depth};`);
+        }
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    } finally {
+      this.txDepth = depth;
+    }
   }
 
   private migrate(): void {
@@ -314,6 +361,11 @@ export class BotSqliteStore {
     // Enable FTS5 full-text index when supported by the runtime SQLite build
     // (Node 22.13–22.15 may omit SQLITE_ENABLE_FTS5; searchMessages gracefully falls back to LIKE).
     try {
+      const hadFtsTable = Boolean(
+        this.db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'")
+          .get(),
+      );
       this.db.exec(`
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
           content,
@@ -333,6 +385,19 @@ export class BotSqliteStore {
           VALUES ('delete', old.id, old.content, old.session_id, old.role);
         END;
       `);
+      if (!hadFtsTable) {
+        const msgCountRow = this.db
+          .prepare('SELECT COUNT(*) AS cnt FROM messages')
+          .get() as { cnt?: number } | undefined;
+        if (Number(msgCountRow?.cnt ?? 0) > 0) {
+          const docSizeRow = this.db
+            .prepare('SELECT COUNT(*) AS cnt FROM messages_fts_docsize')
+            .get() as { cnt?: number } | undefined;
+          if (Number(docSizeRow?.cnt ?? 0) === 0) {
+            this.db.exec(`INSERT INTO messages_fts(messages_fts) VALUES('rebuild');`);
+          }
+        }
+      }
       this.ftsEnabled = true;
     } catch {
       this.ftsEnabled = false;
@@ -364,47 +429,49 @@ export class BotSqliteStore {
     effort?: string | null;
     mode?: string | null;
   }): SessionRecord {
-    const now = Date.now();
-    const existing = this.getSessionByChatKey(input.chatKey);
-    if (existing) {
+    return this.runInTransaction(() => {
+      const now = Date.now();
+      const existing = this.getSessionByChatKey(input.chatKey);
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE sessions
+             SET agy_session_id = ?, channel_id = ?, title = ?, model = ?, effort = ?, mode = ?, updated_at = ?
+             WHERE chat_key = ?`,
+          )
+          .run(
+            input.agySessionId,
+            input.channelId,
+            input.title ?? existing.title,
+            input.model !== undefined ? input.model : existing.model,
+            input.effort !== undefined ? input.effort : existing.effort,
+            input.mode !== undefined ? input.mode : existing.mode,
+            now,
+            input.chatKey,
+          );
+        return this.getSessionByChatKey(input.chatKey)!;
+      }
+
+      const id = randomUUID();
       this.db
         .prepare(
-          `UPDATE sessions
-           SET agy_session_id = ?, channel_id = ?, title = ?, model = ?, effort = ?, mode = ?, updated_at = ?
-           WHERE chat_key = ?`,
+          `INSERT INTO sessions (id, chat_key, channel_id, agy_session_id, title, model, effort, mode, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
-          input.agySessionId,
-          input.channelId,
-          input.title ?? existing.title,
-          input.model !== undefined ? input.model : existing.model,
-          input.effort !== undefined ? input.effort : existing.effort,
-          input.mode !== undefined ? input.mode : existing.mode,
-          now,
+          id,
           input.chatKey,
+          input.channelId,
+          input.agySessionId,
+          input.title ?? '',
+          input.model ?? null,
+          input.effort ?? null,
+          input.mode ?? null,
+          now,
+          now,
         );
       return this.getSessionByChatKey(input.chatKey)!;
-    }
-
-    const id = randomUUID();
-    this.db
-      .prepare(
-        `INSERT INTO sessions (id, chat_key, channel_id, agy_session_id, title, model, effort, mode, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.chatKey,
-        input.channelId,
-        input.agySessionId,
-        input.title ?? '',
-        input.model ?? null,
-        input.effort ?? null,
-        input.mode ?? null,
-        now,
-        now,
-      );
-    return this.getSessionByChatKey(input.chatKey)!;
+    });
   }
 
   listSessions(limit = 20): SessionRecord[] {
@@ -491,12 +558,33 @@ export class BotSqliteStore {
       }
     }
 
-    // Fallback LIKE search for CJK unspaced substrings
-    const likePattern = `%${cleaned}%`;
-    const rows = this.db
-      .prepare('SELECT * FROM messages WHERE content LIKE ? ORDER BY id DESC LIMIT ?')
-      .all(likePattern, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapMessage(r));
+    // Fallback LIKE search for CJK unspaced substrings and non-FTS5 SQLite builds
+    const terms = cleaned.split(/\s+/).filter(Boolean).slice(0, 8);
+    if (terms.length === 0) return [];
+
+    const andWhere = terms.map(() => "content LIKE ? ESCAPE '\\'").join(' AND ');
+    const andParams = terms.map((t) => `%${escapeLikePattern(t)}%`);
+    const andRows = this.db
+      .prepare(`SELECT * FROM messages WHERE ${andWhere} ORDER BY id DESC LIMIT ?`)
+      .all(...andParams, limit) as Array<Record<string, unknown>>;
+    if (andRows.length > 0 || terms.length === 1) {
+      return andRows.map((r) => this.mapMessage(r));
+    }
+
+    // If multi-term AND had no hits, fall back to OR ranked by matched term count
+    const orWhere = terms.map(() => "content LIKE ? ESCAPE '\\'").join(' OR ');
+    const scoreExpr = terms
+      .map(() => "(CASE WHEN content LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)")
+      .join(' + ');
+    const orRows = this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE ${orWhere}
+         ORDER BY (${scoreExpr}) DESC, id DESC
+         LIMIT ?`,
+      )
+      .all(...andParams, ...andParams, limit) as Array<Record<string, unknown>>;
+    return orRows.map((r) => this.mapMessage(r));
   }
 
   private mapMessage(row: Record<string, unknown>): MessageRecord {
@@ -520,50 +608,42 @@ export class BotSqliteStore {
     salience?: number;
     sourceSessionId?: string | null;
   }): MemoryNoteRecord {
-    const now = Date.now();
-    const category = input.category?.trim() || 'general';
-    const salience = Math.max(0, Math.min(1, input.salience ?? 0.7));
+    return this.runInTransaction(() => {
+      const now = Date.now();
+      const category = input.category?.trim() || 'general';
+      const salience = Math.max(0, Math.min(1, input.salience ?? 0.7));
+      const id = randomUUID();
 
-    const existing = this.db
-      .prepare('SELECT * FROM memory_notes WHERE scope = ? AND key = ?')
-      .get(input.scope, input.key) as Record<string, unknown> | undefined;
-
-    if (existing) {
       this.db
         .prepare(
-          `UPDATE memory_notes
-           SET category = ?, content = ?, salience = ?, access_count = access_count + 1, source_session_id = COALESCE(?, source_session_id), updated_at = ?
-           WHERE id = ?`,
+          `INSERT INTO memory_notes (id, scope, category, key, content, salience, access_count, source_session_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+           ON CONFLICT(scope, key) DO UPDATE SET
+             category = excluded.category,
+             content = excluded.content,
+             salience = excluded.salience,
+             access_count = memory_notes.access_count + 1,
+             source_session_id = COALESCE(excluded.source_session_id, memory_notes.source_session_id),
+             updated_at = excluded.updated_at`,
         )
-        .run(category, input.content, salience, input.sourceSessionId ?? null, now, String(existing.id));
-      return this.mapMemoryNote(
-        this.db.prepare('SELECT * FROM memory_notes WHERE id = ?').get(String(existing.id)) as Record<
-          string,
-          unknown
-        >,
-      );
-    }
+        .run(
+          id,
+          input.scope,
+          category,
+          input.key,
+          input.content,
+          salience,
+          input.sourceSessionId ?? null,
+          now,
+          now,
+        );
 
-    const id = randomUUID();
-    this.db
-      .prepare(
-        `INSERT INTO memory_notes (id, scope, category, key, content, salience, access_count, source_session_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.scope,
-        category,
-        input.key,
-        input.content,
-        salience,
-        input.sourceSessionId ?? null,
-        now,
-        now,
+      return this.mapMemoryNote(
+        this.db
+          .prepare('SELECT * FROM memory_notes WHERE scope = ? AND key = ?')
+          .get(input.scope, input.key) as Record<string, unknown>,
       );
-    return this.mapMemoryNote(
-      this.db.prepare('SELECT * FROM memory_notes WHERE id = ?').get(id) as Record<string, unknown>,
-    );
+    });
   }
 
   deleteMemoryNote(idOrKey: string, scope?: 'memory' | 'user'): boolean {
@@ -591,15 +671,27 @@ export class BotSqliteStore {
   }
 
   searchMemoryNotes(query: string, limit = 10): MemoryNoteRecord[] {
-    const pattern = `%${query.trim()}%`;
+    const cleaned = query.trim();
+    if (!cleaned) return [];
+    const terms = cleaned.split(/\s+/).filter(Boolean).slice(0, 8);
+    if (terms.length === 0) return [];
+
+    const where = terms
+      .map(() => "(key LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\')")
+      .join(' AND ');
+    const params: string[] = [];
+    for (const t of terms) {
+      const pattern = `%${escapeLikePattern(t)}%`;
+      params.push(pattern, pattern, pattern);
+    }
     const rows = this.db
       .prepare(
         `SELECT * FROM memory_notes
-         WHERE key LIKE ? OR content LIKE ? OR category LIKE ?
+         WHERE ${where}
          ORDER BY salience DESC, updated_at DESC
          LIMIT ?`,
       )
-      .all(pattern, pattern, pattern, limit) as Array<Record<string, unknown>>;
+      .all(...params, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapMemoryNote(r));
   }
 
@@ -698,6 +790,39 @@ export class BotSqliteStore {
     return this.getProposal(id);
   }
 
+  updateProposalStatusIfPending(
+    id: string,
+    updates: {
+      status: 'approved' | 'rejected' | 'applied';
+      gitCommit?: string | null;
+      cardMessageId?: string | null;
+    },
+  ): EvolutionProposalRecord | null {
+    return this.runInTransaction(() => {
+      const resolvedAt = Date.now();
+      const res = this.db
+        .prepare(
+          `UPDATE evolution_proposals
+           SET status = ?,
+               git_commit = COALESCE(?, git_commit),
+               card_message_id = COALESCE(?, card_message_id),
+               resolved_at = COALESCE(?, resolved_at)
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .run(
+          updates.status,
+          updates.gitCommit ?? null,
+          updates.cardMessageId ?? null,
+          resolvedAt,
+          id,
+        );
+      if (Number(res.changes ?? 0) === 0) {
+        return null;
+      }
+      return this.getProposal(id);
+    });
+  }
+
   private mapProposal(row: Record<string, unknown>): EvolutionProposalRecord {
     return {
       id: String(row.id),
@@ -731,25 +856,33 @@ export class BotSqliteStore {
   }
 
   claimPendingOutboundArtifacts(chatKey: string): OutboundArtifactQueueItem[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM outbound_artifacts_queue WHERE chat_key = ? AND status = 'pending' ORDER BY created_at ASC`,
-      )
-      .all(chatKey) as Array<Record<string, unknown>>;
-    if (rows.length === 0) return [];
-    const ids = rows.map((r) => String(r.id));
-    const stmt = this.db.prepare(`UPDATE outbound_artifacts_queue SET status = 'sent' WHERE id = ?`);
-    for (const id of ids) {
-      stmt.run(id);
-    }
-    return rows.map((r) => ({
-      id: String(r.id),
-      chatKey: String(r.chat_key),
-      filePath: String(r.file_path),
-      caption: r.caption ? String(r.caption) : null,
-      status: 'sent' as const,
-      createdAt: Number(r.created_at),
-    }));
+    return this.runInTransaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM outbound_artifacts_queue WHERE chat_key = ? AND status = 'pending' ORDER BY created_at ASC`,
+        )
+        .all(chatKey) as Array<Record<string, unknown>>;
+      if (rows.length === 0) return [];
+      const stmt = this.db.prepare(
+        `UPDATE outbound_artifacts_queue SET status = 'sent' WHERE id = ? AND status = 'pending'`,
+      );
+      const claimed: OutboundArtifactQueueItem[] = [];
+      for (const r of rows) {
+        const id = String(r.id);
+        const res = stmt.run(id);
+        if (Number(res.changes ?? 0) > 0) {
+          claimed.push({
+            id,
+            chatKey: String(r.chat_key),
+            filePath: String(r.file_path),
+            caption: r.caption ? String(r.caption) : null,
+            status: 'sent' as const,
+            createdAt: Number(r.created_at),
+          });
+        }
+      }
+      return claimed;
+    });
   }
 
   // ── Cron Jobs & Run History ──────────────────────────────────────────────
@@ -845,42 +978,44 @@ export class BotSqliteStore {
       nextRunAt: number | null;
     }>,
   ): CronJobRecord | null {
-    const existing = this.getCronJob(id);
-    if (!existing) return null;
-    const now = Date.now();
-    this.db
-      .prepare(
-        `UPDATE cron_jobs
-         SET name = ?, schedule = ?, timezone = ?, job_type = ?, prompt = ?, model = ?,
-             preflight_cmd = ?, silent_token = ?,
-             channel_id = ?, chat_id = ?, chat_type = ?, thread_id = ?, enabled = ?,
-             last_run_at = ?, last_status = ?, last_error = ?, last_summary = ?,
-             next_run_at = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        patch.name ?? existing.name,
-        patch.schedule ?? existing.schedule,
-        patch.timezone ?? existing.timezone,
-        patch.jobType ?? existing.jobType,
-        patch.prompt ?? existing.prompt,
-        patch.model !== undefined ? patch.model : existing.model,
-        patch.preflightCmd !== undefined ? patch.preflightCmd : existing.preflightCmd,
-        patch.silentToken !== undefined ? patch.silentToken : existing.silentToken,
-        patch.channelId ?? existing.channelId,
-        patch.chatId ?? existing.chatId,
-        patch.chatType ?? existing.chatType,
-        patch.threadId !== undefined ? patch.threadId : existing.threadId,
-        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
-        patch.lastRunAt !== undefined ? patch.lastRunAt : existing.lastRunAt,
-        patch.lastStatus !== undefined ? patch.lastStatus : existing.lastStatus,
-        patch.lastError !== undefined ? patch.lastError : existing.lastError,
-        patch.lastSummary !== undefined ? patch.lastSummary : existing.lastSummary,
-        patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt,
-        now,
-        id,
-      );
-    return this.getCronJob(id);
+    return this.runInTransaction(() => {
+      const existing = this.getCronJob(id);
+      if (!existing) return null;
+      const now = Date.now();
+      this.db
+        .prepare(
+          `UPDATE cron_jobs
+           SET name = ?, schedule = ?, timezone = ?, job_type = ?, prompt = ?, model = ?,
+               preflight_cmd = ?, silent_token = ?,
+               channel_id = ?, chat_id = ?, chat_type = ?, thread_id = ?, enabled = ?,
+               last_run_at = ?, last_status = ?, last_error = ?, last_summary = ?,
+               next_run_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          patch.name ?? existing.name,
+          patch.schedule ?? existing.schedule,
+          patch.timezone ?? existing.timezone,
+          patch.jobType ?? existing.jobType,
+          patch.prompt ?? existing.prompt,
+          patch.model !== undefined ? patch.model : existing.model,
+          patch.preflightCmd !== undefined ? patch.preflightCmd : existing.preflightCmd,
+          patch.silentToken !== undefined ? patch.silentToken : existing.silentToken,
+          patch.channelId ?? existing.channelId,
+          patch.chatId ?? existing.chatId,
+          patch.chatType ?? existing.chatType,
+          patch.threadId !== undefined ? patch.threadId : existing.threadId,
+          patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+          patch.lastRunAt !== undefined ? patch.lastRunAt : existing.lastRunAt,
+          patch.lastStatus !== undefined ? patch.lastStatus : existing.lastStatus,
+          patch.lastError !== undefined ? patch.lastError : existing.lastError,
+          patch.lastSummary !== undefined ? patch.lastSummary : existing.lastSummary,
+          patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt,
+          now,
+          id,
+        );
+      return this.getCronJob(id);
+    });
   }
 
   deleteCronJob(id: string): boolean {

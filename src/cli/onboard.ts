@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { BotRegistry } from '../bots/bot-registry.js';
@@ -39,8 +39,10 @@ export async function triggerGatewayReload(
         'content-type': 'application/json',
       },
       body: JSON.stringify(botId ? { botId } : {}),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => undefined);
       return { ok: false, message: `Control Plane 返回 HTTP ${resp.status}` };
     }
     const data = (await resp.json()) as { started?: string[]; stopped?: string[] };
@@ -194,7 +196,18 @@ export async function runBotOnboardWizard(options: OnboardOptions = {}): Promise
           createOnly: true,
           signal: ac.signal,
           onQRCodeReady: async ({ url, expireIn }) => {
+            try {
+              writeFileSync(qrPngPath, '', { mode: 0o600 });
+              chmodSync(qrPngPath, 0o600);
+            } catch {
+              // ignore pre-create mode errors on non-POSIX filesystems
+            }
             const { terminalText } = await renderQrForTerminalAndFile(url, qrPngPath);
+            try {
+              chmodSync(qrPngPath, 0o600);
+            } catch {
+              // ignore chmod errors on non-POSIX filesystems
+            }
             console.log(`\n请使用飞书 App 扫码确认创建机器人（有效期约 ${expireIn} 秒，按 Esc 或 Ctrl+C 取消）：\n`);
             console.log(terminalText);
             if (process.platform === 'darwin' && !process.env.SSH_CONNECTION) {

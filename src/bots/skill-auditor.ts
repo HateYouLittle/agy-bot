@@ -1,8 +1,19 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { getBotPaths, getHomePaths } from '../config/paths.js';
 import type { BotSqliteStore, SkillUsageRecord } from '../memory/sqlite-store.js';
 import { BotRegistry } from './bot-registry.js';
+import { validatePoolEntryName } from './shared-pool.js';
 
 export type SkillAuditSeverity = 'error' | 'warn' | 'info';
 
@@ -43,6 +54,7 @@ export interface SkillAuditReport {
 }
 
 const MAX_RECOMMENDED_SKILL_BYTES = 15 * 1024;
+const MAX_AUDIT_SKILL_READ_BYTES = 256 * 1024;
 const STALE_SKILL_DAYS = 30;
 const SKILL_PATH_REGEX = /(?:^|[/\\])(?:\.agents|shared)[/\\]skills[/\\]([a-zA-Z0-9._-]+)(?:[/\\]|$)/g;
 const SECRET_HINT_REGEX =
@@ -108,12 +120,52 @@ function parseFrontmatter(markdown: string): {
   };
 }
 
-function listDirFilesSafe(dir: string): string[] {
+function isPathStrictlyInside(rootDir: string, targetPath: string): boolean {
+  const rel = relative(rootDir, targetPath);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function isRealPathInside(realRootDir: string, targetPath: string): boolean {
+  try {
+    const realTarget = realpathSync(targetPath);
+    return realTarget === realRootDir || isPathStrictlyInside(realRootDir, realTarget);
+  } catch {
+    return false;
+  }
+}
+
+function readBoundedUtf8(filePath: string, maxBytes: number): { content: string; totalBytes: number; truncated: boolean } {
+  const st = statSync(filePath);
+  const toRead = Math.min(st.size, maxBytes);
+  const fd = openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = readSync(fd, buf, offset, toRead - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return {
+      content: buf.subarray(0, offset).toString('utf8'),
+      totalBytes: st.size,
+      truncated: st.size > maxBytes,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function listDirFilesSafe(dir: string, realAllowedRoot: string): string[] {
   if (!existsSync(dir)) return [];
   try {
+    const dirStat = lstatSync(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return [];
+    if (!isRealPathInside(realAllowedRoot, dir)) return [];
     return readdirSync(dir, { withFileTypes: true })
-      .filter((d) => d.isFile())
-      .map((d) => join(dir, d.name));
+      .filter((d) => d.isFile() && !d.isSymbolicLink())
+      .map((d) => join(dir, d.name))
+      .filter((filePath) => isRealPathInside(realAllowedRoot, filePath));
   } catch {
     return [];
   }
@@ -139,6 +191,7 @@ export function auditBotSkills(
 
   const localNames = new Set<string>();
   if (existsSync(botPaths.skillsDir)) {
+    const realLocalRoot = realpathSync(botPaths.skillsDir);
     const entries = readdirSync(botPaths.skillsDir, { withFileTypes: true }).filter((d) =>
       d.isDirectory(),
     );
@@ -148,6 +201,7 @@ export function auditBotSkills(
         d.name,
         'local',
         join(botPaths.skillsDir, d.name),
+        realLocalRoot,
         usageMap.get(d.name),
         now,
         skills,
@@ -156,8 +210,33 @@ export function auditBotSkills(
     }
   }
 
+  const resolvedSharedRoot = resolve(homePaths.sharedSkillsDir);
+  const realSharedRoot = existsSync(resolvedSharedRoot) ? realpathSync(resolvedSharedRoot) : resolvedSharedRoot;
   for (const sharedName of bot.isolation.mountedSharedSkills) {
-    const sharedDir = join(homePaths.sharedSkillsDir, sharedName);
+    let safeSharedName: string;
+    try {
+      safeSharedName = validatePoolEntryName(sharedName);
+    } catch {
+      issues.push({
+        skillName: sharedName,
+        source: 'shared',
+        severity: 'error',
+        code: 'invalid_mount',
+        message: `挂载的公共池技能名 \`${sharedName}\` 非法（疑似路径穿越）`,
+      });
+      continue;
+    }
+    const sharedDir = resolve(resolvedSharedRoot, safeSharedName);
+    if (!isPathStrictlyInside(resolvedSharedRoot, sharedDir)) {
+      issues.push({
+        skillName: sharedName,
+        source: 'shared',
+        severity: 'error',
+        code: 'invalid_mount',
+        message: `挂载的公共池技能 \`${sharedName}\` 超出共享技能目录边界`,
+      });
+      continue;
+    }
     if (!existsSync(sharedDir)) {
       issues.push({
         skillName: sharedName,
@@ -182,6 +261,7 @@ export function auditBotSkills(
       sharedName,
       'shared',
       sharedDir,
+      realSharedRoot,
       usageMap.get(sharedName),
       now,
       skills,
@@ -213,15 +293,27 @@ function inspectSkillDir(
   name: string,
   source: 'local' | 'shared',
   dirPath: string,
+  realAllowedRoot: string,
   usage: SkillUsageRecord | undefined,
   now: number,
   skills: AuditedSkillEntry[],
   issues: SkillAuditIssue[],
 ): void {
+  if (!isRealPathInside(realAllowedRoot, dirPath)) {
+    issues.push({
+      skillName: name,
+      source,
+      severity: 'error',
+      code: 'symlink_escape',
+      message: `技能 \`${name}\` 目录通过符号链接越出允许范围，已拒绝读取`,
+    });
+    return;
+  }
+
   const skillMdPath = join(dirPath, 'SKILL.md');
   const hasSkillMd = existsSync(skillMdPath);
   const scriptsDir = join(dirPath, 'scripts');
-  const scriptFiles = listDirFilesSafe(scriptsDir);
+  const scriptFiles = listDirFilesSafe(scriptsDir, realAllowedRoot);
   let bytes = 0;
   let description: string | undefined;
 
@@ -234,74 +326,96 @@ function inspectSkillDir(
       message: `技能 \`${name}\` 缺少必需的 \`SKILL.md\``,
     });
   } else {
-    const content = readFileSync(skillMdPath, 'utf8');
-    bytes = Buffer.byteLength(content, 'utf8');
-    const fm = parseFrontmatter(content);
-    description = fm.description;
+    let skillMdSafe = false;
+    try {
+      const lst = lstatSync(skillMdPath);
+      if (lst.isSymbolicLink()) {
+        skillMdSafe = isRealPathInside(realAllowedRoot, skillMdPath) && statSync(skillMdPath).isFile();
+      } else {
+        skillMdSafe = lst.isFile() && isRealPathInside(realAllowedRoot, skillMdPath);
+      }
+    } catch {
+      skillMdSafe = false;
+    }
 
-    if (!fm.present) {
+    if (!skillMdSafe) {
       issues.push({
         skillName: name,
         source,
-        severity: 'warn',
-        code: 'missing_frontmatter',
-        message: `技能 \`${name}\` 缺少 YAML frontmatter（建议声明 \`name\` 与 \`description\`）`,
+        severity: 'error',
+        code: 'symlink_escape',
+        message: `技能 \`${name}\` 的 \`SKILL.md\` 越出允许目录边界或非普通文件，已跳过读取`,
       });
     } else {
-      if (!fm.name) {
+      const { content, totalBytes } = readBoundedUtf8(skillMdPath, MAX_AUDIT_SKILL_READ_BYTES);
+      bytes = totalBytes;
+      const fm = parseFrontmatter(content);
+      description = fm.description;
+
+      if (!fm.present) {
         issues.push({
           skillName: name,
           source,
           severity: 'warn',
-          code: 'missing_name',
-          message: `技能 \`${name}\` 的 frontmatter 未声明 \`name\``,
+          code: 'missing_frontmatter',
+          message: `技能 \`${name}\` 缺少 YAML frontmatter（建议声明 \`name\` 与 \`description\`）`,
         });
-      } else if (fm.name !== name) {
+      } else {
+        if (!fm.name) {
+          issues.push({
+            skillName: name,
+            source,
+            severity: 'warn',
+            code: 'missing_name',
+            message: `技能 \`${name}\` 的 frontmatter 未声明 \`name\``,
+          });
+        } else if (fm.name !== name) {
+          issues.push({
+            skillName: name,
+            source,
+            severity: 'warn',
+            code: 'name_mismatch',
+            message: `技能目录 \`${name}\` 与 frontmatter \`name: ${fm.name}\` 不一致`,
+          });
+        }
+        if (!fm.description) {
+          issues.push({
+            skillName: name,
+            source,
+            severity: 'warn',
+            code: 'missing_description',
+            message: `技能 \`${name}\` 的 frontmatter 缺少 \`description\`（会影响自动触发命中率）`,
+          });
+        }
+      }
+
+      if (fm.body.trim().length < 20) {
         issues.push({
           skillName: name,
           source,
           severity: 'warn',
-          code: 'name_mismatch',
-          message: `技能目录 \`${name}\` 与 frontmatter \`name: ${fm.name}\` 不一致`,
+          code: 'empty_body',
+          message: `技能 \`${name}\` 的正文指令过短（<20 字符）`,
+        });
+      } else if (bytes > MAX_RECOMMENDED_SKILL_BYTES) {
+        issues.push({
+          skillName: name,
+          source,
+          severity: 'warn',
+          code: 'oversized',
+          message: `技能 \`${name}\` 的 \`SKILL.md\` 偏大（${(bytes / 1024).toFixed(1)} KB），建议将参考资料拆入 \`references/\``,
         });
       }
-      if (!fm.description) {
+
+      if (SECRET_HINT_REGEX.test(content)) {
         issues.push({
           skillName: name,
           source,
           severity: 'warn',
-          code: 'missing_description',
-          message: `技能 \`${name}\` 的 frontmatter 缺少 \`description\`（会影响自动触发命中率）`,
+          code: 'possible_secret',
+          message: `技能 \`${name}\` 的 \`SKILL.md\` 中疑似包含明文凭证特征，请复核脱敏`,
         });
       }
-    }
-
-    if (fm.body.trim().length < 20) {
-      issues.push({
-        skillName: name,
-        source,
-        severity: 'warn',
-        code: 'empty_body',
-        message: `技能 \`${name}\` 的正文指令过短（<20 字符）`,
-      });
-    } else if (bytes > MAX_RECOMMENDED_SKILL_BYTES) {
-      issues.push({
-        skillName: name,
-        source,
-        severity: 'warn',
-        code: 'oversized',
-        message: `技能 \`${name}\` 的 \`SKILL.md\` 偏大（${(bytes / 1024).toFixed(1)} KB），建议将参考资料拆入 \`references/\``,
-      });
-    }
-
-    if (SECRET_HINT_REGEX.test(content)) {
-      issues.push({
-        skillName: name,
-        source,
-        severity: 'warn',
-        code: 'possible_secret',
-        message: `技能 \`${name}\` 的 \`SKILL.md\` 中疑似包含明文凭证特征，请复核脱敏`,
-      });
     }
   }
 

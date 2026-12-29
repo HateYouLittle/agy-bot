@@ -21,6 +21,7 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_TEXT_SEND_TIMEOUT_MS = 25_000;
 const DEFAULT_TYPING_TIMEOUT_MS = 4_000;
 const DEFAULT_LONG_POLL_TIMEOUT_MS = 35_000;
+const DEFAULT_MEDIA_DOWNLOAD_TIMEOUT_MS = 60_000;
 const WEIXIN_CDN_UPLOAD_RETRIES = 3;
 const WEIXIN_CDN_UPLOAD_IDLE_TIMEOUT_MS = 60_000;
 const WEIXIN_CDN_UPLOAD_CHUNK_BYTES = 64 * 1024;
@@ -129,7 +130,7 @@ export interface WeixinInboundImage {
 export interface WeixinInboundFile {
   name: string;
   size?: number;
-  load: (options?: { signal?: AbortSignal }) => Promise<Buffer>;
+  load: (options?: { signal?: AbortSignal; maxBytes?: number }) => Promise<Buffer>;
 }
 
 export interface WeixinInboundVideo {
@@ -439,11 +440,32 @@ async function fetchWeixinCiphertext(
   { signal, maxBytes }: { signal?: AbortSignal; maxBytes?: number },
 ): Promise<Buffer> {
   signal?.throwIfAborted();
-  const response = await fetchImpl(new URL(url), {
-    method: 'GET',
-    signal,
-    redirect: 'manual',
-  });
+  const timeoutSignal = AbortSignal.timeout(DEFAULT_MEDIA_DOWNLOAD_TIMEOUT_MS);
+  const effectiveSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+  let response: Response;
+  try {
+    response = await fetchImpl(new URL(url), {
+      method: 'GET',
+      signal: effectiveSignal,
+      redirect: 'manual',
+    });
+  } catch (error) {
+    if (signal?.aborted) throw abortError(signal);
+    if (timeoutSignal.aborted) {
+      throw new WeixinApiError('timeout', '微信文件下载超时。', { cause: error });
+    }
+    throw error;
+  }
+
+  if (response?.status >= 300 && response?.status < 400) {
+    await response.body?.cancel?.().catch?.(() => undefined);
+    throw new WeixinApiError(
+      'redirect-rejected',
+      `微信文件下载返回了不受信任的重定向（HTTP ${response.status}）。`,
+      { status: response.status },
+    );
+  }
   if (!response?.ok) {
     await response?.body?.cancel?.().catch?.(() => undefined);
     throw new WeixinApiError(
@@ -457,11 +479,50 @@ async function fetchWeixinCiphertext(
     await response.body?.cancel?.().catch?.(() => undefined);
     throw new WeixinApiError('file-too-large', '微信文件超过大小限制。');
   }
-  const buffer = Buffer.from(await response.arrayBuffer());
+
+  const reader = response.body?.getReader?.();
+  if (reader) {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        effectiveSignal.throwIfAborted();
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (maxBytes !== undefined && totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new WeixinApiError('file-too-large', '微信文件超过大小限制。');
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+    } catch (error) {
+      await reader.cancel().catch(() => undefined);
+      if (signal?.aborted) throw abortError(signal);
+      if (timeoutSignal.aborted) {
+        throw new WeixinApiError('timeout', '微信文件下载超时。', { cause: error });
+      }
+      throw error;
+    }
+    effectiveSignal.throwIfAborted();
+    return Buffer.concat(chunks, totalBytes);
+  }
+
+  let buffer: Buffer;
+  try {
+    buffer = Buffer.from(await response.arrayBuffer());
+  } catch (error) {
+    if (signal?.aborted) throw abortError(signal);
+    if (timeoutSignal.aborted) {
+      throw new WeixinApiError('timeout', '微信文件下载超时。', { cause: error });
+    }
+    throw error;
+  }
   if (maxBytes !== undefined && buffer.byteLength > maxBytes) {
     throw new WeixinApiError('file-too-large', '微信文件超过大小限制。');
   }
-  signal?.throwIfAborted();
+  effectiveSignal.throwIfAborted();
   return buffer;
 }
 
@@ -507,11 +568,14 @@ export function extractWeixinFiles(
         nonEmptyString(fileItem.file_name) ??
         (files.length === 0 ? 'file' : `file-${files.length + 1}`),
       ...(Number.isFinite(declaredSize) && declaredSize >= 0 ? { size: declaredSize } : {}),
-      load: async ({ signal } = {}) => {
+      load: async ({ signal, maxBytes } = {}) => {
         signal?.throwIfAborted();
         const key = parseWeixinImageAesKey(fileItem);
         const url = weixinImageDownloadUrl(fileItem.media);
-        const ciphertext = await fetchWeixinCiphertext(fetchImpl, url, { signal });
+        const ciphertext = await fetchWeixinCiphertext(fetchImpl, url, {
+          signal,
+          maxBytes: maxBytes !== undefined ? maxBytes + 16 : undefined,
+        });
         return decryptWeixinImage(ciphertext, key);
       },
     });
@@ -875,7 +939,16 @@ async function requestJson(
       headers: authenticated ? authenticatedHeaders(token) : commonHeaders(),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: controller.signal,
+      redirect: 'manual',
     });
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel?.().catch(() => undefined);
+      throw new WeixinApiError(
+        'redirect-rejected',
+        `微信服务返回了不受信任的重定向响应（HTTP ${response.status}）。`,
+        { status: response.status },
+      );
+    }
     if (!response.ok) {
       await response.body?.cancel?.().catch(() => undefined);
       throw new WeixinApiError(
@@ -1037,6 +1110,7 @@ export function createWeixinApi({
     }
     const uploadRejection = rejectedProviderResponse(upload);
     if (uploadRejection) {
+      if (uploadRejection === '-14') throw staleTokenError();
       throw weixinArtifactError(
         new WeixinApiError('upload-url-rejected', '微信服务拒绝了文件上传请求。', {
           providerCode: uploadRejection,

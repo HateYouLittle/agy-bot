@@ -412,7 +412,27 @@ describe('SchedulerService, /cron & /quota Commands, and Card 2.0 Builders', () 
     const home = mkdtempSync(join(tmpdir(), 'agy-bot-cmd-cron-'));
     tempDirs.push(home);
     initHomeStorage(home);
-    new BotRegistry(home).createBot({ id: 'cbot', name: 'Cmd Bot' });
+    const cmdRegistry = new BotRegistry(home);
+    cmdRegistry.createBot({ id: 'cbot', name: 'Cmd Bot' });
+    cmdRegistry.addChannel('cbot', {
+      id: 'fs-cmd',
+      type: 'feishu',
+      enabled: true,
+      appId: 'cli_cmd',
+      appSecret: 'sec_cmd',
+      domain: 'feishu',
+      access: {
+        dmPolicy: 'allowlist',
+        allowedUsers: ['ou_1'],
+        groupPolicy: 'disabled',
+        allowedGroups: [],
+      },
+      ux: {
+        enableLiveCot: false,
+        enableSlashPanelSync: false,
+        showToolDetails: false,
+      },
+    });
 
     const sessionStore = new SessionStore(home);
     const channelManager = new ChannelManager();

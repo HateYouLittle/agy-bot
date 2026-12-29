@@ -55,7 +55,11 @@ import {
   WeixinPaginationStore,
   WeixinSendBudget,
 } from './weixin-render.js';
-import { downloadWeixinInboundMedia, sendWeixinArtifact } from './weixin-media.js';
+import {
+  downloadWeixinInboundMedia,
+  MAX_INBOUND_MEDIA_BYTES,
+  sendWeixinArtifact,
+} from './weixin-media.js';
 import { WeixinChannelStateStore } from './weixin-state.js';
 import { WeixinStreamHandle } from './weixin-stream.js';
 
@@ -99,6 +103,7 @@ export class WeixinChannelAdapter implements ChannelAdapter {
   private readonly customHome?: string;
   private readonly pollerOptions: WeixinChannelAdapterOptions['pollerOptions'];
   private poller: WeixinPoller | null;
+  private stopController: AbortController | null = null;
   private handlers: {
     onMessage: InboundMessageHandler;
     onCardAction: CardActionHandler;
@@ -162,6 +167,13 @@ export class WeixinChannelAdapter implements ChannelAdapter {
     return this.access.allowedUsers.includes(senderId);
   }
 
+  private isWxAdmin(senderId: string): boolean {
+    if (this.binding.ownerUserId) {
+      return senderId === this.binding.ownerUserId;
+    }
+    return this.access.dmPolicy === 'allowlist' && this.access.allowedUsers.includes(senderId);
+  }
+
   getStatus(): { connected: boolean; state: string; lastError?: string | null } {
     return (
       this.poller?.getStatus() ?? {
@@ -177,6 +189,8 @@ export class WeixinChannelAdapter implements ChannelAdapter {
     onCardAction: CardActionHandler;
   }): Promise<void> {
     this.handlers = handlers;
+    this.stopController?.abort();
+    this.stopController = new AbortController();
     await this.state.load();
     await this.state.bindToken(this.token);
     if (!this.poller) {
@@ -198,6 +212,8 @@ export class WeixinChannelAdapter implements ChannelAdapter {
   }
 
   async stop(): Promise<void> {
+    this.stopController?.abort();
+    this.stopController = null;
     for (const stream of this.activeStreams) {
       await stream.abort('adapter stopped').catch(() => undefined);
     }
@@ -207,14 +223,14 @@ export class WeixinChannelAdapter implements ChannelAdapter {
     this.started = false;
   }
 
-  private async handleInboundMessage(message: WeixinMessage): Promise<void> {
+  private async handleInboundMessage(message: WeixinMessage): Promise<boolean> {
     const handlers = this.handlers;
-    if (!handlers) return;
-    if (message.message_type === 2) return;
+    if (!handlers) return false;
+    if (message.message_type === 2) return false;
     const senderId =
       typeof message.from_user_id === 'string' ? message.from_user_id.trim() : '';
-    if (!senderId) return;
-    if (!this.isSenderAllowed(senderId)) return;
+    if (!senderId) return false;
+    if (!this.isSenderAllowed(senderId)) return false;
 
     const messageId = weixinMessageId(message) ?? `weixin-${Date.now()}`;
     const target: DeliveryTarget = {
@@ -245,12 +261,12 @@ export class WeixinChannelAdapter implements ChannelAdapter {
 
     if (lowerTrimmed === '/more' || lowerTrimmed === '/next') {
       await this.handleMore(target);
-      return;
+      return true;
     }
 
     if (lowerTrimmed === '/wx' || lowerTrimmed.startsWith('/wx ')) {
-      await this.handleWxCommand(target, trimmed.slice(3).trim());
-      return;
+      await this.handleWxCommand(target, senderId, trimmed.slice(3).trim());
+      return true;
     }
 
     if (
@@ -260,7 +276,7 @@ export class WeixinChannelAdapter implements ChannelAdapter {
       (lowerTrimmed === 'more' || trimmed === '继续' || trimmed === '下一页')
     ) {
       await this.handleMore(target);
-      return;
+      return true;
     }
 
     if (!trimmed.startsWith('/') && this.interactions.hasPending(senderId)) {
@@ -272,11 +288,11 @@ export class WeixinChannelAdapter implements ChannelAdapter {
       if (interaction) {
         if (interaction.replyText) {
           await this.sendText(target, interaction.replyText);
-          return;
+          return true;
         }
         if (interaction.action) {
           await handlers.onCardAction(interaction.action);
-          return;
+          return true;
         }
       }
     }
@@ -286,6 +302,11 @@ export class WeixinChannelAdapter implements ChannelAdapter {
       message,
       target,
       this.inboxDir,
+      {
+        maxBytes: MAX_INBOUND_MEDIA_BYTES,
+        signal: this.stopController?.signal,
+        onLog: (msg) => this.log(msg),
+      },
     );
     const warnings: string[] = [...mediaResult.warnings];
     const attachments = mediaResult.attachments;
@@ -348,6 +369,7 @@ export class WeixinChannelAdapter implements ChannelAdapter {
       target,
     };
     await handlers.onMessage(inbound);
+    return true;
   }
 
   private unremindedProposalCount(chatId: string): number {
@@ -461,7 +483,15 @@ export class WeixinChannelAdapter implements ChannelAdapter {
     ].join('\n');
   }
 
-  private async handleWxCommand(target: DeliveryTarget, args: string): Promise<void> {
+  private async handleWxCommand(
+    target: DeliveryTarget,
+    senderId: string,
+    args: string,
+  ): Promise<void> {
+    if (!this.isWxAdmin(senderId)) {
+      await this.sendPlainText(target, '⛔ 仅频道管理员（Owner）可执行 /wx 配置命令。');
+      return;
+    }
     const trimmed = args.trim();
     if (!trimmed || trimmed.toLowerCase() === 'status' || trimmed.toLowerCase() === 'show') {
       await this.sendPlainText(target, this.formatWxConfigText());

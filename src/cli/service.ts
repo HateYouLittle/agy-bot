@@ -33,8 +33,51 @@ export function getServiceFilePath(platform = process.platform, userHome = homed
   return null;
 }
 
+function assertNoLineBreaks(value: string, label: string): void {
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error(`Invalid ${label}: must not contain CR, LF, or NUL characters`);
+  }
+}
+
+function escapeSystemdArg(value: string, label: string): string {
+  assertNoLineBreaks(value, label);
+  const escaped = value.replace(/%/g, '%%').replace(/\$/g, '$$$$');
+  if (escaped.length === 0 || /[\s"'\\;$]/.test(value)) {
+    const quoted = escaped.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    return `"${quoted}"`;
+  }
+  return escaped;
+}
+
+function formatSystemdEnvLine(key: string, value: string): string {
+  assertNoLineBreaks(value, `environment variable ${key}`);
+  const escaped = value.replace(/%/g, '%%').replace(/\$/g, '$$$$');
+  if (escaped.length === 0 || /[\s"'\\;$]/.test(value)) {
+    const quoted = escaped.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    return `Environment="${key}=${quoted}"`;
+  }
+  return `Environment=${key}=${escaped}`;
+}
+
+export function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
 export function renderSystemdUnit(opts: ServiceTemplateOptions): string {
-  const pathLine = opts.pathEnv ? `Environment=PATH=${opts.pathEnv}\n` : '';
+  const execParts = [
+    escapeSystemdArg(opts.nodeBin, 'nodeBin'),
+    escapeSystemdArg(opts.cliEntry, 'cliEntry'),
+    '--home',
+    escapeSystemdArg(opts.homeDir, 'homeDir'),
+    'start',
+  ];
+  const homeEnvLine = formatSystemdEnvLine('AGY_BOT_HOME', opts.homeDir);
+  const pathLine = opts.pathEnv ? `${formatSystemdEnvLine('PATH', opts.pathEnv)}\n` : '';
   return `[Unit]
 Description=agy-bot multi-bot IM gateway (Antigravity CLI)
 After=network-online.target
@@ -42,8 +85,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${opts.nodeBin} ${opts.cliEntry} --home ${opts.homeDir} start
-Environment=AGY_BOT_HOME=${opts.homeDir}
+ExecStart=${execParts.join(' ')}
+${homeEnvLine}
 ${pathLine}Restart=on-failure
 RestartSec=5
 KillMode=control-group
@@ -54,37 +97,43 @@ WantedBy=default.target
 }
 
 export function renderLaunchdPlist(opts: ServiceTemplateOptions): string {
+  assertNoLineBreaks(opts.nodeBin, 'nodeBin');
+  assertNoLineBreaks(opts.cliEntry, 'cliEntry');
+  assertNoLineBreaks(opts.homeDir, 'homeDir');
+  if (opts.pathEnv !== undefined) {
+    assertNoLineBreaks(opts.pathEnv, 'pathEnv');
+  }
   const logDir = join(opts.homeDir, 'logs');
   const pathEntry = opts.pathEnv
-    ? `    <key>PATH</key>\n    <string>${opts.pathEnv}</string>\n`
+    ? `    <key>PATH</key>\n    <string>${escapeXml(opts.pathEnv)}</string>\n`
     : '';
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${LAUNCHD_LABEL}</string>
+  <string>${escapeXml(LAUNCHD_LABEL)}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${opts.nodeBin}</string>
-    <string>${opts.cliEntry}</string>
+    <string>${escapeXml(opts.nodeBin)}</string>
+    <string>${escapeXml(opts.cliEntry)}</string>
     <string>--home</string>
-    <string>${opts.homeDir}</string>
+    <string>${escapeXml(opts.homeDir)}</string>
     <string>start</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>AGY_BOT_HOME</key>
-    <string>${opts.homeDir}</string>
+    <string>${escapeXml(opts.homeDir)}</string>
 ${pathEntry}  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>${join(logDir, 'gateway.stdout.log')}</string>
+  <string>${escapeXml(join(logDir, 'gateway.stdout.log'))}</string>
   <key>StandardErrorPath</key>
-  <string>${join(logDir, 'gateway.stderr.log')}</string>
+  <string>${escapeXml(join(logDir, 'gateway.stderr.log'))}</string>
 </dict>
 </plist>
 `;

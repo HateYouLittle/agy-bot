@@ -780,7 +780,55 @@ describe('WeixinStreamHandle milestone progress and active stream cleanup', () =
 describe('CommandRouter /evo and /help', () => {
   async function createRouterFixture() {
     const home = makeTempDir('agy-wx-evo-');
-    new BotRegistry(home).createBot({ id: 'evo-bot', name: 'Evo Bot' });
+    const evoRegistry = new BotRegistry(home);
+    evoRegistry.createBot({ id: 'evo-bot', name: 'Evo Bot' });
+    evoRegistry.addChannel('evo-bot', {
+      id: 'wx-1',
+      type: 'weixin',
+      enabled: true,
+      accountId: 'acc-1',
+      ownerUserId: 'owner',
+      baseUrl: 'https://ilinkai.weixin.qq.com/',
+      botToken: 'tok-1',
+      access: {
+        dmPolicy: 'allowlist',
+        allowedUsers: ['owner'],
+        groupPolicy: 'disabled',
+        allowedGroups: [],
+      },
+      ux: {
+        progress: 'typing',
+        maxChars: 1800,
+        maxChunksPerTurn: 3,
+        sendBudget: 8,
+        renderMode: 'native',
+        tableMode: 'auto',
+        linkMode: 'footnote',
+        preventFalseLinks: true,
+        bubbleSplit: 'auto',
+        targetBubbleChars: 550,
+        promptHint: true,
+      },
+    });
+    evoRegistry.addChannel('evo-bot', {
+      id: 'fs-1',
+      type: 'feishu',
+      enabled: true,
+      appId: 'cli_evo',
+      appSecret: 'sec_evo',
+      domain: 'feishu',
+      access: {
+        dmPolicy: 'allowlist',
+        allowedUsers: ['owner'],
+        groupPolicy: 'disabled',
+        allowedGroups: [],
+      },
+      ux: {
+        enableLiveCot: false,
+        enableSlashPanelSync: false,
+        showToolDetails: false,
+      },
+    });
     const sessionStore = new SessionStore(home);
     const store = sessionStore.getStore('evo-bot');
     const pm = new ProposalManager(home);

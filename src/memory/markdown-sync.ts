@@ -14,33 +14,48 @@ function renderNotesSection(
     return `${header}\n\n_${emptyMsg}_\n`;
   }
 
-  const byCategory = new Map<string, MemoryNoteRecord[]>();
-  for (const n of notes) {
-    const arr = byCategory.get(n.category) ?? [];
-    arr.push(n);
-    byCategory.set(n.category, arr);
+  // Prioritize highest-salience entries across ALL categories before grouping by category,
+  // so low-salience entries in one category cannot crowd out high-salience entries in another.
+  const omittedNotice =
+    '_...additional lower-salience entries omitted (use `memory_search` to query)._';
+  const ranked = [...notes].sort((a, b) => b.salience - a.salience || b.updatedAt - a.updatedAt);
+  const selectedByCategory = new Map<string, MemoryNoteRecord[]>();
+  const baseOverhead = header.length + 3; // `${header}\n\n` + trailing `\n`
+  const reservedOmittedChars = omittedNotice.length + 1;
+  let usedChars = baseOverhead;
+  let omitted = false;
+
+  for (let i = 0; i < ranked.length; i += 1) {
+    const note = ranked[i];
+    const line = `- **${note.key}** *(salience: ${note.salience.toFixed(2)})*: ${note.content}`;
+    const existingGroup = selectedByCategory.get(note.category);
+    const categoryOverhead = existingGroup ? 0 : `## ${note.category}\n`.length + 1;
+    const needed = categoryOverhead + line.length + 1;
+    const hasMoreAfter = i < ranked.length - 1;
+    const reserve = omitted || hasMoreAfter ? reservedOmittedChars : 0;
+    if (usedChars + needed + reserve > maxChars) {
+      omitted = true;
+      continue;
+    }
+    if (existingGroup) {
+      existingGroup.push(note);
+    } else {
+      selectedByCategory.set(note.category, [note]);
+    }
+    usedChars += needed;
   }
 
   const lines: string[] = [header, ''];
-  let totalLen = lines.join('\n').length;
-
-  for (const [category, items] of byCategory) {
-    const catHeader = `## ${category}`;
-    if (totalLen + catHeader.length + 2 > maxChars) break;
-    lines.push(catHeader);
-    totalLen += catHeader.length + 1;
-
+  for (const [category, items] of selectedByCategory) {
+    lines.push(`## ${category}`);
     for (const item of items) {
-      const line = `- **${item.key}** *(salience: ${item.salience.toFixed(2)})*: ${item.content}`;
-      if (totalLen + line.length + 2 > maxChars) {
-        lines.push('\n_...additional lower-salience entries omitted (use `memory_search` to query)._');
-        return `${lines.join('\n')}\n`;
-      }
-      lines.push(line);
-      totalLen += line.length + 1;
+      lines.push(`- **${item.key}** *(salience: ${item.salience.toFixed(2)})*: ${item.content}`);
     }
     lines.push('');
-    totalLen += 1;
+  }
+
+  if (omitted) {
+    lines.push(omittedNotice);
   }
 
   return `${lines.join('\n')}\n`;

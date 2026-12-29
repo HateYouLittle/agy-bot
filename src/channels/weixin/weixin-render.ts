@@ -1,6 +1,8 @@
 import { DEFAULT_WEIXIN_MAX_MESSAGE_CHARS } from './weixin-api.js';
 
 export const WEIXIN_PAGINATION_TTL_MS = 30 * 60_000;
+export const WEIXIN_MAX_BUDGET_ENTRIES = 500;
+export const WEIXIN_MAX_PAGINATION_ENTRIES = 500;
 export const DEFAULT_WEIXIN_TARGET_BUBBLE_CHARS = 550;
 
 export type WeixinLinkMode = 'footnote' | 'inline' | 'strip-local';
@@ -740,15 +742,35 @@ export function splitWeixinBubbles(
 
 export class WeixinSendBudget {
   private readonly remainingByUser = new Map<string, number>();
+  private readonly maxByUser = new Map<string, number>();
 
-  constructor(private defaultBudget = 8) {}
+  constructor(
+    private defaultBudget = 8,
+    private readonly maxEntries = WEIXIN_MAX_BUDGET_ENTRIES,
+  ) {}
+
+  private setBounded(userId: string, value: number, maxBudget?: number): void {
+    this.remainingByUser.delete(userId);
+    this.remainingByUser.set(userId, value);
+    if (maxBudget !== undefined) {
+      this.maxByUser.delete(userId);
+      this.maxByUser.set(userId, maxBudget);
+    }
+    while (this.remainingByUser.size > this.maxEntries) {
+      const oldest = this.remainingByUser.keys().next().value;
+      if (oldest === undefined) break;
+      this.remainingByUser.delete(oldest);
+      this.maxByUser.delete(oldest);
+    }
+  }
 
   setDefaultBudget(value: number): void {
     this.defaultBudget = Math.max(0, Math.trunc(value));
   }
 
   reset(userId: string, budget = this.defaultBudget): void {
-    this.remainingByUser.set(userId, Math.max(0, Math.trunc(budget)));
+    const normalized = Math.max(0, Math.trunc(budget));
+    this.setBounded(userId, normalized, normalized);
   }
 
   remaining(userId: string): number {
@@ -764,8 +786,16 @@ export class WeixinSendBudget {
   consume(userId: string, count = 1): boolean {
     const current = this.remaining(userId);
     if (current < count) return false;
-    this.remainingByUser.set(userId, current - count);
+    const cap = this.maxByUser.get(userId) ?? Math.max(0, Math.trunc(this.defaultBudget));
+    this.setBounded(userId, current - count, cap);
     return true;
+  }
+
+  refund(userId: string, count = 1): void {
+    if (count <= 0) return;
+    const current = this.remaining(userId);
+    const cap = this.maxByUser.get(userId) ?? Math.max(0, Math.trunc(this.defaultBudget));
+    this.setBounded(userId, Math.min(cap, current + count), cap);
   }
 }
 
@@ -780,6 +810,7 @@ export class WeixinPaginationStore {
   constructor(
     private readonly ttlMs = WEIXIN_PAGINATION_TTL_MS,
     private readonly now: () => number = () => Date.now(),
+    private readonly maxEntries = WEIXIN_MAX_PAGINATION_ENTRIES,
   ) {}
 
   private expire(chatId: string, current: number): WeixinPaginationEntry | null {
@@ -792,23 +823,48 @@ export class WeixinPaginationStore {
     return entry;
   }
 
+  private pruneExpired(current: number): void {
+    for (const [chatId, entry] of this.entries) {
+      if (current - entry.createdAt > this.ttlMs) {
+        this.entries.delete(chatId);
+      }
+    }
+  }
+
+  private setBounded(chatId: string, entry: WeixinPaginationEntry, current: number): void {
+    this.entries.delete(chatId);
+    this.entries.set(chatId, entry);
+    if (this.entries.size > this.maxEntries) {
+      this.pruneExpired(current);
+      while (this.entries.size > this.maxEntries) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest === undefined) break;
+        this.entries.delete(oldest);
+      }
+    }
+  }
+
   set(chatId: string, chunks: string[], createdAt = this.now()): void {
     const cleaned = chunks.filter((chunk) => typeof chunk === 'string' && chunk.length > 0);
     if (cleaned.length === 0) {
       this.entries.delete(chatId);
       return;
     }
-    this.entries.set(chatId, { chunks: [...cleaned], createdAt });
+    this.setBounded(chatId, { chunks: [...cleaned], createdAt }, createdAt);
   }
 
   prepend(chatId: string, chunks: string[], now = this.now()): void {
     const cleaned = chunks.filter((chunk) => typeof chunk === 'string' && chunk.length > 0);
     if (cleaned.length === 0) return;
     const existing = this.expire(chatId, now);
-    this.entries.set(chatId, {
-      chunks: [...cleaned, ...(existing?.chunks ?? [])],
-      createdAt: existing?.createdAt ?? now,
-    });
+    this.setBounded(
+      chatId,
+      {
+        chunks: [...cleaned, ...(existing?.chunks ?? [])],
+        createdAt: existing?.createdAt ?? now,
+      },
+      now,
+    );
   }
 
   append(chatId: string, chunks: string[], now = this.now()): void {
@@ -816,10 +872,11 @@ export class WeixinPaginationStore {
     if (cleaned.length === 0) return;
     const existing = this.expire(chatId, now);
     if (!existing) {
-      this.entries.set(chatId, { chunks: [...cleaned], createdAt: now });
+      this.setBounded(chatId, { chunks: [...cleaned], createdAt: now }, now);
       return;
     }
     existing.chunks.push(...cleaned);
+    this.setBounded(chatId, existing, now);
   }
 
   get(chatId: string, now = this.now()): string[] | null {

@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, extname, join } from 'node:path';
+import { basename, extname, resolve, sep } from 'node:path';
 import { getBotPaths } from '../../config/paths.js';
 import {
   resolveSecretValue,
@@ -14,7 +14,11 @@ import type {
   ChannelAdapter,
   InboundMessageHandler,
 } from '../../semantic/channel-adapter.js';
-import { detectImageFormatFromFile } from '../../semantic/image-mime.js';
+import {
+  detectImageFormatFromBuffer,
+  isAcpSupportedImageMime,
+  looksLikeErrorPayload,
+} from '../../semantic/image-mime.js';
 import { evaluateInboundPreflightAccess } from '../../semantic/router.js';
 import type {
   ApprovalDecision,
@@ -98,7 +102,20 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 function sanitizeFilename(name: string): string {
-  return name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'attachment';
+  const cleaned = name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return 'attachment';
+  }
+  return cleaned;
+}
+
+function resolveWithinDir(baseDir: string, ...segments: string[]): string {
+  const resolvedBase = resolve(baseDir);
+  const target = resolve(resolvedBase, ...segments);
+  if (target !== resolvedBase && !target.startsWith(`${resolvedBase}${sep}`)) {
+    throw new Error(`Refusing to write media outside inbox directory: ${segments.join('/')}`);
+  }
+  return target;
 }
 
 export class TelegramChannelAdapter implements ChannelAdapter {
@@ -110,6 +127,8 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   private botUser: TelegramUser | null = null;
   private abortController: AbortController | null = null;
   private pollLoopPromise: Promise<void> | null = null;
+  private readonly inFlightUpdates = new Set<Promise<void>>();
+  private static readonly MAX_CONCURRENT_UPDATES = 16;
   private nextOffset = 0;
   private state = 'stopped';
   private connected = false;
@@ -161,10 +180,15 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     this.lastError = null;
 
     const api = this.getApi();
-    this.abortController = new AbortController();
+    const controller = new AbortController();
+    this.abortController = controller;
 
     try {
-      this.botUser = await api.getMe(this.abortController.signal);
+      const me = await api.getMe(controller.signal);
+      if (controller.signal.aborted || this.abortController !== controller) {
+        return;
+      }
+      this.botUser = me;
       this.connected = true;
       this.state = 'connected';
       this.log(
@@ -172,6 +196,9 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       );
       void api.setMyCommands(TELEGRAM_BOT_COMMANDS).catch(() => undefined);
     } catch (err) {
+      if (controller.signal.aborted || this.abortController !== controller) {
+        return;
+      }
       this.connected = false;
       this.state = 'error';
       this.lastError = err instanceof Error ? err.message : String(err);
@@ -179,7 +206,11 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       throw err;
     }
 
-    this.pollLoopPromise = this.runPollLoop(this.abortController.signal);
+    if (controller.signal.aborted || this.abortController !== controller) {
+      return;
+    }
+
+    this.pollLoopPromise = this.runPollLoop(controller.signal);
   }
 
   async stop(): Promise<void> {
@@ -190,6 +221,22 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     if (this.pollLoopPromise) {
       await this.pollLoopPromise.catch(() => undefined);
       this.pollLoopPromise = null;
+    }
+    if (this.inFlightUpdates.size > 0) {
+      let drainTimer: NodeJS.Timeout | null = null;
+      await Promise.race([
+        Promise.allSettled([...this.inFlightUpdates]),
+        new Promise<void>((resolve) => {
+          drainTimer = setTimeout(() => {
+            this.log(
+              `Telegram channel "${this.channelId}" stop timed out with ${this.inFlightUpdates.size} in-flight update(s)`,
+            );
+            resolve();
+          }, 5000);
+          drainTimer.unref?.();
+        }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
     }
     this.connected = false;
     this.state = 'stopped';
@@ -210,20 +257,33 @@ export class TelegramChannelAdapter implements ChannelAdapter {
           },
           signal,
         );
+        if (signal.aborted) break;
         this.connected = true;
         this.state = 'connected';
         this.lastError = null;
         backoffMs = 1000;
 
         for (const update of updates) {
+          if (signal.aborted) break;
           if (update.update_id >= this.nextOffset) {
             this.nextOffset = update.update_id + 1;
           }
-          await this.handleUpdate(update).catch((err) => {
-            this.log(
-              `Telegram update #${update.update_id} failed: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          });
+          while (this.inFlightUpdates.size >= TelegramChannelAdapter.MAX_CONCURRENT_UPDATES) {
+            if (signal.aborted) break;
+            await Promise.race(this.inFlightUpdates);
+          }
+          if (signal.aborted) break;
+          const task = this.handleUpdate(update, signal)
+            .catch((err) => {
+              if (signal.aborted) return;
+              this.log(
+                `Telegram update #${update.update_id} failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            })
+            .finally(() => {
+              this.inFlightUpdates.delete(task);
+            });
+          this.inFlightUpdates.add(task);
         }
       } catch (err) {
         if (signal.aborted) break;
@@ -241,34 +301,45 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   }
 
   /** Exposed for deterministic unit testing without spawning a real polling loop. */
-  async handleUpdate(update: TelegramUpdate): Promise<void> {
+  async handleUpdate(update: TelegramUpdate, signal?: AbortSignal): Promise<void> {
     if (update.callback_query) {
       await this.handleCallbackQuery(update.callback_query);
       return;
     }
     if (update.message) {
-      await this.handleInboundMessage(update.message);
+      await this.handleInboundMessage(update.message, signal);
     }
   }
 
   private isBotMentioned(msg: TelegramMessage): boolean {
-    const username = this.botUser?.username?.toLowerCase();
+    const username = this.botUser?.username;
     const text = msg.text ?? msg.caption ?? '';
     const entities = msg.entities ?? msg.caption_entities ?? [];
-    if (username) {
-      if (text.toLowerCase().includes(`@${username}`)) {
-        return true;
-      }
-      for (const ent of entities) {
-        if (ent.type === 'mention' || ent.type === 'bot_command') {
-          const slice = text.slice(ent.offset, ent.offset + ent.length).toLowerCase();
-          if (slice === `@${username}` || slice.endsWith(`@${username}`)) {
-            return true;
-          }
+    if (!username) return false;
+
+    const lowerUsername = username.toLowerCase();
+    for (const ent of entities) {
+      if (ent.type === 'mention' || ent.type === 'bot_command') {
+        const slice = text.slice(ent.offset, ent.offset + ent.length).toLowerCase();
+        if (slice === `@${lowerUsername}` || slice.endsWith(`@${lowerUsername}`)) {
+          return true;
         }
       }
     }
-    return false;
+
+    const escaped = username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const mentionRe = new RegExp(`(?:^|[^a-zA-Z0-9_.-])@${escaped}(?![a-zA-Z0-9_])`, 'i');
+    const commandRe = new RegExp(`(?:^|\\s)/[a-zA-Z0-9_]+@${escaped}(?![a-zA-Z0-9_])`, 'i');
+    return mentionRe.test(text) || commandRe.test(text);
+  }
+
+  private stripPrivateCommandMention(text: string): string {
+    const username = this.botUser?.username;
+    if (!username) return text.trim();
+    const escaped = username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return text
+      .replace(new RegExp(`^(/[a-zA-Z0-9_]+)@${escaped}(?![a-zA-Z0-9_])`, 'i'), '$1')
+      .trim();
   }
 
   private stripBotMention(text: string): string {
@@ -276,12 +347,12 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     if (!username) return text.trim();
     const escaped = username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return text
-      .replace(new RegExp(`^(/[a-zA-Z0-9_]+)@${escaped}\\b`, 'i'), '$1')
-      .replace(new RegExp(`@${escaped}\\b`, 'gi'), '')
+      .replace(new RegExp(`^(/[a-zA-Z0-9_]+)@${escaped}(?![a-zA-Z0-9_])`, 'i'), '$1')
+      .replace(new RegExp(`(^|[^a-zA-Z0-9_.-])@${escaped}(?![a-zA-Z0-9_])`, 'gi'), '$1')
       .trim();
   }
 
-  private async handleInboundMessage(msg: TelegramMessage): Promise<void> {
+  private async handleInboundMessage(msg: TelegramMessage, signal?: AbortSignal): Promise<void> {
     if (!this.onMessageHandler) return;
     if (!msg.from || msg.from.is_bot) return;
     if (msg.chat.type === 'channel') return;
@@ -314,14 +385,23 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       : `${this.channelId}:${chatType}:${chatId}`;
 
     const rawText = msg.text ?? msg.caption ?? '';
-    const cleanedText = chatType === 'group' ? this.stripBotMention(rawText) : rawText.trim();
+    const cleanedText =
+      chatType === 'group'
+        ? this.stripBotMention(rawText)
+        : this.stripPrivateCommandMention(rawText);
 
-    const attachments = await this.downloadInboundAttachments(msg, chatKey);
     const warnings: string[] = [];
+    const attachments = await this.downloadInboundAttachments(msg, chatKey, warnings, signal);
 
-    if (!cleanedText && attachments.length === 0) {
+    if (!cleanedText && attachments.length === 0 && warnings.length === 0) {
       return;
     }
+
+    const effectiveText =
+      cleanedText ||
+      (attachments.length > 0
+        ? ''
+        : `[媒体处理提示]\n${warnings.map((w) => `- ${w}`).join('\n')}`);
 
     const quoteText = msg.reply_to_message?.text ?? msg.reply_to_message?.caption ?? '';
     const quote =
@@ -354,7 +434,7 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       threadId,
       senderId,
       senderName,
-      text: cleanedText,
+      text: effectiveText,
       mentionsBot,
       isReplyToBot,
       quote,
@@ -370,12 +450,12 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   private async downloadInboundAttachments(
     msg: TelegramMessage,
     chatKey: string,
+    warnings: string[],
+    signal?: AbortSignal,
   ): Promise<InboundAttachment[]> {
     const api = this.getApi();
-    const inboxDir = join(
-      getBotPaths(this.botId, this.options.customHome).inboxDir,
-      chatKey.replace(/[^a-zA-Z0-9._-]/g, '_'),
-    );
+    const inboxRoot = getBotPaths(this.botId, this.options.customHome).inboxDir;
+    const inboxDir = resolveWithinDir(inboxRoot, sanitizeFilename(chatKey));
     const out: InboundAttachment[] = [];
 
     const saveFile = async (
@@ -386,55 +466,119 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       declaredMime?: string,
     ): Promise<void> => {
       try {
-        const info = await api.getFile(fileId);
-        if (!info.file_path) return;
+        const info = await api.getFile(fileId, signal);
+        if (!info.file_path) {
+          warnings.push(`附件 ${fallbackName} 下载失败：Telegram 未返回文件路径`);
+          return;
+        }
         if (typeof info.file_size === 'number' && info.file_size > MAX_TELEGRAM_MEDIA_BYTES) {
+          const sizeMb = (info.file_size / (1024 * 1024)).toFixed(1);
           this.log(
             `Telegram attachment skipped (fileId=${fileId}): size ${info.file_size} exceeds ${MAX_TELEGRAM_MEDIA_BYTES} bytes`,
           );
+          warnings.push(`附件 ${fallbackName} 体积 ${sizeMb} MB 超过上限（25 MB），已跳过下载`);
           return;
         }
-        const buf = await api.downloadFile(info.file_path);
+        const buf = await api.downloadFile(info.file_path, signal, MAX_TELEGRAM_MEDIA_BYTES);
+        if (buf.length === 0) {
+          this.log(`Telegram attachment skipped (fileId=${fileId}): empty payload`);
+          warnings.push(`附件 ${fallbackName} 下载失败：返回内容为空`);
+          return;
+        }
         if (buf.length > MAX_TELEGRAM_MEDIA_BYTES) {
           this.log(
             `Telegram attachment skipped (fileId=${fileId}): downloaded ${buf.length} bytes exceeds ${MAX_TELEGRAM_MEDIA_BYTES} bytes`,
           );
+          warnings.push(`附件 ${fallbackName} 体积超过上限（25 MB），已跳过下载`);
           return;
         }
+
+        const rawRemoteExt = extname(info.file_path);
+        const safeRemoteExt = /^\.[a-z0-9]{1,10}$/i.test(rawRemoteExt) ? rawRemoteExt.toLowerCase() : '';
+        const base = sanitizeFilename(fallbackName);
+        const fileName = extname(base) ? base : `${base}${safeRemoteExt}`;
+
+        if (kind === 'image') {
+          if (looksLikeErrorPayload(buf)) {
+            this.log(`Telegram image rejected (fileId=${fileId}): looks like error or empty payload`);
+            warnings.push(`图片 ${fileName} 下载失败：返回了非图片内容`);
+            return;
+          }
+          if (!existsSync(inboxDir)) {
+            mkdirSync(inboxDir, { recursive: true });
+          }
+          const localPath = resolveWithinDir(inboxDir, `${msg.message_id}_${fileName}`);
+          writeFileSync(localPath, buf);
+
+          const magicDetected = detectImageFormatFromBuffer(buf);
+          if (magicDetected && isAcpSupportedImageMime(magicDetected.mimeType)) {
+            if (buf.length <= MAX_INLINE_IMAGE_BYTES) {
+              out.push({
+                kind: 'image',
+                fileName,
+                mimeType: magicDetected.mimeType,
+                localPath,
+                base64Data: buf.toString('base64'),
+                source: 'message',
+              });
+            } else {
+              const sizeMb = (buf.length / (1024 * 1024)).toFixed(1);
+              const note = `图片体积 ${sizeMb} MB 超过内联上限，已保存为本地文件`;
+              warnings.push(`${fileName}：${note}`);
+              out.push({
+                kind: 'image',
+                fileName,
+                mimeType: magicDetected.mimeType,
+                localPath,
+                note,
+                source: 'message',
+              });
+            }
+          } else if (magicDetected) {
+            const note = `格式 ${magicDetected.mimeType} 不直接支持多模态视觉块，已保存为本地文件`;
+            warnings.push(`${fileName}：${note}`);
+            out.push({
+              kind: 'image',
+              fileName,
+              mimeType: magicDetected.mimeType,
+              localPath,
+              note,
+              source: 'message',
+            });
+          } else {
+            const note = '未能识别有效图片格式，已按普通文件保存';
+            warnings.push(`${fileName}：${note}`);
+            out.push({
+              kind: 'file',
+              fileName,
+              mimeType: declaredMime,
+              localPath,
+              mediaKind: 'file',
+              note,
+              source: 'message',
+            });
+          }
+          return;
+        }
+
         if (!existsSync(inboxDir)) {
           mkdirSync(inboxDir, { recursive: true });
         }
-        const remoteExt = extname(info.file_path);
-        const base = sanitizeFilename(fallbackName);
-        const fileName = extname(base) ? base : `${base}${remoteExt || ''}`;
-        const localPath = join(inboxDir, `${msg.message_id}_${fileName}`);
+        const localPath = resolveWithinDir(inboxDir, `${msg.message_id}_${fileName}`);
         writeFileSync(localPath, buf);
 
-        if (kind === 'image') {
-          const detected = detectImageFormatFromFile(localPath);
-          const mimeType = detected?.mimeType ?? declaredMime ?? 'image/jpeg';
-          out.push({
-            kind: 'image',
-            fileName,
-            mimeType,
-            localPath,
-            base64Data: buf.length <= MAX_INLINE_IMAGE_BYTES ? buf.toString('base64') : undefined,
-            source: 'message',
-          });
-        } else {
-          out.push({
-            kind: 'file',
-            fileName,
-            mimeType: declaredMime,
-            localPath,
-            source: 'message',
-            mediaKind: mediaKind ?? 'file',
-          });
-        }
+        out.push({
+          kind: 'file',
+          fileName,
+          mimeType: declaredMime,
+          localPath,
+          source: 'message',
+          mediaKind: mediaKind ?? 'file',
+        });
       } catch (err) {
-        this.log(
-          `Telegram attachment download failed (fileId=${fileId}): ${err instanceof Error ? err.message : String(err)}`,
-        );
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.log(`Telegram attachment download failed (fileId=${fileId}): ${errMsg}`);
+        warnings.push(`附件 ${fallbackName} 下载失败：${errMsg}`);
       }
     };
 
@@ -485,57 +629,71 @@ export class TelegramChannelAdapter implements ChannelAdapter {
 
   private async handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> {
     const api = this.getApi();
-    if (!this.onCardActionHandler || !query.data || !query.message) {
-      await api.answerCallbackQuery({ callback_query_id: query.id }).catch(() => undefined);
-      return;
-    }
-
-    const entry = this.callbacks.resolve(query.data);
-    if (!entry) {
+    let answered = false;
+    const answer = async (text?: string, showAlert?: boolean): Promise<void> => {
+      if (answered) return;
+      answered = true;
       await api
         .answerCallbackQuery({
           callback_query_id: query.id,
-          text: '按钮已过期，请重新触发命令',
+          text: text ? text.slice(0, 180) : undefined,
+          ...(showAlert ? { show_alert: true } : {}),
         })
         .catch(() => undefined);
-      return;
+    };
+
+    try {
+      if (!this.onCardActionHandler || !query.data || !query.message) {
+        await answer();
+        return;
+      }
+      if (query.message.chat.type === 'channel') {
+        await answer();
+        return;
+      }
+
+      const chatId = String(query.message.chat.id);
+      const messageId = String(query.message.message_id);
+      const entry = this.callbacks.resolve(query.data, { chatId, messageId });
+      if (!entry) {
+        await answer('按钮已过期，请重新触发命令');
+        return;
+      }
+
+      const chatType: 'p2p' | 'group' = query.message.chat.type === 'private' ? 'p2p' : 'group';
+      const preflight = evaluateInboundPreflightAccess(this.binding, {
+        chatType,
+        chatId,
+        senderId: String(query.from.id),
+        mentionsBot: true,
+      });
+      if (!preflight.allowed) {
+        await answer('无权限操作此 Bot', true);
+        return;
+      }
+
+      const result = await this.onCardActionHandler({
+        actionId: query.id,
+        channelId: this.channelId,
+        chatId,
+        messageId,
+        operatorId: String(query.from.id),
+        value: entry.value,
+        selectedOption: entry.selectedOption,
+      });
+
+      const toastObj = (result as { toast?: { content?: string } } | undefined)?.toast;
+      await answer(toastObj?.content);
+    } catch (err) {
+      this.log(
+        `Telegram callback_query (${query.id}) failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      await answer('操作处理失败，请重试');
+    } finally {
+      if (!answered) {
+        await answer();
+      }
     }
-
-    const chatType: 'p2p' | 'group' = query.message.chat.type === 'private' ? 'p2p' : 'group';
-    const preflight = evaluateInboundPreflightAccess(this.binding, {
-      chatType,
-      chatId: String(query.message.chat.id),
-      senderId: String(query.from.id),
-      mentionsBot: true,
-    });
-    if (!preflight.allowed) {
-      await api
-        .answerCallbackQuery({
-          callback_query_id: query.id,
-          text: '无权限操作此 Bot',
-          show_alert: true,
-        })
-        .catch(() => undefined);
-      return;
-    }
-
-    const result = await this.onCardActionHandler({
-      actionId: query.id,
-      channelId: this.channelId,
-      chatId: String(query.message.chat.id),
-      messageId: String(query.message.message_id),
-      operatorId: String(query.from.id),
-      value: entry.value,
-      selectedOption: entry.selectedOption,
-    });
-
-    const toastObj = (result as { toast?: { content?: string } } | undefined)?.toast;
-    await api
-      .answerCallbackQuery({
-        callback_query_id: query.id,
-        text: toastObj?.content ? toastObj.content.slice(0, 180) : undefined,
-      })
-      .catch(() => undefined);
   }
 
   async openStream(target: DeliveryTarget, options?: StreamOptions): Promise<ChannelStreamHandle> {
@@ -580,7 +738,9 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       message_thread_id: target.threadId ? Number(target.threadId) : undefined,
       reply_markup: rendered.replyMarkup,
     });
-    return { channelId: this.channelId, chatId: target.chatId, messageId: String(sent.message_id) };
+    const messageId = String(sent.message_id);
+    this.callbacks.bindMarkupScope(rendered.replyMarkup, { chatId: target.chatId, messageId });
+    return { channelId: this.channelId, chatId: target.chatId, messageId };
   }
 
   async updateApprovalCard(
@@ -606,7 +766,9 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       message_thread_id: target.threadId ? Number(target.threadId) : undefined,
       reply_markup: rendered.replyMarkup,
     });
-    return { channelId: this.channelId, chatId: target.chatId, messageId: String(sent.message_id) };
+    const messageId = String(sent.message_id);
+    this.callbacks.bindMarkupScope(rendered.replyMarkup, { chatId: target.chatId, messageId });
+    return { channelId: this.channelId, chatId: target.chatId, messageId };
   }
 
   async updateQuestionCard(
@@ -635,7 +797,9 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       message_thread_id: target.threadId ? Number(target.threadId) : undefined,
       reply_markup: rendered.replyMarkup,
     });
-    return { channelId: this.channelId, chatId: target.chatId, messageId: String(sent.message_id) };
+    const messageId = String(sent.message_id);
+    this.callbacks.bindMarkupScope(rendered.replyMarkup, { chatId: target.chatId, messageId });
+    return { channelId: this.channelId, chatId: target.chatId, messageId };
   }
 
   async updateEvolutionProposalCard(
@@ -655,12 +819,16 @@ export class TelegramChannelAdapter implements ChannelAdapter {
 
   async sendMenuCard(target: DeliveryTarget, state: MenuState): Promise<void> {
     const rendered = renderMenuMessage(this.callbacks, state);
-    await this.getApi().sendMessage({
+    const sent = await this.getApi().sendMessage({
       chat_id: target.chatId,
       text: rendered.html,
       parse_mode: 'HTML',
       message_thread_id: target.threadId ? Number(target.threadId) : undefined,
       reply_markup: rendered.replyMarkup,
+    });
+    this.callbacks.bindMarkupScope(rendered.replyMarkup, {
+      chatId: target.chatId,
+      messageId: String(sent.message_id),
     });
   }
 
@@ -682,7 +850,9 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       message_thread_id: target.threadId ? Number(target.threadId) : undefined,
       reply_markup: rendered.replyMarkup,
     });
-    return { channelId: this.channelId, chatId: target.chatId, messageId: String(sent.message_id) };
+    const messageId = String(sent.message_id);
+    this.callbacks.bindMarkupScope(rendered.replyMarkup, { chatId: target.chatId, messageId });
+    return { channelId: this.channelId, chatId: target.chatId, messageId };
   }
 
   async updateUsageCard(ref: InteractiveCardRef, usage: AgyUsageResult): Promise<void> {
@@ -693,6 +863,10 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       text: rendered.html,
       parse_mode: 'HTML',
       reply_markup: rendered.replyMarkup,
+    });
+    this.callbacks.bindMarkupScope(rendered.replyMarkup, {
+      chatId: ref.chatId,
+      messageId: ref.messageId,
     });
   }
 
@@ -709,7 +883,9 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       message_thread_id: target.threadId ? Number(target.threadId) : undefined,
       reply_markup: rendered.replyMarkup,
     });
-    return { channelId: this.channelId, chatId: target.chatId, messageId: String(sent.message_id) };
+    const messageId = String(sent.message_id);
+    this.callbacks.bindMarkupScope(rendered.replyMarkup, { chatId: target.chatId, messageId });
+    return { channelId: this.channelId, chatId: target.chatId, messageId };
   }
 
   async updateCronListCard(
@@ -725,6 +901,10 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       parse_mode: 'HTML',
       reply_markup: rendered.replyMarkup,
     });
+    this.callbacks.bindMarkupScope(rendered.replyMarkup, {
+      chatId: ref.chatId,
+      messageId: ref.messageId,
+    });
   }
 
   async sendQuotaAlertCard(
@@ -739,7 +919,9 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       message_thread_id: target.threadId ? Number(target.threadId) : undefined,
       reply_markup: rendered.replyMarkup,
     });
-    return { channelId: this.channelId, chatId: target.chatId, messageId: String(sent.message_id) };
+    const messageId = String(sent.message_id);
+    this.callbacks.bindMarkupScope(rendered.replyMarkup, { chatId: target.chatId, messageId });
+    return { channelId: this.channelId, chatId: target.chatId, messageId };
   }
 
   async sendQuotaConfigCard(
@@ -755,7 +937,9 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       message_thread_id: target.threadId ? Number(target.threadId) : undefined,
       reply_markup: rendered.replyMarkup,
     });
-    return { channelId: this.channelId, chatId: target.chatId, messageId: String(sent.message_id) };
+    const messageId = String(sent.message_id);
+    this.callbacks.bindMarkupScope(rendered.replyMarkup, { chatId: target.chatId, messageId });
+    return { channelId: this.channelId, chatId: target.chatId, messageId };
   }
 
   async updateQuotaConfigCard(
@@ -770,6 +954,10 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       text: rendered.html,
       parse_mode: 'HTML',
       reply_markup: rendered.replyMarkup,
+    });
+    this.callbacks.bindMarkupScope(rendered.replyMarkup, {
+      chatId: ref.chatId,
+      messageId: ref.messageId,
     });
   }
 

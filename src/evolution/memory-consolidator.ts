@@ -448,7 +448,10 @@ export async function compactBotMemory(
       model: resolvedModel,
       customHome: options?.customHome,
     });
-    const parsed = MemoryCompactionOutputSchema.parse(raw.structured_output ?? {});
+    if (raw.structured_output === undefined || raw.structured_output === null) {
+      throw new Error(`Memory compaction pass ${pass} returned empty structured_output for bot "${botId}"`);
+    }
+    const parsed = MemoryCompactionOutputSchema.parse(raw.structured_output);
     if (parsed.summary?.trim()) {
       passSummaries.push(parsed.summary.trim());
     }
@@ -494,9 +497,14 @@ export async function compactBotMemory(
         continue;
       }
       workingMap.delete(composite);
+      const wasCreatedInEarlierPass = finalUpserts.has(composite) && !originalMap.has(composite);
       finalUpserts.delete(composite);
       if (originalMap.has(composite)) {
         deleteReasons.set(composite, { scope: d.scope, key, reason: d.reason.trim() });
+      } else if (wasCreatedInEarlierPass) {
+        skippedDeletes.push(
+          `${composite} (discarded transient pass-${pass - 1} key: ${d.reason.trim() || 'superseded'})`,
+        );
       }
       passChanged = true;
     }
@@ -599,29 +607,55 @@ export async function compactBotMemory(
   const git = new GitVersioner(botId, options?.customHome);
   git.snapshot('[memory] Pre-compaction snapshot');
 
-  // Apply upserts first, then deletes (strictly scoped)
-  for (const u of validUpserts) {
-    store.upsertMemoryNote({
-      scope: u.scope,
-      category: u.category,
-      key: u.key,
-      content: u.content,
-      salience: u.salience,
-    });
-  }
+  // Apply upserts and deletes atomically in a single SQLite transaction, skipping any
+  // keys concurrently created or updated since the compaction snapshot was taken.
+  const appliedUpsertedKeys: string[] = [];
   const appliedDeletes: Array<{ scope: 'memory' | 'user'; key: string; reason: string }> = [];
-  for (const d of validDeletes) {
-    if (store.deleteMemoryNote(d.key, d.scope)) {
-      appliedDeletes.push(d);
+  store.runInTransaction(() => {
+    const liveMap = new Map<string, MemoryNoteRecord>();
+    for (const liveNote of store.listMemoryNotes()) {
+      liveMap.set(`${liveNote.scope}:${liveNote.key}`, liveNote);
     }
-  }
+
+    for (const u of validUpserts) {
+      const composite = `${u.scope}:${u.key}`;
+      const snap = originalMap.get(composite);
+      const live = liveMap.get(composite);
+      if (live && (!snap || live.updatedAt > snap.updatedAt)) {
+        skippedDeletes.push(`${composite} (concurrently modified, skipped upsert)`);
+        continue;
+      }
+      store.upsertMemoryNote({
+        scope: u.scope,
+        category: u.category,
+        key: u.key,
+        content: u.content,
+        salience: u.salience,
+      });
+      appliedUpsertedKeys.push(u.key);
+    }
+
+    for (const d of validDeletes) {
+      const composite = `${d.scope}:${d.key}`;
+      const snap = originalMap.get(composite);
+      const live = liveMap.get(composite);
+      if (!live) continue;
+      if (!snap || live.updatedAt > snap.updatedAt) {
+        skippedDeletes.push(`${composite} (concurrently modified, skipped delete)`);
+        continue;
+      }
+      if (store.deleteMemoryNote(d.key, d.scope)) {
+        appliedDeletes.push(d);
+      }
+    }
+  });
 
   syncBotMemoryMarkdown(botId, store, {
     customHome: options?.customHome,
     commitGit: false,
   });
   const gitCommit = git.snapshot(
-    `[memory] Compact memory (${validUpserts.length} merged, ${appliedDeletes.length} pruned, ${passesRun} pass${passesRun > 1 ? 'es' : ''})`,
+    `[memory] Compact memory (${appliedUpsertedKeys.length} merged, ${appliedDeletes.length} pruned, ${passesRun} pass${passesRun > 1 ? 'es' : ''})`,
   );
 
   const afterHealth = analyzeMemoryHealth(botId, store, {
@@ -640,7 +674,7 @@ export async function compactBotMemory(
     afterMemoryChars: afterHealth.memoryTotalRawChars,
     beforeUserChars: beforeHealth.userTotalRawChars,
     afterUserChars: afterHealth.userTotalRawChars,
-    upsertedKeys: validUpserts.map((u) => u.key),
+    upsertedKeys: appliedUpsertedKeys,
     deletedKeys: appliedDeletes,
     skippedDeletes,
     backupPath,

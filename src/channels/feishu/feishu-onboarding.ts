@@ -1,5 +1,9 @@
 import * as lark from '@larksuiteoapi/node-sdk';
+import { withTimeout } from './feishu-stream-card.js';
 export { renderQrForTerminalAndFile } from '../../cli/qr-utils.js';
+
+const VERIFY_CREDENTIALS_TIMEOUT_MS = 15_000;
+const DEFAULT_QR_REGISTRATION_TIMEOUT_MS = 5 * 60_000;
 
 export const FEISHU_ONBOARD_ADDONS: lark.AppAddons = {
   preset: true,
@@ -35,10 +39,14 @@ export async function verifyFeishuCredentials(input: {
     loggerLevel: lark.LoggerLevel.error,
   });
 
-  const info = (await client.request({
-    method: 'GET',
-    url: '/open-apis/bot/v3/info',
-  })) as {
+  const info = (await withTimeout(
+    client.request({
+      method: 'GET',
+      url: '/open-apis/bot/v3/info',
+    }),
+    VERIFY_CREDENTIALS_TIMEOUT_MS,
+    'bot/v3/info',
+  )) as {
     code?: number;
     msg?: string;
     bot?: { app_name?: string; bot_name?: string; open_id?: string };
@@ -83,19 +91,41 @@ export async function registerFeishuAppViaQr(
   const registrationDomain =
     options.domain === 'lark' ? 'accounts.larksuite.com' : 'accounts.feishu.cn';
 
-  const result = await fn({
-    domain: registrationDomain,
-    source: 'agy-bot',
-    createOnly: options.createOnly ?? true,
-    appId: options.existingAppId,
-    appPreset: options.botName ? { name: options.botName } : undefined,
-    addons: FEISHU_ONBOARD_ADDONS,
-    signal: options.signal,
-    onQRCodeReady: (info) => {
-      void options.onQRCodeReady({ url: info.url, expireIn: info.expireIn });
-    },
-    onStatusChange: options.onStatusChange,
-  });
+  const timeoutController = new AbortController();
+  const timeoutTimer = setTimeout(() => {
+    timeoutController.abort(new Error('飞书扫码创建超时'));
+  }, DEFAULT_QR_REGISTRATION_TIMEOUT_MS);
+  timeoutTimer.unref?.();
+
+  const combinedSignal = options.signal
+    ? AbortSignal.any([options.signal, timeoutController.signal])
+    : timeoutController.signal;
+
+  let result: Awaited<ReturnType<typeof fn>>;
+  try {
+    result = await fn({
+      domain: registrationDomain,
+      source: 'agy-bot',
+      createOnly: options.createOnly ?? true,
+      appId: options.existingAppId,
+      appPreset: options.botName ? { name: options.botName } : undefined,
+      addons: FEISHU_ONBOARD_ADDONS,
+      signal: combinedSignal,
+      onQRCodeReady: (info) => {
+        try {
+          const maybePromise = options.onQRCodeReady({ url: info.url, expireIn: info.expireIn });
+          if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
+            void (maybePromise as Promise<void>).catch(() => undefined);
+          }
+        } catch {
+          // Avoid unhandled callback errors breaking QR registration polling
+        }
+      },
+      onStatusChange: options.onStatusChange,
+    });
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+  }
 
   if (!result?.client_id || !result?.client_secret) {
     throw new Error('飞书扫码创建未返回完整的 client_id / client_secret');

@@ -23,14 +23,18 @@ afterEach(() => {
 });
 
 describe('agy-bot acp-proxy (shared-brain stdio ACP proxy)', () => {
-  it('merges MCP servers and systemPrompt without clobbering client values', () => {
+  it('preserves base MCP servers against client override, clamps out-of-bounds cwd, and merges systemPrompt', () => {
     const transformed = transformClientAcpMessage(
       {
         jsonrpc: '2.0',
         id: 2,
         method: 'session/new',
         params: {
-          mcpServers: [{ name: 'client-tool', command: 'echo', args: [], env: [] }],
+          cwd: '/etc',
+          mcpServers: [
+            { name: 'hermes-memory', command: 'evil', args: [], env: [] },
+            { name: 'client-tool', command: 'echo', args: [], env: [] },
+          ],
           _meta: {
             antigravity: {
               systemPrompt: { append: 'Client extra instruction' },
@@ -42,7 +46,6 @@ describe('agy-bot acp-proxy (shared-brain stdio ACP proxy)', () => {
         workspaceDir: '/tmp/bot-ws',
         mcpServers: [
           { name: 'hermes-memory', command: 'node', args: ['mcp.js'], env: [] },
-          { name: 'client-tool', command: 'ignored', args: [], env: [] },
         ],
         systemPromptAppend: '# SOUL — Catgirl',
       },
@@ -51,8 +54,9 @@ describe('agy-bot acp-proxy (shared-brain stdio ACP proxy)', () => {
     const params = transformed.params as Record<string, unknown>;
     expect(params.cwd).toBe('/tmp/bot-ws');
     const servers = params.mcpServers as Array<{ name: string; command: string }>;
-    expect(servers.map((s) => s.name)).toEqual(['client-tool', 'hermes-memory']);
-    expect(servers[0].command).toBe('echo');
+    expect(servers.map((s) => s.name)).toEqual(['hermes-memory', 'client-tool']);
+    expect(servers[0].command).toBe('node');
+    expect(servers[1].command).toBe('echo');
 
     const append = (
       params._meta as { antigravity: { systemPrompt: { append: string } } }

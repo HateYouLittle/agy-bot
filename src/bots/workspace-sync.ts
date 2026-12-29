@@ -156,9 +156,14 @@ export function ensureIsolatedDirPermissions(rootDir: string, maxDepth = 6): str
       const st = lstatSync(dir);
       if (st.isSymbolicLink() || !st.isDirectory()) continue;
 
-      if ((st.mode & 0o700) !== 0o700) {
-        chmodSync(dir, (st.mode & 0o777) | 0o700);
-        repaired.push(dir);
+      const currentMode = st.mode & 0o777;
+      const missingOwnerRwx = (currentMode & 0o700) !== 0o700;
+      const hasGroupOrOther = (currentMode & 0o077) !== 0;
+      if (missingOwnerRwx || hasGroupOrOther) {
+        chmodSync(dir, 0o700);
+        if (missingOwnerRwx) {
+          repaired.push(dir);
+        }
       }
 
       if (depth >= maxDepth) continue;
@@ -186,7 +191,7 @@ export class WorkspaceSync {
     ensureDir(paths.rootDir);
     ensureDir(paths.evolutionDir);
     ensureDir(paths.proposalsDir);
-    ensureDir(paths.geminiIsolatedDir);
+    mkdirSync(paths.geminiIsolatedDir, { recursive: true, mode: 0o700 });
     ensureDir(paths.workspaceDir);
     ensureDir(paths.agentsDir);
     ensureDir(paths.skillsDir);
@@ -195,7 +200,7 @@ export class WorkspaceSync {
     ensureDir(paths.outboxDir);
 
     // Ensure isolated .gemini-isolated/config directory exists and stays empty (shields host ~/.gemini/config)
-    ensureDir(join(paths.geminiIsolatedDir, 'config'));
+    mkdirSync(join(paths.geminiIsolatedDir, 'config'), { recursive: true, mode: 0o700 });
     if (bot.isolation.shieldHostGeminiConfig) {
       syncIsolatedGeminiAuthFiles(join(homedir(), '.gemini'), paths.geminiIsolatedDir);
     }
@@ -234,7 +239,7 @@ export class WorkspaceSync {
   ): AcpMcpServerEntry[] {
     const homePaths = getHomePaths(this.customHome);
     const pool = new SharedPoolManager(this.customHome).listMcpServers();
-    const result: AcpMcpServerEntry[] = [];
+    const serversByName = new Map<string, AcpMcpServerEntry>();
 
     // 1. Always inject the per-bot isolated Hermes Memory & Evolution MCP server
     const mcpRunner = resolveHermesMcpServerCommand();
@@ -251,7 +256,7 @@ export class WorkspaceSync {
     if (options?.activeTurnChatKey) {
       hermesEnv.push({ name: 'AGY_BOT_CHAT_KEY', value: options.activeTurnChatKey });
     }
-    result.push({
+    serversByName.set('hermes-memory', {
       name: 'hermes-memory',
       command: mcpRunner.command,
       args: [...mcpRunner.args, '--bot-id', bot.id, '--home', homePaths.home],
@@ -260,18 +265,24 @@ export class WorkspaceSync {
 
     // 2. Mounted shared pool MCP servers
     for (const name of bot.isolation.mountedSharedMcp) {
+      if (name === 'hermes-memory') {
+        throw new Error(`Bot "${bot.id}" cannot override reserved MCP server "hermes-memory"`);
+      }
       const spec = pool[name];
       if (!spec) {
         throw new Error(`Bot "${bot.id}" mounts missing shared MCP server "${name}"`);
       }
-      result.push(toAcpMcpEntry(name, spec));
+      serversByName.set(name, toAcpMcpEntry(name, spec));
     }
 
     // 3. Bot-local MCP servers (override if same name)
     for (const [name, spec] of Object.entries(bot.isolation.localMcpServers)) {
-      result.push(toAcpMcpEntry(name, spec));
+      if (name === 'hermes-memory') {
+        throw new Error(`Bot "${bot.id}" cannot override reserved MCP server "hermes-memory"`);
+      }
+      serversByName.set(name, toAcpMcpEntry(name, spec));
     }
 
-    return result;
+    return Array.from(serversByName.values());
   }
 }

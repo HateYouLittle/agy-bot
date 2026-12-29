@@ -365,6 +365,25 @@ describe('Memory Governance & Consolidation', () => {
 
   it('handles /memory stats and /memory compact --dry-run via CommandRouter', async () => {
     const { home } = setupBot(2000);
+    new BotRegistry(home).addChannel('mem-bot', {
+      id: 'ch-1',
+      type: 'feishu',
+      enabled: true,
+      appId: 'cli_mem',
+      appSecret: 'sec_mem',
+      domain: 'feishu',
+      access: {
+        dmPolicy: 'allowlist',
+        allowedUsers: ['ou_1'],
+        groupPolicy: 'disabled',
+        allowedGroups: [],
+      },
+      ux: {
+        enableLiveCot: false,
+        enableSlashPanelSync: false,
+        showToolDetails: false,
+      },
+    });
     const sessionStore = new SessionStore(home);
     const channelManager = new ChannelManager();
     const evolutionEngine = new EvolutionEngine({

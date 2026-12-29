@@ -91,10 +91,17 @@ export async function recallHindsight(
   });
 
   if (!resp.ok) {
+    await resp.body?.cancel().catch(() => undefined);
     throw new Error(`Hindsight recall HTTP ${resp.status}`);
   }
 
-  const data = (await resp.json()) as { results?: Array<Record<string, unknown>> };
+  let data: { results?: Array<Record<string, unknown>> };
+  try {
+    data = (await resp.json()) as { results?: Array<Record<string, unknown>> };
+  } catch (err) {
+    await resp.body?.cancel().catch(() => undefined);
+    throw err;
+  }
   const results = Array.isArray(data?.results) ? data.results : [];
   return results
     .map((r) => ({
@@ -158,10 +165,14 @@ export async function retainHindsightTurn(
     signal: AbortSignal.timeout(config.timeoutMs),
   });
 
-  if (!resp.ok) {
-    throw new Error(`Hindsight retain HTTP ${resp.status}`);
+  try {
+    if (!resp.ok) {
+      throw new Error(`Hindsight retain HTTP ${resp.status}`);
+    }
+    return { retained: true };
+  } finally {
+    await resp.body?.cancel().catch(() => undefined);
   }
-  return { retained: true };
 }
 
 export async function checkHindsightHealth(
@@ -173,8 +184,17 @@ export async function checkHindsightHealth(
       method: 'GET',
       signal: AbortSignal.timeout(config.timeoutMs ?? 3000),
     });
-    if (!resp.ok) return { ok: false, error: `HTTP ${resp.status}` };
-    const data = (await resp.json()) as { status?: string };
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => undefined);
+      return { ok: false, error: `HTTP ${resp.status}` };
+    }
+    let data: { status?: string };
+    try {
+      data = (await resp.json()) as { status?: string };
+    } catch (err) {
+      await resp.body?.cancel().catch(() => undefined);
+      throw err;
+    }
     return { ok: true, status: data.status ?? 'healthy' };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };

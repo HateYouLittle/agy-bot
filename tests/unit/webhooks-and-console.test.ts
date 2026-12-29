@@ -156,9 +156,15 @@ describe('Webhooks & Web Console on ControlPlaneServer', () => {
       const gitData = (await gitResp.json()) as { commits: Array<{ message: string }> };
       expect(gitData.commits[0].message).toContain('Web Console');
 
-      // 5. SSE accepts ?token= query parameter
+      // 5. SSE rejects ?token= query parameter (H-11) and accepts Authorization: Bearer header
+      const sseQueryResp = await fetch(
+        `${base}/api/v1/events?token=${encodeURIComponent(cfg.controlPlane.token)}`,
+      );
+      expect(sseQueryResp.status).toBe(401);
+
       const sseAbort = new AbortController();
-      const sseResp = await fetch(`${base}/api/v1/events?token=${encodeURIComponent(cfg.controlPlane.token)}`, {
+      const sseResp = await fetch(`${base}/api/v1/events`, {
+        headers: authHeaders,
         signal: sseAbort.signal,
       });
       expect(sseResp.status).toBe(200);

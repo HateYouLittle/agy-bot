@@ -140,6 +140,25 @@ export function buildMenuCard(state: MenuState): string {
   return wrapCard(`控制台 · ${state.botName}`, 'blue', elements);
 }
 
+const MAX_APPROVAL_SUMMARY_CHARS = 2500;
+
+function formatFencedCodeBlock(lang: string, content: string, maxChars: number): string {
+  let clipped = content;
+  if (clipped.length > maxChars) {
+    let end = maxChars;
+    if (end > 0 && end < clipped.length) {
+      const before = clipped.charCodeAt(end - 1);
+      const after = clipped.charCodeAt(end);
+      if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) {
+        end -= 1;
+      }
+    }
+    clipped = `${clipped.slice(0, end)}\n... (已截断，共 ${content.length} 字符)`;
+  }
+  const safe = clipped.replace(/```/g, '``\u200b`');
+  return `\`\`\`${lang}\n${safe}\n\`\`\``;
+}
+
 export function buildApprovalCard(
   req: ApprovalPrompt,
   resolved?: ApprovalDecision,
@@ -149,7 +168,9 @@ export function buildApprovalCard(
   ];
 
   if (req.inputSummary) {
-    elements.push(markdown(`\`\`\`json\n${req.inputSummary}\n\`\`\``));
+    elements.push(
+      markdown(formatFencedCodeBlock('json', req.inputSummary, MAX_APPROVAL_SUMMARY_CHARS)),
+    );
   }
 
   if (resolved) {

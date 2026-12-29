@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
 import type * as lark from '@larksuiteoapi/node-sdk';
 import { ensureDir } from '../../config/store.js';
 import {
@@ -18,6 +18,7 @@ const FILE_SEND_TIMEOUT_MS = 60_000;
 const FILE_DOWNLOAD_TIMEOUT_MS = 60_000;
 export const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_FEISHU_MEDIA_BYTES = 50 * 1024 * 1024;
+export const MAX_FEISHU_UPLOAD_BYTES = 30 * 1024 * 1024;
 
 const FEISHU_FILE_ERROR_MAP = new Map<number, string>([
   [99991672, '缺少 im:resource 文件读写权限，请在飞书开放平台开通 im:resource 权限。'],
@@ -33,7 +34,10 @@ const FEISHU_FILE_ERROR_MAP = new Map<number, string>([
 function extractFeishuCode(err: unknown): number | undefined {
   if (!err || typeof err !== 'object') return undefined;
   const obj = err as Record<string, unknown>;
-  const code = Number(obj.code ?? (obj.response as Record<string, unknown> | undefined)?.data);
+  const respDataCode = (obj.response as { data?: { code?: unknown } } | undefined)?.data?.code;
+  const raw = obj.code ?? respDataCode;
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const code = Number(raw);
   return Number.isFinite(code) && code !== 0 ? code : undefined;
 }
 
@@ -45,7 +49,37 @@ function mapMediaError(stage: string, err: unknown, code?: number): Error {
 }
 
 function sanitizeSegment(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 80);
+  const cleaned = value.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 80);
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return '_';
+  }
+  return cleaned;
+}
+
+function resolveWithinDir(baseDir: string, ...segments: string[]): string {
+  const resolvedBase = resolve(baseDir);
+  const target = resolve(resolvedBase, ...segments);
+  if (target !== resolvedBase && !target.startsWith(`${resolvedBase}${sep}`)) {
+    throw new Error(`Refusing to write media outside inbox directory: ${segments.join('/')}`);
+  }
+  return target;
+}
+
+async function withAbortableTimeout<T>(
+  timeoutMs: number,
+  stage: string,
+  fn: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Feishu ${stage} timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  timer.unref?.();
+  try {
+    return await withTimeout(fn(controller.signal), timeoutMs, stage, controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function extractContentTypeHeader(resp: unknown): string | undefined {
@@ -103,7 +137,7 @@ export async function downloadFeishuMedia(
     return attachments;
   }
 
-  const chatInbox = join(options.inboxRootDir, sanitizeSegment(options.chatKey));
+  const chatInbox = resolveWithinDir(options.inboxRootDir, sanitizeSegment(options.chatKey));
   ensureDir(chatInbox);
   const maxInlineImageBytes = options.maxInlineImageBytes ?? MAX_INLINE_IMAGE_BYTES;
   const sourceField = options.source ? { source: options.source } : {};
@@ -111,19 +145,19 @@ export async function downloadFeishuMedia(
   const uniqueImageKeys = Array.from(new Set(options.imageKeys.filter(Boolean)));
   for (const imageKey of uniqueImageKeys) {
     try {
-      const { buf, contentType } = await withTimeout(
-        (async () => {
+      const { buf, contentType } = await withAbortableTimeout(
+        FILE_DOWNLOAD_TIMEOUT_MS,
+        'image download',
+        async (signal) => {
           const resp = await client.im.v1.messageResource.get({
             path: { message_id: options.messageId, file_key: imageKey },
             params: { type: 'image' },
           });
           return {
-            buf: await readResourceStreamToBuffer(resp),
+            buf: await readResourceStreamToBuffer(resp, MAX_FEISHU_MEDIA_BYTES, signal),
             contentType: extractContentTypeHeader(resp),
           };
-        })(),
-        FILE_DOWNLOAD_TIMEOUT_MS,
-        'image download',
+        },
       );
 
       if (looksLikeErrorPayload(buf, contentType)) {
@@ -138,7 +172,7 @@ export async function downloadFeishuMedia(
 
       if (detected) {
         const fileName = `${sanitizeSegment(imageKey)}${detected.ext}`;
-        const localPath = join(chatInbox, fileName);
+        const localPath = resolveWithinDir(chatInbox, fileName);
         writeFileSync(localPath, buf);
 
         if (magicDetected && isAcpSupportedImageMime(magicDetected.mimeType)) {
@@ -174,7 +208,7 @@ export async function downloadFeishuMedia(
         }
       } else {
         const fileName = `${sanitizeSegment(imageKey)}.bin`;
-        const localPath = join(chatInbox, fileName);
+        const localPath = resolveWithinDir(chatInbox, fileName);
         writeFileSync(localPath, buf);
         attachments.push({
           kind: 'file',
@@ -197,16 +231,16 @@ export async function downloadFeishuMedia(
     seenFiles.add(file.fileKey);
 
     try {
-      const buf = await withTimeout(
-        (async () => {
+      const buf = await withAbortableTimeout(
+        FILE_DOWNLOAD_TIMEOUT_MS,
+        'file download',
+        async (signal) => {
           const resp = await client.im.v1.messageResource.get({
             path: { message_id: options.messageId, file_key: file.fileKey },
             params: { type: file.resourceType ?? 'file' },
           });
-          return await readResourceStreamToBuffer(resp);
-        })(),
-        FILE_DOWNLOAD_TIMEOUT_MS,
-        'file download',
+          return await readResourceStreamToBuffer(resp, MAX_FEISHU_MEDIA_BYTES, signal);
+        },
       );
 
       if (buf.length === 0) {
@@ -216,7 +250,7 @@ export async function downloadFeishuMedia(
       }
 
       const safeName = `${sanitizeSegment(file.fileKey)}_${sanitizeSegment(file.fileName)}`;
-      const localPath = join(chatInbox, safeName);
+      const localPath = resolveWithinDir(chatInbox, safeName);
       writeFileSync(localPath, buf);
 
       if (!file.mediaKind || file.mediaKind === 'file') {
@@ -271,7 +305,11 @@ export async function downloadFeishuMedia(
 async function readResourceStreamToBuffer(
   resp: unknown,
   maxBytes = MAX_FEISHU_MEDIA_BYTES,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error('Feishu media download aborted');
+  }
   if (Buffer.isBuffer(resp)) {
     if (resp.length > maxBytes) {
       throw new Error(`文件体积超过上限 (${Math.round(maxBytes / (1024 * 1024))} MB)`);
@@ -280,25 +318,42 @@ async function readResourceStreamToBuffer(
   }
   if (resp && typeof (resp as { getReadableStream?: () => NodeJS.ReadableStream }).getReadableStream === 'function') {
     const stream = (resp as { getReadableStream: () => NodeJS.ReadableStream }).getReadableStream();
+    const destroyStream = () => {
+      const destroyable = stream as unknown as { destroy?: () => void };
+      if (typeof destroyable.destroy === 'function') {
+        destroyable.destroy();
+      }
+    };
+    const onAbort = () => {
+      destroyStream();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     const chunks: Buffer[] = [];
     let total = 0;
-    for await (const chunk of stream) {
-      const buf = Buffer.isBuffer(chunk)
-        ? chunk
-        : typeof chunk === 'string'
-          ? Buffer.from(chunk, 'utf8')
-          : Buffer.from(chunk);
-      total += buf.length;
-      if (total > maxBytes) {
-        const destroyable = stream as unknown as { destroy?: () => void };
-        if (typeof destroyable.destroy === 'function') {
-          destroyable.destroy();
+    try {
+      for await (const chunk of stream) {
+        if (signal?.aborted) {
+          destroyStream();
+          throw signal.reason instanceof Error
+            ? signal.reason
+            : new Error('Feishu media download aborted');
         }
-        throw new Error(`文件体积超过上限 (${Math.round(maxBytes / (1024 * 1024))} MB)`);
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : typeof chunk === 'string'
+            ? Buffer.from(chunk, 'utf8')
+            : Buffer.from(chunk);
+        total += buf.length;
+        if (total > maxBytes) {
+          destroyStream();
+          throw new Error(`文件体积超过上限 (${Math.round(maxBytes / (1024 * 1024))} MB)`);
+        }
+        chunks.push(buf);
       }
-      chunks.push(buf);
+      return Buffer.concat(chunks);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
     }
-    return Buffer.concat(chunks);
   }
   if (resp && typeof (resp as { writeFile?: (p: string) => Promise<void> }).writeFile === 'function') {
     throw new Error('Unsupported stream response shape without getReadableStream');
@@ -311,6 +366,18 @@ export async function sendFeishuArtifact(
   target: DeliveryTarget,
   artifact: OutboundArtifact,
 ): Promise<void> {
+  const st = statSync(artifact.filePath);
+  if (!st.isFile()) {
+    throw new Error(`目标路径不是普通文件: ${artifact.fileName}`);
+  }
+  if (st.size === 0) {
+    throw new Error(`文件为空，飞书拒绝发送空文件: ${artifact.fileName}`);
+  }
+  if (st.size > MAX_FEISHU_UPLOAD_BYTES) {
+    const sizeMb = (st.size / (1024 * 1024)).toFixed(1);
+    const limitMb = Math.round(MAX_FEISHU_UPLOAD_BYTES / (1024 * 1024));
+    throw new Error(`文件体积 ${sizeMb} MB 超过飞书发送上限 (${limitMb} MB): ${artifact.fileName}`);
+  }
   const bytes = readFileSync(artifact.filePath);
   if (bytes.length === 0) {
     throw new Error(`文件为空，飞书拒绝发送空文件: ${artifact.fileName}`);
@@ -396,13 +463,40 @@ export async function sendFeishuArtifact(
   }
 
   if (artifact.caption?.trim()) {
-    await client.im.v1.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: {
-        receive_id: target.chatId,
-        msg_type: 'text',
-        content: JSON.stringify({ text: artifact.caption.trim() }),
-      },
-    });
+    const captionText = artifact.caption.trim();
+    const sendCaptionOnce = () =>
+      target.replyToMessageId
+        ? client.im.v1.message.reply({
+            path: { message_id: target.replyToMessageId },
+            data: {
+              msg_type: 'text',
+              content: JSON.stringify({ text: captionText }),
+              ...(target.replyInThread ? { reply_in_thread: true } : {}),
+            },
+          })
+        : client.im.v1.message.create({
+            params: { receive_id_type: 'chat_id' },
+            data: {
+              receive_id: target.chatId,
+              msg_type: 'text',
+              content: JSON.stringify({ text: captionText }),
+            },
+          });
+    try {
+      const capResp = await withTimeout(
+        sendCaptionOnce(),
+        FILE_SEND_TIMEOUT_MS,
+        'artifact caption send',
+      );
+      if (capResp?.code && capResp.code !== 0) {
+        console.warn(
+          `[agy-bot] Feishu artifact caption failed after file delivered (code=${capResp.code}): ${capResp.msg ?? 'unknown'}`,
+        );
+      }
+    } catch (err) {
+      console.warn(
+        `[agy-bot] Feishu artifact caption error after file delivered: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 }

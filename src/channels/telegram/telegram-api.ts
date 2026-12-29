@@ -123,6 +123,38 @@ export interface TelegramApiClientOptions {
   fetchImpl?: FetchLike;
 }
 
+const DEFAULT_API_TIMEOUT_MS = 30_000;
+const DEFAULT_MEDIA_TIMEOUT_MS = 120_000;
+export const DEFAULT_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
+
+function buildTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return externalSignal ? AbortSignal.any([externalSignal, timeoutSignal]) : timeoutSignal;
+}
+
+function parseRetryAfterHeader(resp: Response): number | undefined {
+  const raw = resp.headers?.get?.('retry-after');
+  if (!raw) return undefined;
+  const secs = Number(raw.trim());
+  if (Number.isFinite(secs) && secs > 0) return secs;
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    const diffSec = Math.ceil((dateMs - Date.now()) / 1000);
+    if (diffSec > 0) return diffSec;
+  }
+  return undefined;
+}
+
+export function stripTelegramHtml(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
 export class TelegramApiClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: FetchLike;
@@ -136,28 +168,80 @@ export class TelegramApiClient {
     return `${this.baseUrl}/bot${this.options.botToken}/${method}`;
   }
 
+  private redactToken(text: string): string {
+    const token = this.options.botToken;
+    if (!token) return text;
+    return text.split(token).join('[REDACTED]');
+  }
+
+  private wrapError(method: string, err: unknown): Error {
+    if (err instanceof TelegramApiError) return err;
+    if (err instanceof Error) {
+      const sanitized = this.redactToken(err.message);
+      if (sanitized !== err.message) {
+        const wrapped = new Error(sanitized);
+        wrapped.name = err.name;
+        return wrapped;
+      }
+      return err;
+    }
+    return new Error(`Telegram ${method} failed: ${this.redactToken(String(err))}`);
+  }
+
+  private async parseResponse<T>(method: string, resp: Response): Promise<T> {
+    const rawText = await resp.text();
+    let data: TelegramApiResponse<T> | null = null;
+    if (rawText) {
+      try {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (parsed && typeof parsed === 'object') {
+          data = parsed as TelegramApiResponse<T>;
+        }
+      } catch {
+        data = null;
+      }
+    }
+
+    if (!data) {
+      const snippet = this.redactToken(rawText.replace(/\s+/g, ' ').trim().slice(0, 200));
+      throw new TelegramApiError(
+        method,
+        resp.status || undefined,
+        snippet || resp.statusText || `HTTP ${resp.status}`,
+        parseRetryAfterHeader(resp),
+      );
+    }
+
+    if (!data.ok || data.result === undefined) {
+      throw new TelegramApiError(
+        method,
+        data.error_code ?? (resp.status || undefined),
+        this.redactToken(data.description ?? (resp.statusText || `HTTP ${resp.status}`)),
+        data.parameters?.retry_after ?? parseRetryAfterHeader(resp),
+      );
+    }
+
+    return data.result;
+  }
+
   async call<T>(
     method: string,
     payload?: Record<string, unknown>,
     signal?: AbortSignal,
+    timeoutMs = DEFAULT_API_TIMEOUT_MS,
   ): Promise<T> {
-    const resp = await this.fetchImpl(this.endpoint(method), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: payload ? JSON.stringify(payload) : '{}',
-      signal,
-    });
-
-    const data = (await resp.json()) as TelegramApiResponse<T>;
-    if (!data.ok || data.result === undefined) {
-      throw new TelegramApiError(
-        method,
-        data.error_code ?? resp.status,
-        data.description ?? resp.statusText,
-        data.parameters?.retry_after,
-      );
+    const effectiveSignal = buildTimeoutSignal(timeoutMs, signal);
+    try {
+      const resp = await this.fetchImpl(this.endpoint(method), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: payload ? JSON.stringify(payload) : '{}',
+        signal: effectiveSignal,
+      });
+      return await this.parseResponse<T>(method, resp);
+    } catch (err) {
+      throw this.wrapError(method, err);
     }
-    return data.result;
   }
 
   async getMe(signal?: AbortSignal): Promise<TelegramUser> {
@@ -173,7 +257,12 @@ export class TelegramApiClient {
     },
     signal?: AbortSignal,
   ): Promise<TelegramUpdate[]> {
-    return await this.call<TelegramUpdate[]>('getUpdates', params, signal);
+    const pollSec =
+      typeof params.timeout === 'number' && Number.isFinite(params.timeout) && params.timeout >= 0
+        ? params.timeout
+        : 0;
+    const timeoutMs = (pollSec + 15) * 1000;
+    return await this.call<TelegramUpdate[]>('getUpdates', params, signal, timeoutMs);
   }
 
   async sendMessage(params: {
@@ -196,7 +285,10 @@ export class TelegramApiClient {
         /parse|entities|tag/i.test(err.description)
       ) {
         const { parse_mode: _ignored, ...plainParams } = params;
-        return await this.call<TelegramMessage>('sendMessage', plainParams);
+        return await this.call<TelegramMessage>('sendMessage', {
+          ...plainParams,
+          text: stripTelegramHtml(plainParams.text),
+        });
       }
       throw err;
     }
@@ -227,7 +319,10 @@ export class TelegramApiClient {
         /parse|entities|tag/i.test(err.description)
       ) {
         const { parse_mode: _ignored, ...plainParams } = params;
-        return await this.call<TelegramMessage | boolean>('editMessageText', plainParams);
+        return await this.call<TelegramMessage | boolean>('editMessageText', {
+          ...plainParams,
+          text: stripTelegramHtml(plainParams.text),
+        });
       }
       throw err;
     }
@@ -257,15 +352,96 @@ export class TelegramApiClient {
     return await this.call<TelegramFileInfo>('getFile', { file_id: fileId }, signal);
   }
 
-  async downloadFile(filePath: string, signal?: AbortSignal): Promise<Buffer> {
+  async downloadFile(
+    filePath: string,
+    signal?: AbortSignal,
+    maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES,
+  ): Promise<Buffer> {
     const cleanPath = filePath.replace(/^\/+/, '');
-    const url = `${this.baseUrl}/file/bot${this.options.botToken}/${cleanPath}`;
-    const resp = await this.fetchImpl(url, { method: 'GET', signal });
-    if (!resp.ok) {
-      throw new TelegramApiError('downloadFile', resp.status, resp.statusText);
+    if (
+      !cleanPath ||
+      cleanPath.includes('..') ||
+      cleanPath.includes('?') ||
+      cleanPath.includes('#') ||
+      cleanPath.includes('\\') ||
+      /[\x00-\x1f\x7f]/.test(cleanPath)
+    ) {
+      throw new TelegramApiError('downloadFile', 400, 'Invalid Telegram file_path');
     }
-    const arr = await resp.arrayBuffer();
-    return Buffer.from(arr);
+
+    const url = `${this.baseUrl}/file/bot${this.options.botToken}/${cleanPath}`;
+    const effectiveSignal = buildTimeoutSignal(DEFAULT_MEDIA_TIMEOUT_MS, signal);
+
+    let resp: Response;
+    try {
+      resp = await this.fetchImpl(url, { method: 'GET', signal: effectiveSignal });
+    } catch (err) {
+      throw this.wrapError('downloadFile', err);
+    }
+
+    if (!resp.ok) {
+      await resp.body?.cancel?.().catch(() => undefined);
+      throw new TelegramApiError(
+        'downloadFile',
+        resp.status,
+        resp.statusText || `HTTP ${resp.status}`,
+        parseRetryAfterHeader(resp),
+      );
+    }
+
+    const contentLengthHeader = resp.headers?.get?.('content-length');
+    if (contentLengthHeader) {
+      const declared = Number(contentLengthHeader);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await resp.body?.cancel?.().catch(() => undefined);
+        throw new TelegramApiError(
+          'downloadFile',
+          413,
+          `File size ${declared} bytes exceeds maximum allowed ${maxBytes} bytes`,
+        );
+      }
+    }
+
+    if (!resp.body || typeof resp.body.getReader !== 'function') {
+      try {
+        const arr = await resp.arrayBuffer();
+        if (arr.byteLength > maxBytes) {
+          throw new TelegramApiError(
+            'downloadFile',
+            413,
+            `File size ${arr.byteLength} bytes exceeds maximum allowed ${maxBytes} bytes`,
+          );
+        }
+        return Buffer.from(arr);
+      } catch (err) {
+        throw this.wrapError('downloadFile', err);
+      }
+    }
+
+    const reader = resp.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new TelegramApiError(
+            'downloadFile',
+            413,
+            `File size exceeds maximum allowed ${maxBytes} bytes`,
+          );
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+      return Buffer.concat(chunks, total);
+    } catch (err) {
+      await reader.cancel().catch(() => undefined);
+      throw this.wrapError('downloadFile', err);
+    }
   }
 
   async sendMultipartFile(
@@ -280,6 +456,7 @@ export class TelegramApiClient {
       message_thread_id?: number;
       reply_to_message_id?: number;
     },
+    signal?: AbortSignal,
   ): Promise<TelegramMessage> {
     const form = new FormData();
     form.set('chat_id', String(params.chat_id));
@@ -297,19 +474,16 @@ export class TelegramApiClient {
     });
     form.set(fieldName, blob, params.fileName);
 
-    const resp = await this.fetchImpl(this.endpoint(method), {
-      method: 'POST',
-      body: form,
-    });
-    const data = (await resp.json()) as TelegramApiResponse<TelegramMessage>;
-    if (!data.ok || !data.result) {
-      throw new TelegramApiError(
-        method,
-        data.error_code ?? resp.status,
-        data.description ?? resp.statusText,
-        data.parameters?.retry_after,
-      );
+    const effectiveSignal = buildTimeoutSignal(DEFAULT_MEDIA_TIMEOUT_MS, signal);
+    try {
+      const resp = await this.fetchImpl(this.endpoint(method), {
+        method: 'POST',
+        body: form,
+        signal: effectiveSignal,
+      });
+      return await this.parseResponse<TelegramMessage>(method, resp);
+    } catch (err) {
+      throw this.wrapError(method, err);
     }
-    return data.result;
   }
 }

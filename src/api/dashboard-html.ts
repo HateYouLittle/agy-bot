@@ -637,9 +637,10 @@ export function renderDashboardHtml(): string {
             </div>
             <div class="field"><label>默认执行模式 (defaultMode)</label>
               <select id="cfg-mode">
+                <option value="default">default</option>
+                <option value="accept-edits">accept-edits</option>
                 <option value="auto">auto</option>
                 <option value="plan">plan</option>
-                <option value="code">code</option>
               </select>
             </div>
             <div class="field"><label>审批策略 (approvalPolicy)</label>
@@ -921,11 +922,13 @@ export function renderDashboardHtml(): string {
 
   // Support #token=... fragment once and immediately strip it from URL
   if (location.hash && location.hash.startsWith('#token=')) {
-    const t = decodeURIComponent(location.hash.slice(7)).trim();
-    if (t) {
-      state.token = t;
-      sessionStorage.setItem('agy_cp_token', t);
-    }
+    try {
+      const t = decodeURIComponent(location.hash.slice(7)).trim();
+      if (t) {
+        state.token = t;
+        sessionStorage.setItem('agy_cp_token', t);
+      }
+    } catch {}
     history.replaceState(null, '', location.pathname + location.search);
   }
 
@@ -1009,6 +1012,14 @@ export function renderDashboardHtml(): string {
         headers: { authorization: 'Bearer ' + state.token, accept: 'text/event-stream' },
         signal: ctrl.signal,
       });
+      if (resp.status === 401) {
+        sessionStorage.removeItem('agy_cp_token');
+        state.token = '';
+        disconnectSse();
+        $('auth-error').textContent = 'Bearer Token 已失效（HTTP 401），请重新输入。';
+        $('auth-overlay').classList.remove('hidden');
+        return;
+      }
       if (!resp.ok || !resp.body) {
         throw new Error('SSE HTTP ' + resp.status);
       }
@@ -1188,7 +1199,7 @@ export function renderDashboardHtml(): string {
     if (!bot) return;
     $('cfg-model').value = bot.runtime.defaultModel || '';
     $('cfg-effort').value = bot.runtime.defaultEffort || '';
-    $('cfg-mode').value = bot.runtime.defaultMode || 'auto';
+    $('cfg-mode').value = bot.runtime.defaultMode || 'default';
     $('cfg-approval').value = bot.runtime.approvalPolicy || 'smart';
     $('cfg-evo-model').value = bot.evolution.reflectionModel || 'auto';
     $('cfg-compact-interval').value = bot.evolution.consolidationIntervalMinutes ?? 0;
@@ -1252,7 +1263,7 @@ export function renderDashboardHtml(): string {
             '<div class="muted" style="font-size:11px">' + esc(bk.reset_time || '') + '</div>' +
           '</div>';
         }).join('');
-        return '<div style="margin-bottom:10px"><strong>' + esc(g.group_name) + '</strong>' + buckets + '</div>';
+        return '<div style="margin-bottom:10px"><strong>' + esc(g.name || g.group_name || '') + '</strong>' + buckets + '</div>';
       }).join('');
     } catch (e) {
       box.innerHTML = '<span style="color:var(--danger)">拉取失败: ' + esc(e.message) + '</span>';

@@ -100,9 +100,21 @@ export class WeixinStreamHandle implements ChannelStreamHandle {
     return this.startPromise;
   }
 
+  private get closed(): boolean {
+    return this.finished || this.aborted || this.disposed;
+  }
+
   private dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.typingActive = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.signal && this.onSignalAbort) {
+      this.signal.removeEventListener('abort', this.onSignalAbort);
+    }
     try {
       this.onDispose?.();
     } catch {
@@ -115,38 +127,40 @@ export class WeixinStreamHandle implements ChannelStreamHandle {
   }
 
   private async ensureTypingTicket(): Promise<string | null> {
-    const cached = this.state.getTypingTicket();
+    const chatId = this.target.chatId;
+    const cached = this.state.getTypingTicket(chatId);
     if (cached) return cached;
-    if (this.state.isTypingOnCooldown()) return null;
+    if (this.state.isTypingOnCooldown(chatId)) return null;
     try {
       const resp = await this.api.getConfig({
         baseUrl: this.baseUrl,
         token: this.token,
-        toUserId: this.target.chatId,
-        contextToken: this.state.getContextToken(this.target.chatId),
+        toUserId: chatId,
+        contextToken: this.state.getContextToken(chatId),
         signal: this.signal,
       });
       if (resp.typingTicket) {
-        this.state.setTypingTicket(resp.typingTicket);
+        this.state.setTypingTicket(resp.typingTicket, chatId);
         return resp.typingTicket;
       }
-      this.state.markTypingFailure();
+      this.state.markTypingFailure(chatId);
       return null;
     } catch (error) {
-      this.state.markTypingFailure();
+      this.state.markTypingFailure(chatId);
       this.log(`[weixin:${this.target.channelId}] getConfig for typing failed: ${errorMessage(error)}`);
       return null;
     }
   }
 
   private async sendTypingStatus(status: 1 | 2): Promise<boolean> {
-    const ticket = this.state.getTypingTicket();
+    const chatId = this.target.chatId;
+    const ticket = this.state.getTypingTicket(chatId);
     if (!ticket) return false;
     try {
       await this.api.sendTyping({
         baseUrl: this.baseUrl,
         token: this.token,
-        toUserId: this.target.chatId,
+        toUserId: chatId,
         typingTicket: ticket,
         status,
         signal: status === 1 ? this.signal : undefined,
@@ -157,25 +171,35 @@ export class WeixinStreamHandle implements ChannelStreamHandle {
         `[weixin:${this.target.channelId}] sendTyping(${status}) failed: ${errorMessage(error)}`,
       );
       if (status === 1) {
-        this.state.markTypingFailure();
+        this.state.markTypingFailure(chatId);
       }
       return false;
     }
   }
 
   private async startTyping(): Promise<void> {
-    if (!this.typingActive || this.finished || this.aborted) return;
+    if (!this.typingActive || this.closed) return;
     const ticket = await this.ensureTypingTicket();
-    if (!ticket || !this.typingActive || this.finished || this.aborted) return;
+    if (!ticket || !this.typingActive || this.closed) return;
     const sent = await this.sendTypingStatus(1);
     if (!sent) return;
     this.typingStartedSent = true;
-    if (!this.typingActive || this.finished || this.aborted) {
+    if (!this.typingActive || this.closed) {
       await this.sendStopTypingOnce();
       return;
     }
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
     this.timer = setInterval(() => {
-      if (!this.typingActive || this.finished || this.aborted) return;
+      if (!this.typingActive || this.closed) {
+        if (this.timer) {
+          clearInterval(this.timer);
+          this.timer = null;
+        }
+        return;
+      }
       void this.sendTypingStatus(1);
     }, this.typingIntervalMs);
     this.timer.unref?.();
@@ -210,15 +234,21 @@ export class WeixinStreamHandle implements ChannelStreamHandle {
     if (this.ux.progress !== 'milestone') return;
     if (event.kind !== 'tool_start') return;
     this.milestoneToolCount += 1;
-    if (this.milestoneSent || this.finished || this.aborted) return;
+    if (this.milestoneSent || this.closed) return;
     const now = Date.now();
     if (this.lastMilestoneAt > 0 && now - this.lastMilestoneAt < 15_000) return;
     if (this.budget.remaining(this.target.chatId) < 4) return;
+    // Reserve 1 quota slot before awaiting sendText so concurrent finish() cannot over-deduct.
+    if (!this.budget.consume(this.target.chatId, 1)) return;
     const title = event.title || '工具调用';
     const text = `🔧 正在处理：已调用 ${this.milestoneToolCount} 个工具（最新：${title}）…`;
     this.milestoneSent = true;
     this.lastMilestoneAt = now;
     try {
+      if (this.closed) {
+        this.budget.refund(this.target.chatId, 1);
+        return;
+      }
       const resp = await this.api.sendText({
         baseUrl: this.baseUrl,
         token: this.token,
@@ -228,9 +258,10 @@ export class WeixinStreamHandle implements ChannelStreamHandle {
         runId: this.runId,
         signal: this.signal,
       });
-      this.budget.consume(this.target.chatId, 1);
       const id = resp.providerMessageIds?.[0];
-      if (id) await this.state.recordOutbound(id, text, Date.now());
+      if (id) {
+        await this.state.recordOutbound(id, text, Date.now()).catch(() => undefined);
+      }
     } catch (error) {
       this.log(
         `[weixin:${this.target.channelId}] milestone progress send failed: ${errorMessage(error)}`,
@@ -289,7 +320,9 @@ export class WeixinStreamHandle implements ChannelStreamHandle {
             signal: this.signal,
           });
           const id = resp.providerMessageIds?.[0];
-          if (id) await this.state.recordOutbound(id, chunk, Date.now());
+          if (id) {
+            await this.state.recordOutbound(id, chunk, Date.now()).catch(() => undefined);
+          }
           return resp;
         },
         onWarn: (msg) => this.log(`[weixin:${this.target.channelId}] ${msg}`),

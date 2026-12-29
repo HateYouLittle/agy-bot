@@ -236,8 +236,10 @@ export async function runInteractiveSetupMenu(customHome?: string): Promise<void
     console.log('  [6] 给已有 Bot 绑定微信渠道（终端扫码绑定）');
     console.log('  [0] 退出 (或按 Esc / Ctrl+C)');
 
-    const choice = await promptText('\n请输入编号', '1');
+    let inMainPrompt = true;
     try {
+      const choice = await promptText('\n请输入编号', '1');
+      inMainPrompt = false;
       if (choice === '0' || choice.toLowerCase() === 'q') {
         console.log('再见！');
         return;
@@ -271,6 +273,10 @@ export async function runInteractiveSetupMenu(customHome?: string): Promise<void
       if (isUserCancelledError(err)) {
         if (err.reason === 'SIGINT') {
           throw err;
+        }
+        if (inMainPrompt) {
+          console.log('\n再见！');
+          return;
         }
         console.log('\n↩️ 已返回主菜单。');
         continue;
