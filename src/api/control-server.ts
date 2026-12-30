@@ -291,6 +291,7 @@ export class ControlPlaneServer {
   private eventSeq = 0;
   private boundPort = 0;
   private boundHost = '127.0.0.1';
+  private boundAllowedHosts: string[] = [];
   private cachedUsage: { data: AgyUsageResult; fetchedAt: number } | null = null;
   private inFlightUsage: Promise<AgyUsageResult> | null = null;
 
@@ -426,6 +427,7 @@ export class ControlPlaneServer {
     if (!cfg.controlPlane.enabled || this.server) return;
 
     this.boundHost = cfg.controlPlane.host;
+    this.boundAllowedHosts = cfg.controlPlane.allowedHosts ?? [];
     if (!isValidControlToken(cfg.controlPlane.token)) {
       this.appendLog(
         '[control-plane] error: controlPlane.token is missing, shorter than 16 chars, or an all-zero placeholder; protected routes will fail closed',
@@ -534,7 +536,11 @@ export class ControlPlaneServer {
     // DNS Rebinding protection when bound to loopback interfaces
     if (isLoopbackBindHost(this.boundHost)) {
       const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : undefined;
-      if (!isAllowedLoopbackHostHeader(hostHeader, this.options.allowedHosts)) {
+      const allowedHosts =
+        this.boundAllowedHosts.length > 0 || (this.options.allowedHosts?.length ?? 0) > 0
+          ? [...this.boundAllowedHosts, ...(this.options.allowedHosts ?? [])]
+          : undefined;
+      if (!isAllowedLoopbackHostHeader(hostHeader, allowedHosts)) {
         sendJson(res, 403, { error: 'Forbidden Host header' });
         return;
       }

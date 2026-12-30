@@ -271,12 +271,14 @@ export const GlobalConfigSchema = z.object({
         .string()
         .min(16)
         .refine((t) => !/^0+$/.test(t.trim()), 'Weak placeholder token is not allowed'),
+      allowedHosts: z.array(z.string().trim().min(1)).default([]),
     })
     .default(() => ({
       enabled: true,
       host: '127.0.0.1',
       port: 18790,
       token: randomBytes(24).toString('hex'),
+      allowedHosts: [],
     })),
   logging: z
     .object({
