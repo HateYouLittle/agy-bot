@@ -16,14 +16,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
           cache: npm
+      - run: npm -v
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
-      - name: Publish package to npm
-        if: ${{ env.NODE_AUTH_TOKEN != '' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish package to npm (Trusted Publishing / OIDC)
         run: npm publish --provenance --access public
