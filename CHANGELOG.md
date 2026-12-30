@@ -2,6 +2,24 @@
 
 All notable changes to `agy-bot` (`HateYouLittle/agy-bot`) are documented in this file.
 
+## [0.2.1] - 2026-12-30
+
+### Added
+- **Hindsight Semantic Graph Integration**: Added automatic semantic `auto-recall` and bounded async `auto-retain` alongside Hermes Markdown/SQLite dual-layer memory (`ee7d44f`).
+- **Budget-Aware 2-Pass Memory Compaction**: Added 2-pass convergence compaction and memory length sorting in Web Console (`8b90d2a`).
+- **Web Console 2.0 Upgrades**: Added live logs SSE stream, full Memory CRUD, and built-in Cron editor (`0acdeb1`).
+- **Webhook `hmac-v2` & Deduplication**: Added `hmac-v2` signature verification, notification envelope extraction, and `X-Request-ID` deduplication (`0944163`).
+- **Durable & In-Place Reflection Hardening**: Injected the full existing `[scope/category] key` index into reflection prompts (eliminating the `MEMORY.md` truncation blind spot), banned volatile/ephemeral facts, and enforced in-place key reuse over duplicate keys.
+- **Docs**: Added npm install instructions (`acbfdb3`) and concise `AGENTS.md` router (`c38ef98`).
+
+### Fixed
+- **Feishu Quote-Replies**: Stopped promoting plain quote-replies carrying `root_id` (without native `thread_id`) into separate topic threads (`677a8af`).
+- **Headless Cron Permissions**: Passed `--dangerously-skip-permissions` for non-strict headless cron prompt jobs (`0e3f50a`).
+- **CLI Version Consistency**: `agy-bot --version` now reads dynamically from `package.json` instead of a hardcoded string.
+
+### Security & Stability
+- **Deep Repo Hardening** (`8f5f924`, `993e451`): Hardened admin/group command auth, card action operator checks, smart approval bypass guards (including `rg --pre`), symlink/path-traversal protections, Control Plane random token migration & DNS rebinding checks, Header-auth SSE with backpressure limits, single-flight ACP start, `0600` atomic writes, media download caps, Feishu streaming abort/mention fixes, busy-queue self-healing, SQLite PRAGMA/transaction safety, and Weixin/Telegram robustness.
+
 ## [0.2.0] - 2026-12-25
 
 First official public release of `agy-bot` — turning Google Antigravity CLI (`agy`) into a 24/7 multi-bot, multi-IM, self-evolving AI gateway.

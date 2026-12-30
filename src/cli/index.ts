@@ -1,4 +1,7 @@
 import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
@@ -41,12 +44,29 @@ import {
 import { runInteractiveSetupMenu } from './setup-menu.js';
 import { runWeixinChannelBinding } from './weixin-bind.js';
 
+function readCliVersion(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (const rel of ['../../package.json', '../../../package.json']) {
+    const candidate = resolve(here, rel);
+    if (!existsSync(candidate)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as { version?: unknown };
+      if (typeof parsed.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // fall through to next candidate
+    }
+  }
+  return process.env.npm_package_version ?? '0.0.0';
+}
+
 export function buildCli(): Command {
   const program = new Command();
   program
     .name('agy-bot')
     .description('Multi-bot, multi-channel, self-evolving IM agent platform built on agy CLI')
-    .version('0.2.0')
+    .version(readCliVersion())
     .option('--home <dir>', 'Override AGY_BOT_HOME directory');
 
   const homeOf = () => program.opts<{ home?: string }>().home;

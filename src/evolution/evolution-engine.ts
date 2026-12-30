@@ -38,6 +38,11 @@ export interface BuildReflectionPromptParams {
   configuredLanguage?: string;
   existingSkills: string[];
   existingRules?: Array<{ name: string; preview: string }>;
+  existingMemoryNotes?: Array<{
+    scope: 'memory' | 'user';
+    category: string;
+    key: string;
+  }>;
   recentProposals?: Array<{
     status: string;
     targetType: string;
@@ -136,19 +141,35 @@ export function buildReflectionPrompt(params: BuildReflectionPromptParams): stri
           .join('\n')
       : 'none';
 
+  const existingKeysBlock =
+    params.existingMemoryNotes && params.existingMemoryNotes.length > 0
+      ? params.existingMemoryNotes
+          .map((n) => `- [${n.scope}/${n.category}] ${n.key}`)
+          .join('\n')
+      : 'none';
+
   return `You are the offline self-evolution & memory consolidation engine for bot "${params.botName}" (${params.botId}).
 Analyze the recent conversation transcript and current MEMORY.md / USER.md, then output strictly valid JSON matching the schema.
 
 Guidelines:
-1. Only extract durable, high-signal facts into memory_ops and user_profile_ops (avoid transient chatter).
-2. Propose a new skill (skill_proposals) or rule (rule_proposals) ONLY if a genuinely reusable multi-step workflow or important lesson/pitfall was newly discovered in [NEW] messages (or when no watermark markers are present). Otherwise leave those arrays empty.
-3. STRICT ANTI-DUPLICATION:
+1. DURABLE FACTS ONLY — SKIP VOLATILE & EPHEMERAL DATA:
+   - Only extract stable, cross-session facts (durable preferences, identity/schedule, confirmed architecture/invariants, canonical paths/hosts/ports, active long-term pitfalls) into memory_ops and user_profile_ops.
+   - STRICTLY DO NOT record: transient chatter, one-off user requests, volatile live values (quotas, balances, remaining days, current patch versions, online/offline status), temporary outages or debugging transcripts, uncommitted/pending/in-progress states, short-term postponements ("push back a few days"), commit SHAs / PR changelogs / test counts / line counts, or meta-discussions about memory cleanup itself.
+   - Put reusable multi-step procedures and config runbooks into skill_proposals / rule_proposals rather than bloating memory_ops.
+   - When nothing truly durable changed, leave memory_ops and user_profile_ops EMPTY ([]).
+2. UPDATE IN PLACE — NEVER FORK DUPLICATE KEYS:
+   - Before emitting ANY upsert, check the full Existing Memory Keys Index below (MEMORY.md below may be truncated).
+   - If a key already covers the same repo, host, service, subscription, bug, or preference, REUSE its EXACT "key" (and matching scope) to overwrite it with the latest concise state. Do NOT invent a sibling key or append date suffixes (e.g. "_20261230").
+   - If an existing note is clearly obsolete, superseded, or resolved/fixed, emit op="delete" for that old key (or merge into the canonical key and delete the duplicate).
+   - Keep each memory note dense and concise — current state + exact pointer, not a changelog.
+3. Propose a new skill (skill_proposals) or rule (rule_proposals) ONLY if a genuinely reusable multi-step workflow or important lesson/pitfall was newly discovered in [NEW] messages (or when no watermark markers are present). Otherwise leave those arrays empty.
+4. STRICT ANTI-DUPLICATION (SKILLS & RULES):
    - Do NOT create a new rule/skill under a different slug for a lesson already covered by Existing Rules, Existing Private Skills, or Recent Proposals below.
    - If an existing rule truly needs a concrete refinement, reuse its EXACT existing name; otherwise emit NOTHING.
    - NEVER re-propose something that is already [pending] or was [rejected] by the user.
    - Treat [ALREADY_REFLECTED] messages strictly as background context — do NOT re-extract proposals from them.
-4. ${languageRule}
-5. Existing private skills: ${params.existingSkills.join(', ') || 'none'}.
+5. ${languageRule}
+6. Existing private skills: ${params.existingSkills.join(', ') || 'none'}.
 
 Existing Rules (.agents/rules/):
 ${rulesBlock}
@@ -156,11 +177,14 @@ ${rulesBlock}
 Recent Proposals (pending / applied / rejected):
 ${proposalsBlock}
 
+Existing Memory Keys Index (FULL list — always reuse exact keys for in-place updates):
+${existingKeysBlock}
+
 Current USER.md:
-${params.userMd.slice(0, 2500)}
+${params.userMd.slice(0, 3000)}
 
 Current MEMORY.md:
-${params.memoryMd.slice(0, 3500)}
+${params.memoryMd.slice(0, 6000)}
 
 Recent Transcript:
 ${transcriptText}`;
@@ -414,12 +438,18 @@ export class EvolutionEngine {
           rationale: p.rationale,
         }));
 
+      const existingMemoryNotes = store.listMemoryNotes().map((n) => ({
+        scope: n.scope,
+        category: n.category,
+        key: n.key,
+      }));
       const prompt = buildReflectionPrompt({
         botName: bot.name,
         botId: bot.id,
         configuredLanguage: bot.evolution.language,
         existingSkills,
         existingRules,
+        existingMemoryNotes,
         recentProposals,
         lastReflectedMessageId,
         userMd: user,
