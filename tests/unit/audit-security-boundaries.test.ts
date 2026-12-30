@@ -398,18 +398,19 @@ describe('Deep Audit — Security, Fail-Closed & Isolation Boundaries', () => {
     }
   });
 
-  it('H-1: buildHeadlessArgs propagates full bot isolation and sandbox flags', () => {
+  it('H-1: buildHeadlessArgs propagates supported sandbox/add-dir flags and omits ACP-only flags', () => {
     const args = buildHeadlessArgs({
       botId: 'iso-bot',
       prompt: 'hello',
       geminiDir: '/tmp/iso/.gemini-isolated',
+      appDataDir: '/tmp/iso/.gemini-isolated/antigravity-cli',
       includeDefaultCustomizations: false,
       sandbox: true,
       extraDirs: ['/tmp/extra1'],
     });
-    expect(args).toContain('--include-default-customizations=false');
-    expect(args).toContain('--gemini-dir');
-    expect(args[args.indexOf('--gemini-dir') + 1]).toBe('/tmp/iso/.gemini-isolated');
+    expect(args).not.toContain('--include-default-customizations=false');
+    expect(args).not.toContain('--gemini-dir');
+    expect(args).not.toContain('--app-data-dir');
     expect(args).toContain('--sandbox');
     expect(args).toContain('--add-dir');
     expect(args[args.indexOf('--add-dir') + 1]).toBe('/tmp/extra1');

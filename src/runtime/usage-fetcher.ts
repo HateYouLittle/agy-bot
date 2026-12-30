@@ -1,8 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { BotRegistry } from '../bots/bot-registry.js';
-import { detectAgyBinary, getBotPaths } from '../config/paths.js';
+import { detectAgyBinary } from '../config/paths.js';
 import { loadGlobalConfig } from '../config/store.js';
 
 export interface AgyUsageBucket {
@@ -32,8 +30,11 @@ export interface AgyUsageResult {
 export interface FetchAgyUsageOptions {
   customHome?: string;
   botId?: string;
+  /** @deprecated ACP-only flags; ignored by `agy usage` which rejects them. */
   geminiDir?: string;
+  /** @deprecated ACP-only flags; ignored by `agy usage` which rejects them. */
   appDataDir?: string;
+  /** @deprecated ACP-only flags; ignored by `agy usage` which rejects them. */
   includeDefaultCustomizations?: boolean;
   agyBinary?: string;
   cwd?: string;
@@ -228,40 +229,9 @@ export async function fetchAgyUsage(options?: FetchAgyUsageOptions): Promise<Agy
   const cwd = options?.cwd && existsSync(options.cwd) ? options.cwd : undefined;
   const timeoutMs = options?.timeoutMs ?? 30_000;
 
-  let geminiDir = options?.geminiDir;
-  let appDataDir = options?.appDataDir;
-  let includeDefaultCustomizations = options?.includeDefaultCustomizations;
-
-  if (options?.botId) {
-    try {
-      const bot = new BotRegistry(options.customHome).getBot(options.botId);
-      const botPaths = getBotPaths(options.botId, options.customHome);
-      const hasExplicitDir = options.geminiDir !== undefined || options.appDataDir !== undefined;
-      if (!hasExplicitDir) {
-        if (bot.isolation.shieldHostGeminiConfig) {
-          geminiDir = botPaths.geminiIsolatedDir;
-        } else {
-          appDataDir = join(botPaths.geminiIsolatedDir, 'antigravity-cli');
-        }
-      }
-      if (includeDefaultCustomizations === undefined) {
-        includeDefaultCustomizations = bot.isolation.includeDefaultCustomizations;
-      }
-    } catch {
-      // Allow usage fetch even if bot config cannot be loaded
-    }
-  }
-
+  // Note: `agy usage` only supports --json / --output-format; ACP-only flags
+  // (`--include-default-customizations`, `--gemini-dir`, `--app-data-dir`) fail validation.
   const args = ['usage', '--json'];
-  if (includeDefaultCustomizations === false) {
-    args.push('--include-default-customizations=false');
-  }
-  if (geminiDir) {
-    args.push('--gemini-dir', geminiDir);
-  }
-  if (appDataDir) {
-    args.push('--app-data-dir', appDataDir);
-  }
 
   return await new Promise<AgyUsageResult>((resolve, reject) => {
     const proc = spawn(agyBin, args, {

@@ -1,5 +1,4 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { detectAgyBinary, getBotPaths } from '../config/paths.js';
@@ -23,8 +22,11 @@ export interface RunHeadlessOptions {
   skipPermissions?: boolean;
   timeoutMs?: number;
   customHome?: string;
+  /** @deprecated ACP-only flags; ignored by `agy -p` which rejects them with exit code 2. */
   geminiDir?: string;
+  /** @deprecated ACP-only flags; ignored by `agy -p` which rejects them with exit code 2. */
   appDataDir?: string;
+  /** @deprecated ACP-only flags; ignored by `agy -p` which rejects them with exit code 2. */
   includeDefaultCustomizations?: boolean;
   sandbox?: boolean;
   extraDirs?: string[];
@@ -69,15 +71,9 @@ export function buildHeadlessArgs(options: RunHeadlessOptions): string[] {
   if (options.jsonSchema) {
     args.push('--json-schema', JSON.stringify(options.jsonSchema));
   }
-  if (options.includeDefaultCustomizations === false) {
-    args.push('--include-default-customizations=false');
-  }
-  if (options.geminiDir) {
-    args.push('--gemini-dir', options.geminiDir);
-  }
-  if (options.appDataDir) {
-    args.push('--app-data-dir', options.appDataDir);
-  }
+  // Note: `agy -p` (print mode) does not accept ACP-only isolation flags
+  // (`--include-default-customizations`, `--gemini-dir`, `--app-data-dir`);
+  // passing them causes `agy` to exit with code 2 ("flags provided but not defined").
   if (options.sandbox) {
     args.push('--sandbox');
   }
@@ -124,21 +120,8 @@ export async function runHeadlessStructured<T = unknown>(
   let effectiveOptions: RunHeadlessOptions = options;
   try {
     const bot = new BotRegistry(options.customHome).getBot(options.botId);
-    const hasExplicitDir = options.geminiDir !== undefined || options.appDataDir !== undefined;
     effectiveOptions = {
       ...options,
-      geminiDir: hasExplicitDir
-        ? options.geminiDir
-        : bot.isolation.shieldHostGeminiConfig
-          ? botPaths.geminiIsolatedDir
-          : undefined,
-      appDataDir: hasExplicitDir
-        ? options.appDataDir
-        : bot.isolation.shieldHostGeminiConfig
-          ? undefined
-          : join(botPaths.geminiIsolatedDir, 'antigravity-cli'),
-      includeDefaultCustomizations:
-        options.includeDefaultCustomizations ?? bot.isolation.includeDefaultCustomizations,
       sandbox: options.sandbox ?? bot.runtime.sandbox,
       extraDirs: options.extraDirs ?? bot.runtime.extraDirs,
     };
