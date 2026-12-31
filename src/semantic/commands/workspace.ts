@@ -141,25 +141,30 @@ export async function handleRollbackCommand(
   args: string,
 ): Promise<void> {
   const git = new GitVersioner(adapter.botId, ctx.deps.customHome);
-  if (!args || args === 'log') {
-    const commits = git.log(8);
-    if (commits.length === 0) {
-      await adapter.sendText(target, '暂无 Git 快照记录。');
+  try {
+    if (!args || args === 'log') {
+      const commits = git.log(8);
+      if (commits.length === 0) {
+        await adapter.sendText(target, '暂无 Git 快照记录。');
+        return;
+      }
+      const list = commits
+        .map((c, i) => `${i}. \`${c.shortSha}\` ${c.message} (${c.date.slice(0, 16)})`)
+        .join('\n');
+      await adapter.sendStatusCard(
+        target,
+        '演化快照历史（发送 /rollback <序号或SHA> 回滚）',
+        list,
+      );
       return;
     }
-    const list = commits
-      .map((c, i) => `${i}. \`${c.shortSha}\` ${c.message} (${c.date.slice(0, 16)})`)
-      .join('\n');
-    await adapter.sendStatusCard(
+    const { targetSha, commitSha } = git.rollback(args);
+    await adapter.sendText(
       target,
-      '演化快照历史（发送 /rollback <序号或SHA> 回滚）',
-      list,
+      `⏪ 已回滚 Bot 状态至 \`${targetSha.slice(0, 7)}\`${commitSha ? `（新快照 \`${commitSha.slice(0, 7)}\`）` : ''}。\n建议发送 \`/new\` 以全新上下文加载回滚后的技能与记忆。`,
     );
-    return;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await adapter.sendText(target, `❌ 回滚失败：${msg}`);
   }
-  const { targetSha, commitSha } = git.rollback(args);
-  await adapter.sendText(
-    target,
-    `⏪ 已回滚 Bot 状态至 \`${targetSha.slice(0, 7)}\`${commitSha ? `（新快照 \`${commitSha.slice(0, 7)}\`）` : ''}。\n建议发送 \`/new\` 以全新上下文加载回滚后的技能与记忆。`,
-  );
 }

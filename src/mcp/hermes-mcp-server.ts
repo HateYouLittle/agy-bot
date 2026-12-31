@@ -8,7 +8,8 @@ import { z } from 'zod';
 import { BotRegistry } from '../bots/bot-registry.js';
 import type { BotConfig } from '../config/schema.js';
 import { getBotPaths } from '../config/paths.js';
-import { ProposalManager } from '../evolution/proposal-manager.js';
+import { BotIdSchema } from '../config/schema.js';
+import { buildSkillMarkdown, ProposalManager } from '../evolution/proposal-manager.js';
 import { syncBotMemoryMarkdown } from '../memory/markdown-sync.js';
 import { BotSqliteStore } from '../memory/sqlite-store.js';
 
@@ -27,6 +28,7 @@ function parseCliArgs(argv: string[]): { botId: string; customHome?: string } {
   if (!botId) {
     throw new Error('hermes-mcp-server requires --bot-id or AGY_BOT_ID');
   }
+  BotIdSchema.parse(botId);
   return { botId, customHome };
 }
 
@@ -77,14 +79,16 @@ async function notifyControlPlane(
   const token = process.env.AGY_BOT_CONTROL_TOKEN;
   if (!baseUrl || !token) return;
   try {
-    await fetch(`${baseUrl}${endpoint}`, {
+    const resp = await fetch(`${baseUrl}${endpoint}`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
     });
+    await resp.body?.cancel().catch(() => undefined);
   } catch {
     // Non-fatal: SQLite state still holds the record
   }
@@ -471,6 +475,7 @@ function registerDelegationTools(
 }
 
 export function createHermesMcpServer(botId: string, customHome?: string): McpServer {
+  BotIdSchema.parse(botId);
   const server = new McpServer({
     name: `hermes-memory-${botId}`,
     version: '0.1.0',
@@ -479,6 +484,26 @@ export function createHermesMcpServer(botId: string, customHome?: string): McpSe
   const store = BotSqliteStore.forBot(botId, customHome);
   const proposalManager = new ProposalManager(customHome);
   const chatKey = process.env.AGY_BOT_CHAT_KEY ?? null;
+
+  let storeClosed = false;
+  const closeStoreOnce = () => {
+    if (storeClosed) return;
+    storeClosed = true;
+    try {
+      store.close();
+    } catch {
+      // ignore close errors during shutdown
+    }
+  };
+
+  const originalClose = server.close.bind(server);
+  server.close = async () => {
+    try {
+      await originalClose();
+    } finally {
+      closeStoreOnce();
+    }
+  };
 
   server.tool(
     'memory_read',
@@ -616,9 +641,7 @@ export function createHermesMcpServer(botId: string, customHome?: string): McpSe
       rationale: z.string().min(1),
     },
     async ({ name, description, content, rationale }) => {
-      const fullContent = content.trimStart().startsWith('---')
-        ? content
-        : `---\nname: ${name}\ndescription: ${description}\n---\n\n${content}\n`;
+      const fullContent = buildSkillMarkdown(name, description, content);
       const res = proposalManager.createOrApplyProposal({
         botId,
         targetType: 'skill_create',
@@ -747,5 +770,22 @@ if (isEntrypoint) {
   const { botId, customHome } = parseCliArgs(process.argv.slice(2));
   const server = createHermesMcpServer(botId, customHome);
   const transport = new StdioServerTransport();
+  let shuttingDown = false;
+  const shutdown = (exitCode?: number) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void server
+      .close()
+      .catch(() => undefined)
+      .finally(() => {
+        if (exitCode !== undefined) {
+          process.exit(exitCode);
+        }
+      });
+  };
+  transport.onclose = () => shutdown();
+  process.once('SIGINT', () => shutdown(0));
+  process.once('SIGTERM', () => shutdown(0));
+  process.stdin.once('end', () => shutdown());
   await server.connect(transport);
 }

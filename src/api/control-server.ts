@@ -51,6 +51,9 @@ export interface ControlEventEntry {
 const MAX_LOG_ENTRIES = 300;
 const MAX_EVENT_HISTORY = 100;
 const SSE_HEARTBEAT_MS = 25_000;
+const MAX_SSE_CLIENTS = 32;
+const MAX_SSE_BACKPRESSURE_BYTES = 512 * 1024;
+const BODY_READ_TIMEOUT_MS = 30_000;
 
 function inferLogLevel(msg: string): ControlLogLevel {
   const lower = msg.toLowerCase();
@@ -233,6 +236,7 @@ export interface ControlServerOptions {
   onDrainShutdown?: () => Promise<void> | void;
   fetchUsage?: () => Promise<AgyUsageResult>;
   onReloadChannels?: (botId?: string) => Promise<{ started: string[]; stopped: string[] }>;
+  allowedHosts?: string[];
 }
 
 const VALID_TASK_KINDS = new Set<TaskKind>(['im_turn', 'cron', 'webhook', 'delegation']);
@@ -337,8 +341,98 @@ function validateInternalBotId(
 const MAX_BODY_BYTES = 512 * 1024;
 
 function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   res.writeHead(statusCode, { 'content-type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(data));
+}
+
+function isValidControlToken(token: unknown): token is string {
+  if (typeof token !== 'string') return false;
+  const trimmed = token.trim();
+  return trimmed.length >= 16 && !/^0+$/.test(trimmed);
+}
+
+function isLoopbackBindHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === 'localhost' ||
+    normalized === '::1' ||
+    normalized === '[::1]'
+  );
+}
+
+function extractHostnameFromHostHeader(hostHeader: string): string | null {
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed || /[\s/@\\]/.test(trimmed)) return null;
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx < 0) return null;
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest && !/^:\d+$/.test(rest)) return null;
+    return trimmed.slice(1, closeIdx);
+  }
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx >= 0) {
+    const port = trimmed.slice(colonIdx + 1);
+    if (!/^\d+$/.test(port)) return null;
+    return trimmed.slice(0, colonIdx);
+  }
+  return trimmed;
+}
+
+function isAllowedLoopbackHostHeader(
+  hostHeader: string | undefined,
+  extraAllowedHosts?: string[],
+): boolean {
+  if (!hostHeader) return false;
+  const hostname = extractHostnameFromHostHeader(hostHeader);
+  if (!hostname) return false;
+  if (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1') {
+    return true;
+  }
+  if (extraAllowedHosts && extraAllowedHosts.length > 0) {
+    return extraAllowedHosts.some((allowed) => allowed.trim().toLowerCase() === hostname);
+  }
+  return false;
+}
+
+function parseRollbackRef(rawRef: unknown): string | number {
+  if (rawRef === undefined || rawRef === null) return 1;
+  if (typeof rawRef === 'number') {
+    if (!Number.isInteger(rawRef) || rawRef < 1 || rawRef > 1000) {
+      throw new WebhookHttpError(400, 'Rollback ref number must be an integer between 1 and 1000');
+    }
+    return rawRef;
+  }
+  if (typeof rawRef === 'string') {
+    const trimmed = rawRef.trim();
+    if (!trimmed) {
+      throw new WebhookHttpError(400, 'Rollback ref must not be empty');
+    }
+    if (
+      trimmed.startsWith('-') ||
+      trimmed.includes('..') ||
+      trimmed.includes('@{') ||
+      !/^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}$/.test(trimmed)
+    ) {
+      throw new WebhookHttpError(400, 'Invalid rollback ref format');
+    }
+    return trimmed;
+  }
+  throw new WebhookHttpError(400, 'Invalid rollback ref');
+}
+
+function classifyErrorStatus(err: unknown): number {
+  const message = err instanceof Error ? err.message : String(err);
+  if (/not found/i.test(message)) return 404;
+  if (/already exists/i.test(message)) return 409;
+  if (
+    /invalid|required|must be|cannot|unsupported|out of range|cron|timezone|unknown/i.test(message)
+  ) {
+    return 400;
+  }
+  return 500;
 }
 
 function safeTokenEquals(a: string, b: string): boolean {
@@ -348,24 +442,80 @@ function safeTokenEquals(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
-async function readRawBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) {
-      throw new WebhookHttpError(413, `Payload exceeds maximum size of ${maxBytes} bytes`);
-    }
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks);
+async function readRawBody(
+  req: IncomingMessage,
+  maxBytes = MAX_BODY_BYTES,
+  timeoutMs = BODY_READ_TIMEOUT_MS,
+): Promise<Buffer> {
+  return await new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      const err = new WebhookHttpError(408, 'Request body read timed out');
+      fail(err);
+      req.destroy();
+    }, timeoutMs);
+    timer.unref?.();
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        fail(new WebhookHttpError(413, `Payload exceeds maximum size of ${maxBytes} bytes`));
+        req.pause();
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks, total));
+    };
+
+    const onError = (err: Error) => {
+      fail(err);
+    };
+
+    const onAborted = () => {
+      fail(new WebhookHttpError(400, 'Request body stream aborted'));
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+  });
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const raw = (await readRawBody(req)).toString('utf8').trim();
   if (!raw) return {};
-  return JSON.parse(raw) as Record<string, unknown>;
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new WebhookHttpError(400, 'JSON request body must be a plain object');
+  }
+  return parsed as Record<string, unknown>;
 }
 
 function redactSecretRef(value: string): string {
@@ -397,13 +547,35 @@ export class ControlPlaneServer {
   private sseHeartbeat: NodeJS.Timeout | null = null;
   private readonly logBuffer: ControlLogEntry[] = [];
   private readonly eventHistory: ControlEventEntry[] = [];
+  private readonly writeLocks = new Map<string, Promise<void>>();
   private logSeq = 0;
   private eventSeq = 0;
   private boundPort = 0;
+  private boundHost = '127.0.0.1';
+  private boundAllowedHosts: string[] = [];
   private cachedUsage: { data: AgyUsageResult; fetchedAt: number } | null = null;
   private inFlightUsage: Promise<AgyUsageResult> | null = null;
 
   constructor(private readonly options: ControlServerOptions) {}
+
+  private async withWriteLock<T>(key: string, fn: () => Promise<T> | T): Promise<T> {
+    const prev = this.writeLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const queued = prev.then(() => current);
+    this.writeLocks.set(key, queued);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.writeLocks.get(key) === queued) {
+        this.writeLocks.delete(key);
+      }
+    }
+  }
 
   get port(): number {
     return this.boundPort;
@@ -455,19 +627,45 @@ export class ControlPlaneServer {
     return this.eventHistory.slice(-clamped);
   }
 
+  private pruneDeadSseClients(): void {
+    for (const res of Array.from(this.sseClients)) {
+      if (res.destroyed || res.writableEnded) {
+        this.sseClients.delete(res);
+      }
+    }
+  }
+
+  private writeSsePayload(res: ServerResponse, payload: string): void {
+    if (res.destroyed || res.writableEnded) {
+      this.sseClients.delete(res);
+      return;
+    }
+    if (res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
+      this.sseClients.delete(res);
+      try {
+        res.destroy();
+      } catch {
+        // ignore destroy failure
+      }
+      return;
+    }
+    try {
+      res.write(payload);
+    } catch {
+      this.sseClients.delete(res);
+      try {
+        res.destroy();
+      } catch {
+        // ignore destroy failure
+      }
+    }
+  }
+
   private broadcastSse(type: string, data: unknown): void {
     if (this.sseClients.size === 0) return;
     const payload = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of Array.from(this.sseClients)) {
-      if (res.destroyed || res.writableEnded) {
-        this.sseClients.delete(res);
-        continue;
-      }
-      try {
-        res.write(payload);
-      } catch {
-        this.sseClients.delete(res);
-      }
+      this.writeSsePayload(res, payload);
     }
   }
 
@@ -489,9 +687,24 @@ export class ControlPlaneServer {
     const cfg = loadGlobalConfig(this.options.customHome);
     if (!cfg.controlPlane.enabled || this.server) return;
 
+    this.boundHost = cfg.controlPlane.host;
+    this.boundAllowedHosts = cfg.controlPlane.allowedHosts ?? [];
+    if (!isValidControlToken(cfg.controlPlane.token)) {
+      this.appendLog(
+        '[control-plane] error: controlPlane.token is missing, shorter than 16 chars, or an all-zero placeholder; protected routes will fail closed',
+        { level: 'error', source: 'control-plane' },
+      );
+    }
+
     this.server = createServer((req, res) => {
       void this.handleRequest(req, res, cfg.controlPlane.token).catch((err) => {
         if (err instanceof WebhookHttpError) {
+          if (err.statusCode === 413) {
+            res.setHeader('connection', 'close');
+            res.once('finish', () => {
+              req.destroy();
+            });
+          }
           sendJson(res, err.statusCode, { error: err.message });
           return;
         }
@@ -505,7 +718,8 @@ export class ControlPlaneServer {
           });
           return;
         }
-        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+        const statusCode = classifyErrorStatus(err);
+        sendJson(res, statusCode, { error: err instanceof Error ? err.message : String(err) });
       });
     });
     // Disable Node's default 300s requestTimeout so long synchronous delegations are not aborted mid-flight
@@ -524,15 +738,7 @@ export class ControlPlaneServer {
 
     this.sseHeartbeat = setInterval(() => {
       for (const res of Array.from(this.sseClients)) {
-        if (res.destroyed || res.writableEnded) {
-          this.sseClients.delete(res);
-          continue;
-        }
-        try {
-          res.write(': ping\n\n');
-        } catch {
-          this.sseClients.delete(res);
-        }
+        this.writeSsePayload(res, ': ping\n\n');
       }
     }, SSE_HEARTBEAT_MS);
     this.sseHeartbeat.unref?.();
@@ -543,14 +749,27 @@ export class ControlPlaneServer {
       clearInterval(this.sseHeartbeat);
       this.sseHeartbeat = null;
     }
-    for (const res of this.sseClients) {
-      res.end();
+    for (const res of Array.from(this.sseClients)) {
+      try {
+        res.end();
+      } catch {
+        // ignore end error
+      }
+      if (!res.destroyed) {
+        try {
+          res.destroy();
+        } catch {
+          // ignore destroy error
+        }
+      }
     }
     this.sseClients.clear();
     if (!this.server) return;
     const srv = this.server;
     this.server = null;
-    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    const closePromise = new Promise<void>((resolve) => srv.close(() => resolve()));
+    srv.closeAllConnections?.();
+    await closePromise;
   }
 
   private async getUsage(forceRefresh: boolean): Promise<AgyUsageResult> {
@@ -577,6 +796,19 @@ export class ControlPlaneServer {
     res: ServerResponse,
     expectedToken: string,
   ): Promise<void> {
+    // DNS Rebinding protection when bound to loopback interfaces
+    if (isLoopbackBindHost(this.boundHost)) {
+      const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+      const allowedHosts =
+        this.boundAllowedHosts.length > 0 || (this.options.allowedHosts?.length ?? 0) > 0
+          ? [...this.boundAllowedHosts, ...(this.options.allowedHosts ?? [])]
+          : undefined;
+      if (!isAllowedLoopbackHostHeader(hostHeader, allowedHosts)) {
+        sendJson(res, 403, { error: 'Forbidden Host header' });
+        return;
+      }
+    }
+
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const path = url.pathname;
     const method = (req.method ?? 'GET').toUpperCase();
@@ -619,11 +851,14 @@ export class ControlPlaneServer {
       return;
     }
 
+    if (!isValidControlToken(expectedToken)) {
+      sendJson(res, 503, { error: 'Control plane authentication is not properly configured' });
+      return;
+    }
+
     const authHeader = req.headers.authorization ?? '';
     const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const queryToken = path === '/api/v1/events' ? (url.searchParams.get('token') ?? '').trim() : '';
-    const suppliedToken = bearerToken || queryToken;
-    if (!suppliedToken || !safeTokenEquals(suppliedToken, expectedToken)) {
+    if (!bearerToken || !safeTokenEquals(bearerToken, expectedToken)) {
       sendJson(res, 401, { error: 'Unauthorized' });
       return;
     }
@@ -633,15 +868,27 @@ export class ControlPlaneServer {
     const pm = new ProposalManager(this.options.customHome);
 
     if (path === '/api/v1/events' && method === 'GET') {
+      this.pruneDeadSseClients();
+      if (this.sseClients.size >= MAX_SSE_CLIENTS) {
+        sendJson(res, 429, { error: 'Too many active SSE connections' });
+        return;
+      }
+      req.setTimeout(0);
+      res.setTimeout(0);
       res.writeHead(200, {
         'content-type': 'text/event-stream',
-        'cache-control': 'no-cache',
+        'cache-control': 'no-cache, no-store',
         connection: 'keep-alive',
         'x-accel-buffering': 'no',
       });
-      res.write('event: ready\ndata: {"ok":true}\n\n');
       this.sseClients.add(res);
-      req.on('close', () => this.sseClients.delete(res));
+      const cleanup = () => {
+        this.sseClients.delete(res);
+      };
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      res.on('error', cleanup);
+      this.writeSsePayload(res, 'event: ready\ndata: {"ok":true}\n\n');
       return;
     }
 
@@ -873,25 +1120,27 @@ export class ControlPlaneServer {
             }
           }
         }
-        const updated = registry.updateBot(botId, (bot) => {
-          const parsed = BotConfigSchema.parse({
-            ...bot,
-            ...(typeof body.name === 'string' ? { name: body.name } : {}),
-            ...(typeof body.description === 'string' ? { description: body.description } : {}),
-            runtime: mergeRuntimePatch(bot.runtime, runtimePatch),
-            evolution: { ...bot.evolution, ...evolutionPatch },
-            hindsight: { ...bot.hindsight, ...hindsightPatch },
-            delegation: { ...bot.delegation, ...delegationPatch },
-          });
-          if (pendingHindsightSecret) {
-            upsertHomeEnvSecret(
-              pendingHindsightSecret.envKey,
-              pendingHindsightSecret.value,
-              this.options.customHome,
-            );
-          }
-          return parsed;
-        });
+        const updated = await this.withWriteLock(`bot:${botId}`, () =>
+          registry.updateBot(botId, (bot) => {
+            const parsed = BotConfigSchema.parse({
+              ...bot,
+              ...(typeof body.name === 'string' ? { name: body.name } : {}),
+              ...(typeof body.description === 'string' ? { description: body.description } : {}),
+              runtime: mergeRuntimePatch(bot.runtime, runtimePatch),
+              evolution: { ...bot.evolution, ...evolutionPatch },
+              hindsight: { ...bot.hindsight, ...hindsightPatch },
+              delegation: { ...bot.delegation, ...delegationPatch },
+            });
+            if (pendingHindsightSecret) {
+              upsertHomeEnvSecret(
+                pendingHindsightSecret.envKey,
+                pendingHindsightSecret.value,
+                this.options.customHome,
+              );
+            }
+            return parsed;
+          }),
+        );
         sendJson(res, 200, { bot: redactBotForApi(updated) });
         return;
       }
@@ -999,7 +1248,24 @@ export class ControlPlaneServer {
       }
 
       if (!sub && method === 'DELETE') {
-        registry.deleteBot(botId);
+        await this.withWriteLock(`bot:${botId}`, async () => {
+          if (!registry.hasBot(botId)) {
+            throw new WebhookHttpError(404, `Bot "${botId}" not found`);
+          }
+          const storeWithClose = this.options.sessionStore as SessionStore & {
+            closeBot?: (id: string) => void;
+          };
+          storeWithClose.closeBot?.(botId);
+          registry.deleteBot(botId);
+          try {
+            await this.options.onReloadChannels?.(botId);
+          } catch (err) {
+            this.appendLog(
+              `[control-plane] warn: channel reload after deleting bot "${botId}" failed: ${err instanceof Error ? err.message : String(err)}`,
+              { level: 'warn', source: 'control-plane' },
+            );
+          }
+        });
         sendJson(res, 200, { deleted: true });
         return;
       }
@@ -1007,10 +1273,13 @@ export class ControlPlaneServer {
       if (sub === 'channels' && method === 'POST') {
         const body = await readJsonBody(req);
         const channel = ChannelBindingSchema.parse(body);
-        const updated = registry.addChannel(botId, channel);
-        const reload = this.options.onReloadChannels
-          ? await this.options.onReloadChannels(botId)
-          : undefined;
+        const { updated, reload } = await this.withWriteLock(`bot:${botId}`, async () => {
+          const nextBot = registry.addChannel(botId, channel);
+          const nextReload = this.options.onReloadChannels
+            ? await this.options.onReloadChannels(botId)
+            : undefined;
+          return { updated: nextBot, reload: nextReload };
+        });
         sendJson(res, 201, { bot: redactBotForApi(updated), reload });
         return;
       }
@@ -1026,10 +1295,12 @@ export class ControlPlaneServer {
         if (typeof body.soul === 'string') patch.soul = body.soul;
         if (typeof body.user === 'string') patch.user = body.user;
         if (typeof body.memory === 'string') patch.memory = body.memory;
-        const result = registry.writeIdentityFiles(
-          botId,
-          patch,
-          '[console] Update identity markdown files via Web Console',
+        const result = await this.withWriteLock(`bot:${botId}`, () =>
+          registry.writeIdentityFiles(
+            botId,
+            patch,
+            '[console] Update identity markdown files via Web Console',
+          ),
         );
         sendJson(res, 200, result);
         return;
@@ -1044,9 +1315,13 @@ export class ControlPlaneServer {
 
       if (sub === 'rollback' && method === 'POST') {
         const body = await readJsonBody(req);
-        const ref = typeof body.ref === 'string' && body.ref.trim() ? body.ref.trim() : 1;
-        const result = new GitVersioner(botId, this.options.customHome).rollback(ref);
-        new WorkspaceSync(this.options.customHome).syncBotWorkspace(registry.getBot(botId));
+        const ref = parseRollbackRef(body.ref);
+        const result = await this.withWriteLock(`bot:${botId}`, () => {
+          const bot = registry.getBot(botId);
+          const rollbackRes = new GitVersioner(botId, this.options.customHome).rollback(ref);
+          new WorkspaceSync(this.options.customHome).syncBotWorkspace(registry.getBot(bot.id));
+          return rollbackRes;
+        });
         sendJson(res, 200, result);
         return;
       }
@@ -1082,18 +1357,21 @@ export class ControlPlaneServer {
           sendJson(res, 400, { error: 'Fields "scope" (memory|user), "key", and "content" are required' });
           return;
         }
-        registry.getBot(botId);
-        const store = this.options.sessionStore.getStore(botId);
-        const note = store.upsertMemoryNote({ scope, category, key, content, salience });
-        syncBotMemoryMarkdown(botId, store, {
-          customHome: this.options.customHome,
-          commitGit: true,
-          commitMessage: `[console] Upsert ${scope} note "${key}"`,
+        const payload = await this.withWriteLock(`bot:${botId}`, () => {
+          registry.getBot(botId);
+          const store = this.options.sessionStore.getStore(botId);
+          const note = store.upsertMemoryNote({ scope, category, key, content, salience });
+          syncBotMemoryMarkdown(botId, store, {
+            customHome: this.options.customHome,
+            commitGit: true,
+            commitMessage: `[console] Upsert ${scope} note "${key}"`,
+          });
+          const health = analyzeMemoryHealth(botId, store, { customHome: this.options.customHome });
+          const identity = registry.readIdentityFiles(botId);
+          return { note, health, identity };
         });
-        const health = analyzeMemoryHealth(botId, store, { customHome: this.options.customHome });
-        const identity = registry.readIdentityFiles(botId);
         this.emitEvent({ type: 'memory_updated', data: { botId, action: 'upsert', scope, key } });
-        sendJson(res, 200, { note, health, identity });
+        sendJson(res, 200, payload);
         return;
       }
 
@@ -1107,22 +1385,27 @@ export class ControlPlaneServer {
           sendJson(res, 400, { error: 'Invalid URL-encoded note key' });
           return;
         }
-        registry.getBot(botId);
-        const store = this.options.sessionStore.getStore(botId);
-        const deleted = store.deleteMemoryNote(keyOrId, scope);
-        if (!deleted) {
-          sendJson(res, 404, { error: `Memory note "${keyOrId}" not found in scope "${scope}"` });
-          return;
-        }
-        syncBotMemoryMarkdown(botId, store, {
-          customHome: this.options.customHome,
-          commitGit: true,
-          commitMessage: `[console] Delete ${scope} note "${keyOrId}"`,
+        const payload = await this.withWriteLock(`bot:${botId}`, () => {
+          registry.getBot(botId);
+          const store = this.options.sessionStore.getStore(botId);
+          const deleted = store.deleteMemoryNote(keyOrId, scope);
+          if (!deleted) {
+            throw new WebhookHttpError(
+              404,
+              `Memory note "${keyOrId}" not found in scope "${scope}"`,
+            );
+          }
+          syncBotMemoryMarkdown(botId, store, {
+            customHome: this.options.customHome,
+            commitGit: true,
+            commitMessage: `[console] Delete ${scope} note "${keyOrId}"`,
+          });
+          const health = analyzeMemoryHealth(botId, store, { customHome: this.options.customHome });
+          const identity = registry.readIdentityFiles(botId);
+          return { deleted: true, health, identity };
         });
-        const health = analyzeMemoryHealth(botId, store, { customHome: this.options.customHome });
-        const identity = registry.readIdentityFiles(botId);
         this.emitEvent({ type: 'memory_updated', data: { botId, action: 'delete', scope, key: keyOrId } });
-        sendJson(res, 200, { deleted: true, health, identity });
+        sendJson(res, 200, payload);
         return;
       }
 
@@ -1150,11 +1433,12 @@ export class ControlPlaneServer {
       if (propAction && method === 'POST') {
         const pid = propAction[1];
         const act = propAction[2];
-        const store = this.options.sessionStore.getStore(botId);
-        const updated =
-          act === 'approve'
+        const updated = await this.withWriteLock(`bot:${botId}`, () => {
+          const store = this.options.sessionStore.getStore(botId);
+          return act === 'approve'
             ? pm.applyProposal(botId, pid, store)
             : pm.rejectProposal(botId, pid, store);
+        });
         sendJson(res, 200, { proposal: updated });
         return;
       }
@@ -1167,32 +1451,47 @@ export class ControlPlaneServer {
 
       if (sub === 'hooks' && method === 'POST') {
         const body = await readJsonBody(req);
-        const rawId = String(body.id ?? '').trim();
-        let secretInput = typeof body.secret === 'string' ? body.secret.trim() : '';
-        let generatedSecret: string | undefined;
-        if (!secretInput) {
-          generatedSecret = randomBytes(24).toString('hex');
-          secretInput = generatedSecret;
-        }
-        let secretRef = secretInput;
-        if (!secretRef.startsWith('env:')) {
+        const result = await this.withWriteLock(`bot:${botId}`, async () => {
+          const currentBot = registry.getBot(botId);
+          const rawId = String(body.id ?? '').trim();
+          let secretInput = typeof body.secret === 'string' ? body.secret.trim() : '';
+          let generatedSecret: string | undefined;
+          if (!secretInput) {
+            generatedSecret = randomBytes(24).toString('hex');
+            secretInput = generatedSecret;
+          }
+          const needsEnvWrite = !secretInput.startsWith('env:');
           const envKey = `WEBHOOK_SECRET_${botId}_${rawId}`
             .toUpperCase()
             .replace(/[^A-Z0-9_]/g, '_');
-          secretRef = upsertHomeEnvSecret(envKey, secretInput, this.options.customHome);
-        }
-        const endpoint = WebhookEndpointSchema.parse({
-          ...body,
-          id: rawId,
-          name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : rawId,
-          secret: secretRef,
+          const prospectiveSecretRef = needsEnvWrite ? `env:${envKey}` : secretInput;
+
+          // Validate full schema & duplicate conflict BEFORE touching .env
+          const endpoint = WebhookEndpointSchema.parse({
+            ...body,
+            id: rawId,
+            name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : rawId,
+            secret: prospectiveSecretRef,
+          });
+          if (currentBot.webhooks.some((w) => w.id === endpoint.id)) {
+            throw new WebhookHttpError(409, `Webhook "${endpoint.id}" already exists on bot "${botId}"`);
+          }
+
+          let finalSecretRef = endpoint.secret;
+          if (needsEnvWrite) {
+            finalSecretRef = await this.withWriteLock('env:home', () =>
+              upsertHomeEnvSecret(envKey, secretInput, this.options.customHome),
+            );
+          }
+          const finalEndpoint = { ...endpoint, secret: finalSecretRef };
+          const updated = registry.addWebhook(botId, finalEndpoint);
+          return {
+            webhook: { ...finalEndpoint, secret: redactSecretRef(finalEndpoint.secret) },
+            generatedSecret,
+            bot: redactBotForApi(updated),
+          };
         });
-        const updated = registry.addWebhook(botId, endpoint);
-        sendJson(res, 201, {
-          webhook: { ...endpoint, secret: redactSecretRef(endpoint.secret) },
-          generatedSecret,
-          bot: redactBotForApi(updated),
-        });
+        sendJson(res, 201, result);
         return;
       }
 
@@ -1208,47 +1507,61 @@ export class ControlPlaneServer {
       if (hookItemMatch && method === 'PATCH') {
         const hookId = hookItemMatch[1];
         const body = await readJsonBody(req);
-        let updatedEndpoint: BotConfig['webhooks'][number] | null = null;
-        const updatedBot = registry.updateBot(botId, (bot) => {
-          const idx = bot.webhooks.findIndex((w) => w.id === hookId);
+        const result = await this.withWriteLock(`bot:${botId}`, async () => {
+          const currentBot = registry.getBot(botId);
+          const idx = currentBot.webhooks.findIndex((w) => w.id === hookId);
           if (idx === -1) {
             throw new WebhookHttpError(404, `Webhook "${hookId}" not found on bot "${botId}"`);
           }
-          const existing = bot.webhooks[idx];
-          let secretRef = existing.secret;
-          if (typeof body.secret === 'string' && body.secret.trim()) {
-            const rawSecret = body.secret.trim();
-            if (rawSecret.startsWith('env:')) {
-              secretRef = rawSecret;
-            } else {
-              const envKey = `WEBHOOK_SECRET_${botId}_${hookId}`
-                .toUpperCase()
-                .replace(/[^A-Z0-9_]/g, '_');
-              secretRef = upsertHomeEnvSecret(envKey, rawSecret, this.options.customHome);
-            }
-          }
+          const existing = currentBot.webhooks[idx];
+          const rawSecret = typeof body.secret === 'string' ? body.secret.trim() : '';
+          const needsEnvWrite = Boolean(rawSecret && !rawSecret.startsWith('env:'));
+          const envKey = `WEBHOOK_SECRET_${botId}_${hookId}`
+            .toUpperCase()
+            .replace(/[^A-Z0-9_]/g, '_');
+          const prospectiveSecretRef = rawSecret
+            ? needsEnvWrite
+              ? `env:${envKey}`
+              : rawSecret
+            : existing.secret;
+
+          // Validate full schema BEFORE touching .env
           const parsed = WebhookEndpointSchema.parse({
             ...existing,
             ...body,
             id: existing.id,
-            secret: secretRef,
+            secret: prospectiveSecretRef,
           });
-          updatedEndpoint = parsed;
-          const nextHooks = [...bot.webhooks];
-          nextHooks[idx] = parsed;
-          return { ...bot, webhooks: nextHooks };
+
+          let finalSecretRef = parsed.secret;
+          if (needsEnvWrite) {
+            finalSecretRef = await this.withWriteLock('env:home', () =>
+              upsertHomeEnvSecret(envKey, rawSecret, this.options.customHome),
+            );
+          }
+          const finalEndpoint = { ...parsed, secret: finalSecretRef };
+          const updatedBot = registry.updateBot(botId, (bot) => {
+            const targetIdx = bot.webhooks.findIndex((w) => w.id === hookId);
+            if (targetIdx === -1) {
+              throw new WebhookHttpError(404, `Webhook "${hookId}" not found on bot "${botId}"`);
+            }
+            const nextHooks = [...bot.webhooks];
+            nextHooks[targetIdx] = finalEndpoint;
+            return { ...bot, webhooks: nextHooks };
+          });
+          return {
+            webhook: { ...finalEndpoint, secret: redactSecretRef(finalEndpoint.secret) },
+            bot: redactBotForApi(updatedBot),
+          };
         });
-        sendJson(res, 200, {
-          webhook: updatedEndpoint
-            ? { ...(updatedEndpoint as BotConfig['webhooks'][number]), secret: redactSecretRef((updatedEndpoint as BotConfig['webhooks'][number]).secret) }
-            : null,
-          bot: redactBotForApi(updatedBot),
-        });
+        sendJson(res, 200, result);
         return;
       }
 
       if (hookItemMatch && method === 'DELETE') {
-        registry.removeWebhook(botId, hookItemMatch[1]);
+        await this.withWriteLock(`bot:${botId}`, () => {
+          registry.removeWebhook(botId, hookItemMatch[1]);
+        });
         sendJson(res, 200, { deleted: true, hookId: hookItemMatch[1] });
         return;
       }
@@ -1379,11 +1692,13 @@ export class ControlPlaneServer {
 
       if (sub === 'quota-alert' && method === 'PATCH') {
         const body = await readJsonBody(req);
-        const current = registry.getBot(botId).quotaAlert;
-        const parsed = QuotaAlertConfigSchema.parse({ ...current, ...body });
-        const updated = this.options.scheduler
-          ? this.options.scheduler.updateQuotaAlertConfig(botId, parsed)
-          : registry.updateBot(botId, (b) => ({ ...b, quotaAlert: parsed })).quotaAlert;
+        const updated = await this.withWriteLock(`bot:${botId}`, () => {
+          const current = registry.getBot(botId).quotaAlert;
+          const parsed = QuotaAlertConfigSchema.parse({ ...current, ...body });
+          return this.options.scheduler
+            ? this.options.scheduler.updateQuotaAlertConfig(botId, parsed)
+            : registry.updateBot(botId, (b) => ({ ...b, quotaAlert: parsed })).quotaAlert;
+        });
         sendJson(res, 200, { quotaAlert: updated });
         return;
       }

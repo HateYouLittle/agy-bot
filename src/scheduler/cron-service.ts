@@ -41,6 +41,7 @@ import {
 
 export interface PreflightResult {
   proceed: boolean;
+  failed?: boolean;
   stdout?: string;
   reason?: string;
 }
@@ -128,15 +129,28 @@ export function shouldSuppressCronOutput(output: string, silentToken?: string | 
   const trimmed = output.trim();
   if (!trimmed) return false;
   const custom = silentToken?.trim();
-  if (custom) {
-    return trimmed.toLowerCase().includes(custom.toLowerCase());
-  }
   const lowered = trimmed.toLowerCase();
+  if (custom) {
+    const tokenLower = custom.toLowerCase();
+    if (
+      lowered === tokenLower ||
+      lowered.startsWith(`${tokenLower}\n`) ||
+      lowered.startsWith(`${tokenLower} `) ||
+      lowered.endsWith(`\n${tokenLower}`) ||
+      lowered.endsWith(` ${tokenLower}`)
+    ) {
+      return true;
+    }
+    return trimmed.split(/\r?\n/).some((line) => line.trim().toLowerCase() === tokenLower);
+  }
+  const defaultLower = DEFAULT_SILENT_TOKEN.toLowerCase();
   return (
-    lowered === DEFAULT_SILENT_TOKEN.toLowerCase() ||
+    lowered === defaultLower ||
     lowered === 'no_alert' ||
-    lowered.startsWith(`${DEFAULT_SILENT_TOKEN.toLowerCase()}\n`) ||
-    lowered.startsWith(`${DEFAULT_SILENT_TOKEN.toLowerCase()} `)
+    lowered.startsWith(`${defaultLower}\n`) ||
+    lowered.startsWith(`${defaultLower} `) ||
+    lowered.endsWith(`\n${defaultLower}`) ||
+    trimmed.split(/\r?\n/).some((line) => line.trim().toLowerCase() === defaultLower)
   );
 }
 
@@ -152,18 +166,59 @@ function defaultRunPreflight(cmd: string, cwd: string): Promise<PreflightResult>
       },
       (err, stdout, stderr) => {
         if (!err) {
-          resolve({ proceed: true, stdout: stdout.trim() });
+          resolve({ proceed: true, failed: false, stdout: stdout.trim() });
           return;
         }
+        const execErr = err as NodeJS.ErrnoException & {
+          killed?: boolean;
+          signal?: NodeJS.Signals | null;
+          code?: number | string;
+        };
+        const isNormalNonZeroSkip =
+          typeof execErr.code === 'number' &&
+          execErr.code >= 1 &&
+          execErr.code <= 125 &&
+          !execErr.killed &&
+          !execErr.signal;
         const detail = stderr.trim() || stdout.trim() || err.message;
         resolve({
           proceed: false,
+          failed: !isNormalNonZeroSkip,
           stdout: stdout.trim(),
           reason: detail.slice(0, 300),
         });
       },
     );
   });
+}
+
+async function runWithConcurrency(
+  tasks: Array<() => Promise<void>>,
+  limit: number,
+): Promise<void> {
+  if (tasks.length === 0) return;
+  let index = 0;
+  const workerCount = Math.min(Math.max(1, limit), tasks.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (index < tasks.length) {
+      const current = index;
+      index += 1;
+      await tasks[current]();
+    }
+  });
+  await Promise.allSettled(workers);
+}
+
+function safeComputeNextRunAt(
+  schedule: string,
+  afterMs: number,
+  timezone: string,
+): number | null {
+  try {
+    return getNextRunAt(schedule, afterMs, timezone);
+  } catch {
+    return null;
+  }
 }
 
 function truncateSummary(text: string, maxChars = MAX_CRON_RESULT_CHARS): string {
@@ -190,6 +245,7 @@ function parseChatKey(chatKey: string): {
 export class SchedulerService {
   private timer: NodeJS.Timeout | null = null;
   private ticking = false;
+  private stopped = false;
   private readonly runningJobs = new Set<string>();
   private readonly activeTaskControllers = new Map<string, AbortController>();
   private readonly lastQuotaCheckAt = new Map<string, number>();
@@ -203,6 +259,7 @@ export class SchedulerService {
 
   start(): void {
     if (this.timer) return;
+    this.stopped = false;
     const intervalMs = this.options.tickIntervalMs ?? 30_000;
     this.timer = setInterval(() => {
       void this.tick();
@@ -212,6 +269,7 @@ export class SchedulerService {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -541,7 +599,7 @@ export class SchedulerService {
   // ── Scheduler Loop ───────────────────────────────────────────────────────
 
   async tick(overrideNowMs?: number): Promise<{ jobsTriggered: number; quotaChecksRun: number }> {
-    if (this.ticking) return { jobsTriggered: 0, quotaChecksRun: 0 };
+    if (this.stopped || this.ticking) return { jobsTriggered: 0, quotaChecksRun: 0 };
     if (this.options.drainer?.isDraining()) {
       this.log('[scheduler] skipping tick while gateway is draining');
       return { jobsTriggered: 0, quotaChecksRun: 0 };
@@ -553,8 +611,10 @@ export class SchedulerService {
     try {
       const nowMs = overrideNowMs ?? this.nowFn();
       const bots = new BotRegistry(this.options.customHome).listBots();
+      const tasks: Array<() => Promise<void>> = [];
 
       for (const bot of bots) {
+        if (this.stopped) break;
         if (this.options.drainer?.isDraining()) {
           this.log('[scheduler] stopping tick early because gateway entered drain mode');
           break;
@@ -563,11 +623,13 @@ export class SchedulerService {
         const jobs = store.listCronJobs({ enabledOnly: true });
 
         for (const job of jobs) {
+          if (this.stopped) break;
           if (this.options.drainer?.isDraining()) {
             this.log(`[scheduler] skipping remaining cron jobs for ${bot.id} while draining`);
             break;
           }
-          if (this.runningJobs.has(`${bot.id}:${job.id}`)) continue;
+          const runKey = `${bot.id}:${job.id}`;
+          if (this.runningJobs.has(runKey)) continue;
 
           // Backfill nextRunAt if missing
           if (job.nextRunAt === null) {
@@ -584,33 +646,57 @@ export class SchedulerService {
 
           if (job.nextRunAt <= nowMs) {
             // Advance nextRunAt immediately before launching execution to prevent duplicate triggers
-            const next = getNextRunAt(job.schedule, nowMs, job.timezone);
+            let next: number | null;
+            try {
+              next = getNextRunAt(job.schedule, nowMs, job.timezone);
+            } catch (err) {
+              this.log(
+                `[cron:${bot.id}:${job.id}] invalid schedule "${job.schedule}": ${err instanceof Error ? err.message : String(err)}`,
+              );
+              continue;
+            }
             const updatedJob = store.updateCronJob(job.id, { nextRunAt: next }) ?? {
               ...job,
               nextRunAt: next,
             };
             jobsTriggered += 1;
-            await this.executeJob(bot.id, updatedJob, { manual: false });
+            const botId = bot.id;
+            tasks.push(async () => {
+              if (this.stopped || this.runningJobs.has(runKey)) return;
+              try {
+                await this.executeJob(botId, updatedJob, { manual: false });
+              } catch (err) {
+                this.log(
+                  `[cron:${botId}:${updatedJob.id}] tick execution error: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+            });
           }
         }
 
         // Periodic quota alert check per bot
-        if (bot.quotaAlert.enabled) {
+        if (!this.stopped && bot.quotaAlert.enabled) {
           const intervalMs = bot.quotaAlert.checkIntervalMinutes * 60_000;
           const lastChecked = this.lastQuotaCheckAt.get(bot.id) ?? 0;
           if (lastChecked === 0 || nowMs - lastChecked >= intervalMs) {
             this.lastQuotaCheckAt.set(bot.id, nowMs);
             quotaChecksRun += 1;
-            try {
-              await this.checkQuotaAlertsForBot(bot.id, { now: new Date(nowMs) });
-            } catch (err) {
-              this.log(
-                `[quota-alert:${bot.id}] check error: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            }
+            const botId = bot.id;
+            tasks.push(async () => {
+              if (this.stopped) return;
+              try {
+                await this.checkQuotaAlertsForBot(botId, { now: new Date(nowMs) });
+              } catch (err) {
+                this.log(
+                  `[quota-alert:${botId}] check error: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+            });
           }
         }
       }
+
+      await runWithConcurrency(tasks, 4);
     } finally {
       this.ticking = false;
     }
@@ -619,6 +705,59 @@ export class SchedulerService {
   }
 
   // ── Internal Execution & Delivery ────────────────────────────────────────
+
+  private persistCronOutcome(
+    store: ReturnType<SessionStore['getStore']>,
+    job: CronJobRecord,
+    opts: { manual: boolean },
+    outcome: {
+      startedAt: number;
+      finishedAt: number;
+      status: 'ok' | 'skipped' | 'error';
+      summary?: string | null;
+      error?: string | null;
+      recomputeNextRunAt: boolean;
+    },
+  ): CronJobRecord | null {
+    const latest = store.getCronJob(job.id);
+    if (!latest) {
+      return null;
+    }
+    const patch: Parameters<typeof store.updateCronJob>[1] = {
+      lastRunAt: outcome.finishedAt,
+      lastStatus: outcome.status,
+      lastError: outcome.error ?? null,
+    };
+    if (outcome.summary !== undefined) {
+      patch.lastSummary = outcome.summary ? outcome.summary.slice(0, 400) : null;
+    }
+    if (outcome.recomputeNextRunAt) {
+      if (!latest.enabled) {
+        patch.nextRunAt = null;
+      } else if (opts.manual) {
+        patch.nextRunAt =
+          latest.nextRunAt ??
+          safeComputeNextRunAt(latest.schedule, outcome.finishedAt, latest.timezone);
+      } else {
+        patch.nextRunAt = safeComputeNextRunAt(
+          latest.schedule,
+          outcome.finishedAt,
+          latest.timezone,
+        );
+      }
+    }
+
+    const updated = store.updateCronJob(latest.id, patch) ?? latest;
+    store.recordCronRun({
+      jobId: latest.id,
+      startedAt: outcome.startedAt,
+      finishedAt: outcome.finishedAt,
+      status: outcome.status,
+      summary: outcome.summary ? outcome.summary.slice(0, 600) : null,
+      error: outcome.error ? outcome.error.slice(0, 500) : null,
+    });
+    return updated;
+  }
 
   private async executeJob(
     botId: string,
@@ -666,30 +805,30 @@ export class SchedulerService {
       // Optional lightweight preflight gate (zero LLM token cost when condition is not met)
       let preflightStdout = '';
       if (job.preflightCmd) {
+        const bot = new BotRegistry(this.options.customHome).getBot(botId);
+        if (bot.runtime.approvalPolicy === 'strict' || bot.runtime.sandbox === true) {
+          throw new Error(
+            '当前 Bot 启用了 strict 审批或 sandbox 隔离，拒绝执行宿主 shell preflightCmd',
+          );
+        }
         const workspaceDir = getBotPaths(botId, this.options.customHome).workspaceDir;
         const preflightRunner = this.options.runPreflight ?? defaultRunPreflight;
         const gate = await preflightRunner(job.preflightCmd, workspaceDir);
         if (!gate.proceed) {
+          if (gate.failed) {
+            throw new Error(`Preflight 执行失败${gate.reason ? `：${gate.reason}` : ''}`);
+          }
           const finishedAt = this.nowFn();
           const skipSummary = `Preflight 静默跳过${gate.reason ? `：${gate.reason}` : ''}`;
-          const nextRunAt = job.enabled
-            ? getNextRunAt(job.schedule, finishedAt, job.timezone)
-            : null;
           const updated =
-            store.updateCronJob(job.id, {
-              lastRunAt: finishedAt,
-              lastStatus: 'skipped',
-              lastError: null,
-              lastSummary: skipSummary.slice(0, 400),
-              nextRunAt: opts.manual ? job.nextRunAt ?? nextRunAt : nextRunAt,
+            this.persistCronOutcome(store, job, opts, {
+              startedAt,
+              finishedAt,
+              status: 'skipped',
+              summary: skipSummary,
+              error: null,
+              recomputeNextRunAt: true,
             }) ?? job;
-          store.recordCronRun({
-            jobId: job.id,
-            startedAt,
-            finishedAt,
-            status: 'skipped',
-            summary: skipSummary.slice(0, 600),
-          });
           store.finishTaskRun(task.taskId, {
             status: 'succeeded',
             durationMs: Math.max(0, finishedAt - startedAt),
@@ -708,53 +847,21 @@ export class SchedulerService {
       let summary = '';
       let delivered = false;
       let sentMessageId: string | null = null;
-      const target: DeliveryTarget = {
-        channelId: job.channelId,
-        channelType: 'feishu',
-        chatId: job.chatId,
-        chatType: job.chatType,
-        chatKey: job.threadId
-          ? `${job.channelId}:${job.chatType}:${job.chatId}:${job.threadId}`
-          : `${job.channelId}:${job.chatType}:${job.chatId}`,
-        threadId: job.threadId ?? undefined,
-      };
-      const delivery = this.resolveNotificationDelivery(botId, target);
+      let usagePayload: AgyUsageResult | undefined;
+      let promptFooter = '';
+      let promptSuppressed = false;
+      let pendingArtifacts: ReturnType<typeof store.claimPendingOutboundArtifacts> = [];
 
       if (job.jobType === 'usage_report') {
-        const usage = await this.loadUsage(botId);
-        summary = truncateSummary(formatUsageMarkdown(usage));
-        if (delivery) {
-          sentMessageId = await this.deliverWithRetry(async () => {
-            if (delivery.adapter.sendUsageCard) {
-              const ref = await delivery.adapter.sendUsageCard(delivery.target, usage);
-              return ref?.messageId || null;
-            }
-            const id = await delivery.adapter.sendStatusCard(
-              delivery.target,
-              `⏰ ${job.name}`,
-              summary,
-            );
-            return typeof id === 'string' ? id : null;
-          });
-          delivered = true;
-        }
+        usagePayload = await this.loadUsage(botId);
+        const tz = normalizeTimeZone(job.timezone);
+        summary = truncateSummary(formatUsageMarkdown(usagePayload, { timeZone: tz }));
       } else if (job.jobType === 'text') {
         summary = truncateSummary(
           preflightStdout && job.prompt.includes('{{preflight}}')
             ? job.prompt.replaceAll('{{preflight}}', preflightStdout)
             : job.prompt,
         );
-        if (delivery) {
-          sentMessageId = await this.deliverWithRetry(async () => {
-            const id = await delivery.adapter.sendStatusCard(
-              delivery.target,
-              `⏰ 定时提醒 · ${job.name}`,
-              summary,
-            );
-            return typeof id === 'string' ? id : null;
-          });
-          delivered = true;
-        }
       } else {
         // jobType === 'prompt'
         const effectivePrompt =
@@ -822,30 +929,21 @@ export class SchedulerService {
           actualModel = effectiveModel ?? null;
         }
 
-        const pendingArtifacts = useAcp ? store.claimPendingOutboundArtifacts(artifactChatKey) : [];
-        const suppressed = shouldSuppressCronOutput(output, job.silentToken);
+        pendingArtifacts = useAcp ? store.claimPendingOutboundArtifacts(artifactChatKey) : [];
+        promptSuppressed = shouldSuppressCronOutput(output, job.silentToken);
 
-        if (suppressed && (!delivery || pendingArtifacts.length === 0)) {
+        if (promptSuppressed && pendingArtifacts.length === 0) {
           const finishedAt = this.nowFn();
           const skipSummary = `命中静默标记（${job.silentToken || DEFAULT_SILENT_TOKEN}），已静默跳过推送`;
-          const nextRunAt = job.enabled
-            ? getNextRunAt(job.schedule, finishedAt, job.timezone)
-            : null;
           const updated =
-            store.updateCronJob(job.id, {
-              lastRunAt: finishedAt,
-              lastStatus: 'skipped',
-              lastError: null,
-              lastSummary: skipSummary,
-              nextRunAt: opts.manual ? job.nextRunAt ?? nextRunAt : nextRunAt,
+            this.persistCronOutcome(store, job, opts, {
+              startedAt,
+              finishedAt,
+              status: 'skipped',
+              summary: skipSummary,
+              error: null,
+              recomputeNextRunAt: true,
             }) ?? job;
-          store.recordCronRun({
-            jobId: job.id,
-            startedAt,
-            finishedAt,
-            status: 'skipped',
-            summary: skipSummary,
-          });
           store.finishTaskRun(task.taskId, {
             status: 'succeeded',
             durationMs: taskDurationMs ?? Math.max(0, finishedAt - startedAt),
@@ -862,26 +960,122 @@ export class SchedulerService {
           return { job: updated, status: 'skipped', summary: skipSummary, delivered: false };
         }
 
-        if (!suppressed) {
+        if (!promptSuppressed) {
           summary = truncateSummary(output || '（任务已完成，无文本输出）');
-          if (delivery) {
-            const fallbackNote = fallbackReason ? ' · 已降级' : '';
-            const footer = `\n\n---\n_定时任务 \`${job.id}\` · \`${job.schedule}\`${effectiveModel ? ` · 模型 \`${effectiveModel}\`${fallbackNote}` : ''} · 直接引用回复可延续上下文_`;
-            sentMessageId = await this.deliverWithRetry(async () => {
-              const id = await delivery.adapter.sendStatusCard(
-                delivery.target,
-                `⏰ ${job.name}`,
-                `${summary}${footer}`,
-              );
-              return typeof id === 'string' ? id : null;
-            });
-            delivered = true;
-          }
+          const fallbackNote = fallbackReason ? ' · 已降级' : '';
+          promptFooter = `\n\n---\n_定时任务 \`${job.id}\` · \`${job.schedule}\`${effectiveModel ? ` · 模型 \`${effectiveModel}\`${fallbackNote}` : ''} · 直接引用回复可延续上下文_`;
         } else {
           summary = `命中静默标记（${job.silentToken || DEFAULT_SILENT_TOKEN}），已跳过文本推送并投递 ${pendingArtifacts.length} 个附件`;
         }
+      }
 
-        if (delivery && pendingArtifacts.length > 0) {
+      // Re-verify job still exists in DB before delivering and writing back
+      const latestBeforeDelivery = store.getCronJob(job.id);
+      if (!latestBeforeDelivery) {
+        const finishedAt = this.nowFn();
+        this.log(`[cron:${botId}:${job.id}] job was deleted while running; skipping delivery and DB writeback`);
+        store.finishTaskRun(task.taskId, {
+          status: 'succeeded',
+          durationMs: taskDurationMs ?? Math.max(0, finishedAt - startedAt),
+          actualModel,
+          fallbackReason,
+          toolCallsCount,
+          summary: '任务在执行期间已被删除，已跳过推送',
+          finishedAt,
+        });
+        return {
+          job,
+          status: 'skipped',
+          summary: '任务在执行期间已被删除，已跳过推送',
+          delivered: false,
+        };
+      }
+
+      const target: DeliveryTarget = {
+        channelId: latestBeforeDelivery.channelId,
+        channelType: 'feishu',
+        chatId: latestBeforeDelivery.chatId,
+        chatType: latestBeforeDelivery.chatType,
+        chatKey: latestBeforeDelivery.threadId
+          ? `${latestBeforeDelivery.channelId}:${latestBeforeDelivery.chatType}:${latestBeforeDelivery.chatId}:${latestBeforeDelivery.threadId}`
+          : `${latestBeforeDelivery.channelId}:${latestBeforeDelivery.chatType}:${latestBeforeDelivery.chatId}`,
+        threadId: latestBeforeDelivery.threadId ?? undefined,
+      };
+      const delivery = this.resolveNotificationDelivery(botId, target);
+
+      if (!delivery) {
+        const finishedAt = this.nowFn();
+        const deliveryError = `无法投递定时任务结果：未找到渠道 "${latestBeforeDelivery.channelId}" 或可用推送会话`;
+        this.log(`[cron:${botId}:${job.id}] ${deliveryError}`);
+        const updated =
+          this.persistCronOutcome(store, job, opts, {
+            startedAt,
+            finishedAt,
+            status: 'error',
+            summary,
+            error: deliveryError,
+            recomputeNextRunAt: true,
+          }) ?? latestBeforeDelivery;
+        store.finishTaskRun(task.taskId, {
+          status: 'failed',
+          durationMs: taskDurationMs ?? Math.max(0, finishedAt - startedAt),
+          actualModel,
+          fallbackReason,
+          toolCallsCount,
+          summary: summary.slice(0, 600),
+          errorMessage: deliveryError.slice(0, 500),
+          finishedAt,
+        });
+        this.options.onEvent?.({
+          type: 'cron_job_finished',
+          data: { botId, jobId: job.id, taskId: task.taskId, status: 'error', delivered: false, error: deliveryError },
+        });
+        return {
+          job: updated,
+          status: 'error',
+          summary,
+          error: deliveryError,
+          delivered: false,
+        };
+      }
+
+      if (job.jobType === 'usage_report' && usagePayload) {
+        sentMessageId = await this.deliverWithRetry(async () => {
+          if (delivery.adapter.sendUsageCard) {
+            const ref = await delivery.adapter.sendUsageCard(delivery.target, usagePayload);
+            return ref?.messageId || null;
+          }
+          const id = await delivery.adapter.sendStatusCard(
+            delivery.target,
+            `⏰ ${latestBeforeDelivery.name}`,
+            summary,
+          );
+          return typeof id === 'string' ? id : null;
+        });
+        delivered = true;
+      } else if (job.jobType === 'text') {
+        sentMessageId = await this.deliverWithRetry(async () => {
+          const id = await delivery.adapter.sendStatusCard(
+            delivery.target,
+            `⏰ 定时提醒 · ${latestBeforeDelivery.name}`,
+            summary,
+          );
+          return typeof id === 'string' ? id : null;
+        });
+        delivered = true;
+      } else {
+        if (!promptSuppressed) {
+          sentMessageId = await this.deliverWithRetry(async () => {
+            const id = await delivery.adapter.sendStatusCard(
+              delivery.target,
+              `⏰ ${latestBeforeDelivery.name}`,
+              `${summary}${promptFooter}`,
+            );
+            return typeof id === 'string' ? id : null;
+          });
+          delivered = true;
+        }
+        if (pendingArtifacts.length > 0) {
           for (const item of pendingArtifacts) {
             const detectedFormat = detectImageFormatFromFile(item.filePath);
             const artifactKind: 'image' | 'file' =
@@ -907,38 +1101,29 @@ export class SchedulerService {
       }
 
       const finishedAt = this.nowFn();
-      if (delivered && sentMessageId && delivery) {
+      if (delivered && sentMessageId) {
         store.recordBroadcastMessage({
           messageId: sentMessageId,
           channelId: delivery.adapter.channelId,
           chatId: delivery.target.chatId,
           kind: 'cron',
           sourceId: job.id,
-          title: job.name,
+          title: latestBeforeDelivery.name,
           summary,
-          meta: { schedule: job.schedule, jobType: job.jobType },
+          meta: { schedule: latestBeforeDelivery.schedule, jobType: latestBeforeDelivery.jobType },
           createdAt: finishedAt,
         });
       }
 
-      const nextRunAt = job.enabled
-        ? getNextRunAt(job.schedule, finishedAt, job.timezone)
-        : null;
       const updated =
-        store.updateCronJob(job.id, {
-          lastRunAt: finishedAt,
-          lastStatus: 'ok',
-          lastError: null,
-          lastSummary: summary.slice(0, 400),
-          nextRunAt: opts.manual ? job.nextRunAt ?? nextRunAt : nextRunAt,
-        }) ?? job;
-      store.recordCronRun({
-        jobId: job.id,
-        startedAt,
-        finishedAt,
-        status: 'ok',
-        summary: summary.slice(0, 600),
-      });
+        this.persistCronOutcome(store, job, opts, {
+          startedAt,
+          finishedAt,
+          status: 'ok',
+          summary,
+          error: null,
+          recomputeNextRunAt: true,
+        }) ?? latestBeforeDelivery;
       store.finishTaskRun(task.taskId, {
         status: 'succeeded',
         durationMs: taskDurationMs ?? Math.max(0, finishedAt - startedAt),
@@ -961,18 +1146,13 @@ export class SchedulerService {
       const interrupted = err instanceof DrainInProgressError;
       const taskStatus = cancelled ? 'cancelled' : interrupted ? 'interrupted' : 'failed';
       const updated =
-        store.updateCronJob(job.id, {
-          lastRunAt: finishedAt,
-          lastStatus: 'error',
-          lastError: errorMsg.slice(0, 500),
+        this.persistCronOutcome(store, job, opts, {
+          startedAt,
+          finishedAt,
+          status: 'error',
+          error: errorMsg.slice(0, 500),
+          recomputeNextRunAt: false,
         }) ?? job;
-      store.recordCronRun({
-        jobId: job.id,
-        startedAt,
-        finishedAt,
-        status: 'error',
-        error: errorMsg.slice(0, 500),
-      });
       store.finishTaskRun(task.taskId, {
         status: taskStatus,
         durationMs: taskDurationMs ?? Math.max(0, finishedAt - startedAt),
@@ -1047,6 +1227,7 @@ export class SchedulerService {
     }
     const workspaceDir = getBotPaths(botId, this.options.customHome).workspaceDir;
     return await fetchAgyUsage({
+      botId,
       customHome: this.options.customHome,
       cwd: existsSync(workspaceDir) ? workspaceDir : undefined,
     });

@@ -37,13 +37,25 @@ export interface WeixinQuoteDetails {
   updateTimeMs?: number | string | null;
 }
 
+const DEFAULT_TYPING_CHAT_KEY = '__default__';
+const MAX_TYPING_CHAT_ENTRIES = 1_000;
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function createSafeRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+function isSafeRecordKey(key: string): boolean {
+  return Boolean(key) && !FORBIDDEN_RECORD_KEYS.has(key);
+}
+
 function createEmptyState(): WeixinPersistedState {
   return {
     version: 1,
     tokenFingerprint: null,
     getUpdatesBuf: '',
     seenMessageIds: [],
-    contextTokens: {},
+    contextTokens: createSafeRecord<WeixinContextTokenEntry>(),
     recentOutbound: [],
   };
 }
@@ -59,13 +71,13 @@ function toFiniteInt(value: unknown): number | null {
 }
 
 function normalizeContextTokens(value: unknown): Record<string, WeixinContextTokenEntry> {
-  const result: Record<string, WeixinContextTokenEntry> = {};
+  const result = createSafeRecord<WeixinContextTokenEntry>();
   if (!value || typeof value !== 'object' || Array.isArray(value)) return result;
   for (const [userId, raw] of Object.entries(value as Record<string, unknown>)) {
     const id = nonEmptyString(userId);
     const entry = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
     const token = nonEmptyString(entry?.token);
-    if (!id || !token) continue;
+    if (!id || !isSafeRecordKey(id) || !token) continue;
     result[id] = {
       token,
       seq: toFiniteInt(entry?.seq) ?? 0,
@@ -82,8 +94,10 @@ function trimContextTokens(
   if (entries.length <= WEIXIN_CONTEXT_TOKEN_USER_LIMIT) return map;
   entries.sort((a, b) => a[1].updatedAt - b[1].updatedAt);
   const kept = entries.slice(entries.length - WEIXIN_CONTEXT_TOKEN_USER_LIMIT);
-  const next: Record<string, WeixinContextTokenEntry> = {};
-  for (const [id, entry] of kept) next[id] = entry;
+  const next = createSafeRecord<WeixinContextTokenEntry>();
+  for (const [id, entry] of kept) {
+    if (isSafeRecordKey(id)) next[id] = entry;
+  }
   return next;
 }
 
@@ -132,10 +146,33 @@ export function fingerprintWeixinToken(token: string): string {
 export class WeixinChannelStateStore {
   private state: WeixinPersistedState = createEmptyState();
   private writeQueue: Promise<void> = Promise.resolve();
+  private loadPromise: Promise<this> | null = null;
   private loaded = false;
 
-  typingTicket: string | null = null;
-  typingCooldownUntil = 0;
+  private readonly typingTicketsByChat = new Map<string, string>();
+  private readonly typingCooldownUntilByChat = new Map<string, number>();
+
+  get typingTicket(): string | null {
+    return this.typingTicketsByChat.get(DEFAULT_TYPING_CHAT_KEY) ?? null;
+  }
+
+  set typingTicket(value: string | null) {
+    const normalized = nonEmptyString(value);
+    if (normalized) this.typingTicketsByChat.set(DEFAULT_TYPING_CHAT_KEY, normalized);
+    else this.typingTicketsByChat.delete(DEFAULT_TYPING_CHAT_KEY);
+  }
+
+  get typingCooldownUntil(): number {
+    return this.typingCooldownUntilByChat.get(DEFAULT_TYPING_CHAT_KEY) ?? 0;
+  }
+
+  set typingCooldownUntil(value: number) {
+    if (Number.isFinite(value) && value > 0) {
+      this.typingCooldownUntilByChat.set(DEFAULT_TYPING_CHAT_KEY, value);
+    } else {
+      this.typingCooldownUntilByChat.delete(DEFAULT_TYPING_CHAT_KEY);
+    }
+  }
 
   constructor(readonly filePath: string) {}
 
@@ -146,6 +183,17 @@ export class WeixinChannelStateStore {
   }
 
   async load(): Promise<this> {
+    if (this.loadPromise) return await this.loadPromise;
+    const pending = this.performLoad().finally(() => {
+      if (this.loadPromise === pending) {
+        this.loadPromise = null;
+      }
+    });
+    this.loadPromise = pending;
+    return await pending;
+  }
+
+  private async performLoad(): Promise<this> {
     let needsPersist = false;
     if (existsSync(this.filePath)) {
       try {
@@ -171,7 +219,8 @@ export class WeixinChannelStateStore {
   }
 
   private async ensureLoaded(): Promise<void> {
-    if (!this.loaded) await this.load();
+    if (this.loaded) return;
+    await this.load();
   }
 
   private schedulePersist(): Promise<void> {
@@ -179,12 +228,7 @@ export class WeixinChannelStateStore {
     const operation = this.writeQueue
       .catch(() => undefined)
       .then(() => {
-        writeJsonAtomic(this.filePath, snapshot);
-        try {
-          chmodSync(this.filePath, 0o600);
-        } catch {
-          // ignore chmod failure on exotic filesystems
-        }
+        writeJsonAtomic(this.filePath, snapshot, { mode: 0o600 });
       });
     this.writeQueue = operation.then(
       () => undefined,
@@ -204,8 +248,10 @@ export class WeixinChannelStateStore {
     this.state.tokenFingerprint = fingerprint;
     // A replaced bot token must not reuse cursor/context/outbound state from the old login.
     this.state.getUpdatesBuf = '';
-    this.state.contextTokens = {};
+    this.state.contextTokens = createSafeRecord<WeixinContextTokenEntry>();
     this.state.recentOutbound = [];
+    this.typingTicketsByChat.clear();
+    this.typingCooldownUntilByChat.clear();
     await this.schedulePersist();
     return true;
   }
@@ -251,25 +297,28 @@ export class WeixinChannelStateStore {
     await this.ensureLoaded();
     const id = nonEmptyString(userId);
     const token = nonEmptyString(contextToken);
-    if (!id || !token) return;
-    const previous = this.state.contextTokens[id];
+    if (!id || !isSafeRecordKey(id) || !token) return;
+    const previous = Object.hasOwn(this.state.contextTokens, id)
+      ? this.state.contextTokens[id]
+      : undefined;
     const seq = toFiniteInt(seqOrTs);
     const effectiveSeq = seq ?? previous?.seq ?? 0;
+    const hasExplicitTimestamp = timestampMs !== undefined && Number.isFinite(timestampMs);
+    const updatedAt = hasExplicitTimestamp ? Math.trunc(timestampMs) : Date.now();
     if (previous) {
       if (seq !== null && previous.seq > 0 && seq < previous.seq) return;
       if (
-        seq === null &&
-        timestampMs !== undefined &&
-        Number.isFinite(timestampMs) &&
-        previous.updatedAt > timestampMs
+        seq !== null &&
+        seq === previous.seq &&
+        hasExplicitTimestamp &&
+        updatedAt <= previous.updatedAt
       ) {
         return;
       }
+      if (seq === null && hasExplicitTimestamp && previous.updatedAt > updatedAt) {
+        return;
+      }
     }
-    const updatedAt =
-      timestampMs !== undefined && Number.isFinite(timestampMs)
-        ? Math.trunc(timestampMs)
-        : Date.now();
     this.state.contextTokens[id] = {
       token,
       seq: effectiveSeq,
@@ -280,11 +329,19 @@ export class WeixinChannelStateStore {
   }
 
   getContextToken(userId: string): string | undefined {
-    return this.state.contextTokens[userId]?.token;
+    const id = nonEmptyString(userId);
+    if (!id || !isSafeRecordKey(id)) return undefined;
+    return Object.hasOwn(this.state.contextTokens, id)
+      ? this.state.contextTokens[id]?.token
+      : undefined;
   }
 
   getContextTokenEntry(userId: string): WeixinContextTokenEntry | undefined {
-    const entry = this.state.contextTokens[userId];
+    const id = nonEmptyString(userId);
+    if (!id || !isSafeRecordKey(id) || !Object.hasOwn(this.state.contextTokens, id)) {
+      return undefined;
+    }
+    const entry = this.state.contextTokens[id];
     return entry ? { ...entry } : undefined;
   }
 
@@ -334,29 +391,69 @@ export class WeixinChannelStateStore {
     return candidates.length === 1 ? candidates[0].text : null;
   }
 
-  getTypingTicket(): string | null {
-    return this.typingTicket;
+  private normalizeTypingChatKey(chatId?: string): string {
+    return nonEmptyString(chatId) ?? DEFAULT_TYPING_CHAT_KEY;
   }
 
-  setTypingTicket(ticket: string | null): void {
-    const value = nonEmptyString(ticket);
-    if (value) {
-      this.typingTicket = value;
-      this.typingCooldownUntil = 0;
+  private trimTypingMaps(): void {
+    while (this.typingTicketsByChat.size > MAX_TYPING_CHAT_ENTRIES) {
+      const oldest = this.typingTicketsByChat.keys().next().value;
+      if (oldest === undefined) break;
+      this.typingTicketsByChat.delete(oldest);
+    }
+    while (this.typingCooldownUntilByChat.size > MAX_TYPING_CHAT_ENTRIES) {
+      const oldest = this.typingCooldownUntilByChat.keys().next().value;
+      if (oldest === undefined) break;
+      this.typingCooldownUntilByChat.delete(oldest);
     }
   }
 
-  rememberTypingTicket(ticket: string | null): void {
-    this.setTypingTicket(ticket);
+  getTypingTicket(chatId?: string): string | null {
+    const key = this.normalizeTypingChatKey(chatId);
+    return this.typingTicketsByChat.get(key) ?? null;
   }
 
-  markTypingFailure(now = Date.now()): void {
-    this.typingTicket = null;
-    this.typingCooldownUntil = now + WEIXIN_TYPING_FAILURE_COOLDOWN_MS;
+  setTypingTicket(ticket: string | null, chatId?: string): void {
+    const key = this.normalizeTypingChatKey(chatId);
+    const value = nonEmptyString(ticket);
+    if (value) {
+      this.typingTicketsByChat.delete(key);
+      this.typingTicketsByChat.set(key, value);
+      this.typingCooldownUntilByChat.delete(key);
+      this.trimTypingMaps();
+    }
   }
 
-  isTypingOnCooldown(now = Date.now()): boolean {
-    return now < this.typingCooldownUntil;
+  rememberTypingTicket(ticket: string | null, chatId?: string): void {
+    this.setTypingTicket(ticket, chatId);
+  }
+
+  markTypingFailure(nowOrChatId?: number | string, now?: number): void {
+    const key =
+      typeof nowOrChatId === 'string'
+        ? this.normalizeTypingChatKey(nowOrChatId)
+        : DEFAULT_TYPING_CHAT_KEY;
+    const timestamp =
+      typeof nowOrChatId === 'number' ? nowOrChatId : (now ?? Date.now());
+    this.typingTicketsByChat.delete(key);
+    this.typingCooldownUntilByChat.delete(key);
+    this.typingCooldownUntilByChat.set(key, timestamp + WEIXIN_TYPING_FAILURE_COOLDOWN_MS);
+    this.trimTypingMaps();
+  }
+
+  isTypingOnCooldown(nowOrChatId?: number | string, now?: number): boolean {
+    const key =
+      typeof nowOrChatId === 'string'
+        ? this.normalizeTypingChatKey(nowOrChatId)
+        : DEFAULT_TYPING_CHAT_KEY;
+    const timestamp =
+      typeof nowOrChatId === 'number' ? nowOrChatId : (now ?? Date.now());
+    const until = this.typingCooldownUntilByChat.get(key) ?? 0;
+    if (until > 0 && timestamp >= until) {
+      this.typingCooldownUntilByChat.delete(key);
+      return false;
+    }
+    return timestamp < until;
   }
 
   snapshot(): WeixinPersistedState {

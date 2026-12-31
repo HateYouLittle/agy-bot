@@ -11,7 +11,7 @@ import type { ChannelAdapter, ChannelManager } from '../semantic/channel-adapter
 import type { SessionStore } from '../semantic/session-store.js';
 import type { CardActionEvent, DeliveryTarget, EvolutionProposalView } from '../semantic/types.js';
 import type { TurnCompletedHookPayload } from '../semantic/turn-coordinator.js';
-import { ProposalManager } from './proposal-manager.js';
+import { buildSkillMarkdown, ProposalManager } from './proposal-manager.js';
 import {
   analyzeMemoryHealth,
   compactBotMemory,
@@ -38,6 +38,11 @@ export interface BuildReflectionPromptParams {
   configuredLanguage?: string;
   existingSkills: string[];
   existingRules?: Array<{ name: string; preview: string }>;
+  existingMemoryNotes?: Array<{
+    scope: 'memory' | 'user';
+    category: string;
+    key: string;
+  }>;
   recentProposals?: Array<{
     status: string;
     targetType: string;
@@ -136,19 +141,35 @@ export function buildReflectionPrompt(params: BuildReflectionPromptParams): stri
           .join('\n')
       : 'none';
 
+  const existingKeysBlock =
+    params.existingMemoryNotes && params.existingMemoryNotes.length > 0
+      ? params.existingMemoryNotes
+          .map((n) => `- [${n.scope}/${n.category}] ${n.key}`)
+          .join('\n')
+      : 'none';
+
   return `You are the offline self-evolution & memory consolidation engine for bot "${params.botName}" (${params.botId}).
 Analyze the recent conversation transcript and current MEMORY.md / USER.md, then output strictly valid JSON matching the schema.
 
 Guidelines:
-1. Only extract durable, high-signal facts into memory_ops and user_profile_ops (avoid transient chatter).
-2. Propose a new skill (skill_proposals) or rule (rule_proposals) ONLY if a genuinely reusable multi-step workflow or important lesson/pitfall was newly discovered in [NEW] messages (or when no watermark markers are present). Otherwise leave those arrays empty.
-3. STRICT ANTI-DUPLICATION:
+1. DURABLE FACTS ONLY — SKIP VOLATILE & EPHEMERAL DATA:
+   - Only extract stable, cross-session facts (durable preferences, identity/schedule, confirmed architecture/invariants, canonical paths/hosts/ports, active long-term pitfalls) into memory_ops and user_profile_ops.
+   - STRICTLY DO NOT record: transient chatter, one-off user requests, volatile live values (quotas, balances, remaining days, current patch versions, online/offline status), temporary outages or debugging transcripts, uncommitted/pending/in-progress states, short-term postponements ("push back a few days"), commit SHAs / PR changelogs / test counts / line counts, or meta-discussions about memory cleanup itself.
+   - Put reusable multi-step procedures and config runbooks into skill_proposals / rule_proposals rather than bloating memory_ops.
+   - When nothing truly durable changed, leave memory_ops and user_profile_ops EMPTY ([]).
+2. UPDATE IN PLACE — NEVER FORK DUPLICATE KEYS:
+   - Before emitting ANY upsert, check the full Existing Memory Keys Index below (MEMORY.md below may be truncated).
+   - If a key already covers the same repo, host, service, subscription, bug, or preference, REUSE its EXACT "key" (and matching scope) to overwrite it with the latest concise state. Do NOT invent a sibling key or append date suffixes (e.g. "_20261230").
+   - If an existing note is clearly obsolete, superseded, or resolved/fixed, emit op="delete" for that old key (or merge into the canonical key and delete the duplicate).
+   - Keep each memory note dense and concise — current state + exact pointer, not a changelog.
+3. Propose a new skill (skill_proposals) or rule (rule_proposals) ONLY if a genuinely reusable multi-step workflow or important lesson/pitfall was newly discovered in [NEW] messages (or when no watermark markers are present). Otherwise leave those arrays empty.
+4. STRICT ANTI-DUPLICATION (SKILLS & RULES):
    - Do NOT create a new rule/skill under a different slug for a lesson already covered by Existing Rules, Existing Private Skills, or Recent Proposals below.
    - If an existing rule truly needs a concrete refinement, reuse its EXACT existing name; otherwise emit NOTHING.
    - NEVER re-propose something that is already [pending] or was [rejected] by the user.
    - Treat [ALREADY_REFLECTED] messages strictly as background context — do NOT re-extract proposals from them.
-4. ${languageRule}
-5. Existing private skills: ${params.existingSkills.join(', ') || 'none'}.
+5. ${languageRule}
+6. Existing private skills: ${params.existingSkills.join(', ') || 'none'}.
 
 Existing Rules (.agents/rules/):
 ${rulesBlock}
@@ -156,11 +177,14 @@ ${rulesBlock}
 Recent Proposals (pending / applied / rejected):
 ${proposalsBlock}
 
+Existing Memory Keys Index (FULL list — always reuse exact keys for in-place updates):
+${existingKeysBlock}
+
 Current USER.md:
-${params.userMd.slice(0, 2500)}
+${params.userMd.slice(0, 3000)}
 
 Current MEMORY.md:
-${params.memoryMd.slice(0, 3500)}
+${params.memoryMd.slice(0, 6000)}
 
 Recent Transcript:
 ${transcriptText}`;
@@ -178,9 +202,11 @@ export function resolveReflectionModel(
 }
 
 export class EvolutionEngine {
+  private static readonly MAX_CONCURRENT_HINDSIGHT_RETAINS = 4;
   private readonly proposalManager: ProposalManager;
   private readonly inFlight = new Set<string>();
   private readonly timers: NodeJS.Timeout[] = [];
+  private hindsightRetainInFlight = 0;
 
   constructor(private readonly options: EvolutionEngineOptions) {
     this.proposalManager = new ProposalManager(options.customHome);
@@ -194,13 +220,45 @@ export class EvolutionEngine {
       if (intervalMin > 0) {
         const timer = setInterval(() => {
           void (async () => {
-            await this.runReflection(bot.id).catch(() => undefined);
-            const store = this.options.sessionStore.getStore(bot.id);
-            const health = analyzeMemoryHealth(bot.id, store, {
-              customHome: this.options.customHome,
-            });
-            if (health.recommendCompact) {
-              await this.compactMemory(bot.id).catch(() => undefined);
+            try {
+              const registry = new BotRegistry(this.options.customHome);
+              if (!registry.hasBot(bot.id)) return;
+              await this.runReflection(bot.id).catch((err) => {
+                this.options.onEvent?.({
+                  type: 'evolution_background_error',
+                  data: {
+                    botId: bot.id,
+                    phase: 'reflection',
+                    error: err instanceof Error ? err.message : String(err),
+                  },
+                });
+              });
+              if (!registry.hasBot(bot.id)) return;
+              const store = this.options.sessionStore.getStore(bot.id);
+              const health = analyzeMemoryHealth(bot.id, store, {
+                customHome: this.options.customHome,
+              });
+              if (health.recommendCompact) {
+                await this.compactMemory(bot.id).catch((err) => {
+                  this.options.onEvent?.({
+                    type: 'evolution_background_error',
+                    data: {
+                      botId: bot.id,
+                      phase: 'compaction',
+                      error: err instanceof Error ? err.message : String(err),
+                    },
+                  });
+                });
+              }
+            } catch (err) {
+              this.options.onEvent?.({
+                type: 'evolution_background_error',
+                data: {
+                  botId: bot.id,
+                  phase: 'consolidator',
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              });
             }
           })();
         }, intervalMin * 60_000);
@@ -256,26 +314,59 @@ export class EvolutionEngine {
   }
 
   handleTurnCompleted(payload: TurnCompletedHookPayload): void {
-    const bot = new BotRegistry(this.options.customHome).getBot(payload.botId);
+    const registry = new BotRegistry(this.options.customHome);
+    if (!registry.hasBot(payload.botId)) return;
+    const bot = registry.getBot(payload.botId);
 
-    // Fire-and-forget semantic graph retention to Hindsight when enabled
+    // Bounded fire-and-forget semantic graph retention to Hindsight when enabled
     if (bot.hindsight.enabled && bot.hindsight.autoRetain) {
-      void retainHindsightTurn(bot.hindsight, {
-        botId: payload.botId,
-        sessionId: payload.sessionId,
-        chatKey: payload.chatKey,
-        userText: payload.userText,
-        assistantText: payload.assistantText,
-      })
-        .then((res) => {
-          if (res.retained) {
-            this.options.onEvent?.({
-              type: 'hindsight_retained',
-              data: { botId: payload.botId, bankId: bot.hindsight.bankId, sessionId: payload.sessionId },
-            });
-          }
+      if (this.hindsightRetainInFlight >= EvolutionEngine.MAX_CONCURRENT_HINDSIGHT_RETAINS) {
+        this.options.onEvent?.({
+          type: 'hindsight_retain_skipped',
+          data: {
+            botId: payload.botId,
+            sessionId: payload.sessionId,
+            reason: 'concurrency_limit',
+          },
+        });
+      } else {
+        this.hindsightRetainInFlight += 1;
+        void retainHindsightTurn(bot.hindsight, {
+          botId: payload.botId,
+          sessionId: payload.sessionId,
+          chatKey: payload.chatKey,
+          userText: payload.userText,
+          assistantText: payload.assistantText,
         })
-        .catch(() => undefined);
+          .then((res) => {
+            if (res.retained) {
+              this.options.onEvent?.({
+                type: 'hindsight_retained',
+                data: {
+                  botId: payload.botId,
+                  bankId: bot.hindsight.bankId,
+                  sessionId: payload.sessionId,
+                },
+              });
+            }
+          })
+          .catch((err) => {
+            const message = err instanceof Error ? err.message : String(err);
+            this.options.onEvent?.({
+              type: 'hindsight_retain_error',
+              data: {
+                botId: payload.botId,
+                bankId: bot.hindsight.bankId,
+                sessionId: payload.sessionId,
+                error: message,
+              },
+            });
+            console.warn(`[evolution] Hindsight retain failed for bot "${payload.botId}": ${message}`);
+          })
+          .finally(() => {
+            this.hindsightRetainInFlight = Math.max(0, this.hindsightRetainInFlight - 1);
+          });
+      }
     }
 
     if (!bot.evolution.reflectAfterComplexTurn) return;
@@ -283,7 +374,13 @@ export class EvolutionEngine {
     if (this.inFlight.has(payload.botId)) return;
 
     const target = this.resolveTargetFromChatKey(payload.botId, payload.chatKey);
-    void this.runReflection(payload.botId, target ?? undefined).catch(() => undefined);
+    void this.runReflection(payload.botId, target ?? undefined).catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      this.options.onEvent?.({
+        type: 'evolution_reflection_error',
+        data: { botId: payload.botId, error: message },
+      });
+    });
   }
 
   async runReflection(botId: string, notifyTarget?: DeliveryTarget): Promise<string> {
@@ -341,12 +438,18 @@ export class EvolutionEngine {
           rationale: p.rationale,
         }));
 
+      const existingMemoryNotes = store.listMemoryNotes().map((n) => ({
+        scope: n.scope,
+        category: n.category,
+        key: n.key,
+      }));
       const prompt = buildReflectionPrompt({
         botName: bot.name,
         botId: bot.id,
         configuredLanguage: bot.evolution.language,
         existingSkills,
         existingRules,
+        existingMemoryNotes,
         recentProposals,
         lastReflectedMessageId,
         userMd: user,
@@ -363,7 +466,11 @@ export class EvolutionEngine {
         customHome: this.options.customHome,
       });
 
-      const parsed = ReflectionOutputSchema.parse(result.structured_output ?? {});
+      if (result.structured_output === undefined || result.structured_output === null) {
+        throw new Error(`Reflection runner returned empty structured_output for bot "${botId}"`);
+      }
+
+      const parsed = ReflectionOutputSchema.parse(result.structured_output);
       const summary = await this.applyReflectionOutput(botId, parsed, notifyTarget);
       if (latestMessageId > lastReflectedMessageId) {
         store.setKv('last_reflected_message_id', String(latestMessageId));
@@ -425,39 +532,61 @@ export class EvolutionEngine {
     let skippedDuplicates = 0;
     if (bot.evolution.skillGovernance !== 'manual') {
       for (const sp of output.skill_proposals) {
-        const content = sp.content.trimStart().startsWith('---')
-          ? sp.content
-          : `---\nname: ${sp.name}\ndescription: ${sp.description || sp.rationale}\n---\n\n${sp.content}\n`;
-        const res = this.proposalManager.createOrApplyProposal({
-          botId,
-          targetType: sp.action === 'patch' ? 'skill_patch' : 'skill_create',
-          targetName: sp.name,
-          rationale: sp.rationale,
-          fullContent: content,
-          notifyChatKey: notifyTarget?.chatKey ?? null,
-          store,
-        });
-        if (res.proposal) {
-          createdProposals.push({ proposal: res.proposal, autoApplied: res.autoApplied });
-        } else if (res.skipped) {
-          skippedDuplicates += 1;
+        try {
+          const content = buildSkillMarkdown(sp.name, sp.description || sp.rationale, sp.content);
+          const res = this.proposalManager.createOrApplyProposal({
+            botId,
+            targetType: sp.action === 'patch' ? 'skill_patch' : 'skill_create',
+            targetName: sp.name,
+            rationale: sp.rationale,
+            fullContent: content,
+            notifyChatKey: notifyTarget?.chatKey ?? null,
+            store,
+          });
+          if (res.proposal) {
+            createdProposals.push({ proposal: res.proposal, autoApplied: res.autoApplied });
+          } else if (res.skipped) {
+            skippedDuplicates += 1;
+          }
+        } catch (err) {
+          this.options.onEvent?.({
+            type: 'evolution_proposal_invalid',
+            data: {
+              botId,
+              targetType: sp.action === 'patch' ? 'skill_patch' : 'skill_create',
+              targetName: sp.name,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          });
         }
       }
 
       for (const rp of output.rule_proposals) {
-        const res = this.proposalManager.createOrApplyProposal({
-          botId,
-          targetType: 'rule_update',
-          targetName: rp.name,
-          rationale: rp.rationale,
-          fullContent: rp.content,
-          notifyChatKey: notifyTarget?.chatKey ?? null,
-          store,
-        });
-        if (res.proposal) {
-          createdProposals.push({ proposal: res.proposal, autoApplied: res.autoApplied });
-        } else if (res.skipped) {
-          skippedDuplicates += 1;
+        try {
+          const res = this.proposalManager.createOrApplyProposal({
+            botId,
+            targetType: 'rule_update',
+            targetName: rp.name,
+            rationale: rp.rationale,
+            fullContent: rp.content,
+            notifyChatKey: notifyTarget?.chatKey ?? null,
+            store,
+          });
+          if (res.proposal) {
+            createdProposals.push({ proposal: res.proposal, autoApplied: res.autoApplied });
+          } else if (res.skipped) {
+            skippedDuplicates += 1;
+          }
+        } catch (err) {
+          this.options.onEvent?.({
+            type: 'evolution_proposal_invalid',
+            data: {
+              botId,
+              targetType: 'rule_update',
+              targetName: rp.name,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          });
         }
       }
     }
@@ -563,7 +692,14 @@ export class EvolutionEngine {
     action: CardActionEvent,
   ): Promise<Record<string, unknown>> {
     const act = String(action.value.action ?? '');
-    const botId = String(action.value.botId ?? adapter.botId);
+    const requestedBotId =
+      action.value.botId !== undefined && action.value.botId !== null
+        ? String(action.value.botId).trim()
+        : '';
+    if (requestedBotId && requestedBotId !== adapter.botId) {
+      return { toast: { type: 'error', content: '无权限操作其他 Bot 的提案' } };
+    }
+    const botId = adapter.botId;
     const proposalId = String(action.value.proposalId ?? '');
 
     const store = this.options.sessionStore.getStore(botId);

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { BotIdSchema } from './schema.js';
 
@@ -80,8 +80,9 @@ export function getBotPaths(botId: string, customHome?: string): BotPaths {
   const { botsDir } = getHomePaths(customHome);
   const resolvedBotsDir = resolve(botsDir);
   const rootDir = resolve(resolvedBotsDir, validBotId);
-  if (rootDir !== join(resolvedBotsDir, validBotId) || !rootDir.startsWith(`${resolvedBotsDir}${sep}`)) {
-    throw new Error(`Invalid botId "${botId}": resolved path escapes bots directory`);
+  const rel = relative(resolvedBotsDir, rootDir);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel) || rel !== validBotId) {
+    throw new Error(`Security violation: botId "${botId}" escapes bots directory`);
   }
   const workspaceDir = join(rootDir, 'workspace');
   const agentsDir = join(workspaceDir, '.agents');

@@ -27,35 +27,119 @@ export interface TelegramCallbackEntry {
   value: Record<string, unknown>;
   selectedOption?: string;
   createdAt: number;
+  chatId?: string;
+  messageId?: string;
+}
+
+export interface TelegramCallbackScope {
+  chatId?: string;
+  messageId?: string;
+}
+
+const DEFAULT_CALLBACK_TTL_MS = 24 * 60 * 60 * 1000;
+
+function isPriorityCallback(entry: TelegramCallbackEntry): boolean {
+  const kind = entry.value?.kind;
+  return kind === 'approval' || kind === 'question' || kind === 'evolution';
 }
 
 /**
  * Telegram restricts `callback_data` to 64 UTF-8 bytes.
- * This bounded registry maps compact opaque callback IDs (`cb_<10hex>`) to rich action payloads.
+ * This bounded registry maps compact opaque callback IDs (`cb_<10hex>`) to rich action payloads,
+ * enforcing TTL expiry, priority retention for pending approvals, and optional chat/message ownership.
  */
 export class TelegramCallbackRegistry {
   private readonly entries = new Map<string, TelegramCallbackEntry>();
 
-  constructor(private readonly maxEntries = 2000) {}
+  constructor(
+    private readonly maxEntries = 2000,
+    private readonly ttlMs = DEFAULT_CALLBACK_TTL_MS,
+  ) {}
 
-  register(value: Record<string, unknown>, selectedOption?: string): string {
+  register(
+    value: Record<string, unknown>,
+    selectedOption?: string,
+    scope?: TelegramCallbackScope,
+  ): string {
+    const now = Date.now();
+    this.pruneExpired(now);
+
     const id = `cb_${randomBytes(5).toString('hex')}`;
-    this.entries.set(id, { value, selectedOption, createdAt: Date.now() });
-    if (this.entries.size > this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey) {
-        this.entries.delete(oldestKey);
-      }
+    this.entries.set(id, {
+      value,
+      selectedOption,
+      createdAt: now,
+      chatId: scope?.chatId,
+      messageId: scope?.messageId,
+    });
+
+    while (this.entries.size > this.maxEntries) {
+      this.evictOne();
     }
     return id;
   }
 
-  resolve(callbackData: string): TelegramCallbackEntry | undefined {
-    return this.entries.get(callbackData);
+  bindMarkupScope(
+    replyMarkup: TelegramInlineKeyboardMarkup | undefined,
+    scope: TelegramCallbackScope,
+  ): void {
+    if (!replyMarkup) return;
+    for (const row of replyMarkup.inline_keyboard) {
+      for (const btn of row) {
+        const entry = this.entries.get(btn.callback_data);
+        if (!entry) continue;
+        if (scope.chatId !== undefined) entry.chatId = scope.chatId;
+        if (scope.messageId !== undefined) entry.messageId = scope.messageId;
+      }
+    }
+  }
+
+  resolve(callbackData: string, scope?: TelegramCallbackScope): TelegramCallbackEntry | undefined {
+    const entry = this.entries.get(callbackData);
+    if (!entry) return undefined;
+    if (Date.now() - entry.createdAt > this.ttlMs) {
+      this.entries.delete(callbackData);
+      return undefined;
+    }
+    if (entry.chatId !== undefined && scope?.chatId !== undefined && entry.chatId !== scope.chatId) {
+      return undefined;
+    }
+    if (
+      entry.messageId !== undefined &&
+      scope?.messageId !== undefined &&
+      entry.messageId !== scope.messageId
+    ) {
+      return undefined;
+    }
+    return entry;
   }
 
   get size(): number {
     return this.entries.size;
+  }
+
+  private pruneExpired(now: number): void {
+    const cutoff = now - this.ttlMs;
+    for (const [k, entry] of this.entries) {
+      if (entry.createdAt < cutoff) {
+        this.entries.delete(k);
+      } else {
+        break;
+      }
+    }
+  }
+
+  private evictOne(): void {
+    for (const [k, entry] of this.entries) {
+      if (!isPriorityCallback(entry)) {
+        this.entries.delete(k);
+        return;
+      }
+    }
+    const oldestKey = this.entries.keys().next().value;
+    if (oldestKey) {
+      this.entries.delete(oldestKey);
+    }
   }
 }
 
@@ -101,11 +185,14 @@ export function renderTelegramHtml(markdown: string): string {
   // 4. Escape remaining raw HTML characters
   text = escapeTelegramHtml(text);
 
-  // 5. Headings -> bold lines
-  text = text.replace(/^#{1,6}\s+(.+)$/gm, '<b>$1</b>');
-
-  // 6. Bold **text** and __text__
+  // 5. Bold **text**
   text = text.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+
+  // 6. Headings -> bold lines (strip inner <b>/</b> to avoid nested <b><b>)
+  text = text.replace(/^#{1,6}\s+(.+)$/gm, (_m, heading: string) => {
+    const cleaned = heading.replace(/<\/?b>/g, '').trim();
+    return `<b>${cleaned}</b>`;
+  });
 
   // 7. Restore placeholders
   text = text.replace(/\u0000TGPH(\d+)\u0000/g, (_m, idxStr: string) => {
@@ -133,6 +220,13 @@ export function splitTelegramText(text: string, maxChars = 4000): string[] {
     }
     if (splitAt <= 0) {
       splitAt = maxChars;
+    }
+    if (splitAt > 0 && splitAt < remaining.length) {
+      const before = remaining.charCodeAt(splitAt - 1);
+      const after = remaining.charCodeAt(splitAt);
+      if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) {
+        splitAt -= 1;
+      }
     }
     chunks.push(remaining.slice(0, splitAt).trimEnd());
     remaining = remaining.slice(splitAt).trimStart();
@@ -420,13 +514,7 @@ export function renderCronListMessage(
         }),
         makeButton(registry, job.enabled ? '⏸️ 暂停' : '▶️ 恢复', {
           kind: 'cron',
-          action: 'cron_toggle',
-          jobId: job.id,
-          enabled: !job.enabled,
-        }),
-        makeButton(registry, '🗑️ 删除', {
-          kind: 'cron',
-          action: 'cron_delete',
+          action: job.enabled ? 'cron_pause' : 'cron_resume',
           jobId: job.id,
         }),
       ]);

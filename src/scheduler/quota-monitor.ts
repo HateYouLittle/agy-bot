@@ -1,5 +1,5 @@
 import type { QuotaAlertConfig } from '../config/schema.js';
-import type { BotSqliteStore } from '../memory/sqlite-store.js';
+import type { BotSqliteStore, QuotaAlertStateRecord } from '../memory/sqlite-store.js';
 import {
   formatBucketLabel,
   formatCompactResetInfo,
@@ -25,6 +25,9 @@ export interface QuotaAlertFinding {
   alertKey: string;
 }
 
+const RESET_TIME_TOLERANCE_MS = 120_000;
+const MISSING_RESET_COOLDOWN_MS = 6 * 60 * 60_000;
+
 function normalizeBucketWindow(bucket: AgyUsageBucket): 'weekly' | '5h' | 'other' {
   const w = (bucket.window ?? '').toLowerCase();
   if (w === 'weekly') return 'weekly';
@@ -35,6 +38,34 @@ function normalizeBucketWindow(bucket: AgyUsageBucket): 'weekly' | '5h' | 'other
   return 'other';
 }
 
+function parseResetTimeMs(resetTime?: string): number | null {
+  const trimmed = resetTime?.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms) || ms <= 86_400_000) return null;
+  return ms;
+}
+
+function isWithinActiveSuppression(
+  prev: QuotaAlertStateRecord,
+  currentResetTime: string,
+  nowMs: number,
+): boolean {
+  const prevMs = parseResetTimeMs(prev.resetTime);
+  const currMs = parseResetTimeMs(currentResetTime);
+
+  if (prevMs !== null && currMs !== null) {
+    return Math.abs(currMs - prevMs) <= RESET_TIME_TOLERANCE_MS;
+  }
+
+  if (prevMs === null && currMs === null) {
+    const elapsed = nowMs - prev.notifiedAt;
+    return elapsed >= 0 && elapsed < MISSING_RESET_COOLDOWN_MS;
+  }
+
+  return false;
+}
+
 export function evaluateQuotaAlerts(
   usage: AgyUsageResult,
   config: QuotaAlertConfig,
@@ -42,6 +73,7 @@ export function evaluateQuotaAlerts(
   options?: { now?: Date; timeZone?: string; force?: boolean },
 ): QuotaAlertFinding[] {
   const now = options?.now ?? new Date();
+  const nowMs = now.getTime();
   const timeZone = options?.timeZone;
   const force = options?.force ?? false;
   const findings: QuotaAlertFinding[] = [];
@@ -54,25 +86,26 @@ export function evaluateQuotaAlerts(
       const window = normalizeBucketWindow(bucket);
       const { pct } = getQuotaLevel(bucket.remaining_fraction);
       const label = formatBucketLabel(bucket);
+      const bucketKeyId = bucket.id.trim() || label.trim() || bucket.name.trim() || group.name;
       const reset = formatCompactResetInfo(bucket, now, timeZone);
       const resetTimeKey = bucket.reset_time ?? '';
 
       // 1. Low / Critical quota threshold alerts
       if (monitoredWindows.has(window)) {
-        const lowKey = `low:${group.name}:${bucket.id}`;
+        const lowKey = `low:${group.name}:${bucketKeyId}`;
         const prev = store.getQuotaAlertState(lowKey);
 
         if (pct <= criticalThreshold) {
           const alreadyCritical =
             !force &&
             prev !== null &&
-            prev.resetTime === resetTimeKey &&
-            prev.lastLevel === 'critical';
+            prev.lastLevel === 'critical' &&
+            isWithinActiveSuppression(prev, resetTimeKey, nowMs);
           if (!alreadyCritical) {
             findings.push({
               kind: 'critical',
               groupName: group.name,
-              bucketId: bucket.id,
+              bucketId: bucketKeyId,
               bucketLabel: label,
               window,
               remainingPct: pct,
@@ -84,12 +117,14 @@ export function evaluateQuotaAlerts(
           }
         } else if (pct <= config.lowThresholdPct) {
           const alreadyNotified =
-            !force && prev !== null && prev.resetTime === resetTimeKey;
+            !force &&
+            prev !== null &&
+            isWithinActiveSuppression(prev, resetTimeKey, nowMs);
           if (!alreadyNotified) {
             findings.push({
               kind: 'low',
               groupName: group.name,
-              bucketId: bucket.id,
+              bucketId: bucketKeyId,
               bucketLabel: label,
               window,
               remainingPct: pct,
@@ -100,33 +135,43 @@ export function evaluateQuotaAlerts(
             });
           }
         } else if (
+          !force &&
           prev !== null &&
-          (prev.resetTime !== resetTimeKey || pct >= config.lowThresholdPct + 5)
+          pct >= config.lowThresholdPct + 5
         ) {
+          // Only clear alert state when quota has genuinely recovered above hysteresis threshold
           store.deleteQuotaAlertState(lowKey);
         }
       }
 
       // 2. Weekly pre-reset surplus reminder (remind user before unused weekly quota expires)
-      if (config.preResetHours > 0 && window === 'weekly' && bucket.reset_time) {
-        const resetDate = new Date(bucket.reset_time);
-        const diffMs = resetDate.getTime() - now.getTime();
-        const preResetKey = `prereset:${group.name}:${bucket.id}`;
+      // Never contradict a low/critical quota condition on the same bucket.
+      const resetMs = parseResetTimeMs(bucket.reset_time);
+      if (
+        config.preResetHours > 0 &&
+        window === 'weekly' &&
+        resetMs !== null &&
+        pct > config.lowThresholdPct
+      ) {
+        const diffMs = resetMs - nowMs;
+        const preResetKey = `prereset:${group.name}:${bucketKeyId}`;
         const prev = store.getQuotaAlertState(preResetKey);
 
-        if (!Number.isNaN(resetDate.getTime()) && diffMs > 0) {
+        if (diffMs > 0) {
           const hoursUntilReset = diffMs / 3_600_000;
           if (
             hoursUntilReset <= config.preResetHours &&
             pct >= config.preResetMinRemainingPct
           ) {
             const alreadyReminded =
-              !force && prev !== null && prev.resetTime === resetTimeKey;
+              !force &&
+              prev !== null &&
+              isWithinActiveSuppression(prev, resetTimeKey, nowMs);
             if (!alreadyReminded) {
               findings.push({
                 kind: 'pre_reset_surplus',
                 groupName: group.name,
-                bucketId: bucket.id,
+                bucketId: bucketKeyId,
                 bucketLabel: label,
                 window,
                 remainingPct: pct,
@@ -137,11 +182,7 @@ export function evaluateQuotaAlerts(
                 alertKey: preResetKey,
               });
             }
-          } else if (prev !== null && prev.resetTime !== resetTimeKey) {
-            store.deleteQuotaAlertState(preResetKey);
           }
-        } else if (prev !== null && prev.resetTime !== resetTimeKey) {
-          store.deleteQuotaAlertState(preResetKey);
         }
       }
     }

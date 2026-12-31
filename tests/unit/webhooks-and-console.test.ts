@@ -156,9 +156,15 @@ describe('Webhooks & Web Console on ControlPlaneServer', () => {
       const gitData = (await gitResp.json()) as { commits: Array<{ message: string }> };
       expect(gitData.commits[0].message).toContain('Web Console');
 
-      // 5. SSE accepts ?token= query parameter
+      // 5. SSE rejects ?token= query parameter (H-11) and accepts Authorization: Bearer header
+      const sseQueryResp = await fetch(
+        `${base}/api/v1/events?token=${encodeURIComponent(cfg.controlPlane.token)}`,
+      );
+      expect(sseQueryResp.status).toBe(401);
+
       const sseAbort = new AbortController();
-      const sseResp = await fetch(`${base}/api/v1/events?token=${encodeURIComponent(cfg.controlPlane.token)}`, {
+      const sseResp = await fetch(`${base}/api/v1/events`, {
+        headers: authHeaders,
         signal: sseAbort.signal,
       });
       expect(sseResp.status).toBe(200);
@@ -326,6 +332,68 @@ describe('Webhooks & Web Console on ControlPlaneServer', () => {
       expect(dupData.status).toBe('suppressed');
       expect(dupData.delivered).toBe(false);
       expect(sentCards).toHaveLength(2);
+    } finally {
+      await server.stop();
+      evolutionEngine.stop();
+      sessionStore.closeAll();
+    }
+  });
+
+  it('allows configured controlPlane.allowedHosts behind reverse proxy while blocking unknown Host headers', async () => {
+    const home = createTempHome();
+    const cfg = loadGlobalConfig(home);
+    cfg.controlPlane.allowedHosts = ['hooks.example.com', 'PANEL.EXAMPLE.COM'];
+    writeJsonAtomic(getHomePaths(home).configFile, cfg);
+
+    const sessionStore = new SessionStore(home);
+    const channelManager = new ChannelManager();
+    const evolutionEngine = new EvolutionEngine({
+      customHome: home,
+      sessionStore,
+      channelManager,
+      runReflectionPrompt: async () => '',
+    });
+    const server = new ControlPlaneServer({
+      customHome: home,
+      sessionStore,
+      channelManager,
+      evolutionEngine,
+    });
+    await server.start();
+
+    const { request } = await import('node:http');
+    const getWithHost = (hostHeader: string): Promise<{ status: number; body: string }> =>
+      new Promise((resolve, reject) => {
+        const req = request(
+          {
+            hostname: '127.0.0.1',
+            port: server.port,
+            path: '/api/v1/health',
+            method: 'GET',
+            headers: { Host: hostHeader },
+          },
+          (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => {
+              body += chunk;
+            });
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+
+    try {
+      expect((await getWithHost('127.0.0.1')).status).toBe(200);
+      expect((await getWithHost('hooks.example.com')).status).toBe(200);
+      expect((await getWithHost('HOOKS.EXAMPLE.COM:443')).status).toBe(200);
+      expect((await getWithHost('panel.example.com')).status).toBe(200);
+
+      const denied = await getWithHost('evil.example.com');
+      expect(denied.status).toBe(403);
+      expect(denied.body).toContain('Forbidden Host header');
     } finally {
       await server.stop();
       evolutionEngine.stop();

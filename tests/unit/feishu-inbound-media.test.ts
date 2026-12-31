@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import type * as lark from '@larksuiteoapi/node-sdk';
 import { FeishuChannelAdapter } from '../../src/channels/feishu/feishu-adapter.js';
 import {
+  buildFeishuTarget,
   expandMergeForwardItems,
   extractInteractiveCardContent,
   formatMergeForwardItems,
@@ -292,7 +293,7 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
                         {
                           message_id: 'om_parent_card',
                           msg_type: 'interactive',
-                          sender: { id: 'cli_bot', sender_type: 'app' },
+                          sender: { id: 'cli_1', sender_type: 'app' },
                           body: {
                             content: JSON.stringify({
                               title: '诊断报告',
@@ -382,7 +383,7 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
           appId: 'cli_1',
           appSecret: 'sec',
           domain: 'feishu',
-          access: { dmPolicy: 'open', allowedUsers: [], groupPolicy: 'open', allowedGroups: [] },
+          access: { dmPolicy: 'open', allowedUsers: [], groupPolicy: 'mention', allowedGroups: [] },
           ux: { enableLiveCot: true, enableSlashPanelSync: true, showToolDetails: true },
         },
         { customHome: tmpRoot },
@@ -534,7 +535,7 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
                         {
                           message_id: 'om_bot_parent',
                           msg_type: 'text',
-                          sender: { id: 'cli_bot', sender_type: 'app' },
+                          sender: { id: 'cli_test', sender_type: 'app' },
                           body: { content: JSON.stringify({ text: '机器人回复' }) },
                         },
                       ],
@@ -663,6 +664,114 @@ describe('Feishu Inbound Message Types & Quoted Media Handling', () => {
       expect(replyToBot?.quote?.text).toBe('机器人回复');
       expect(messageGetCalls).toEqual(['om_bot_parent']);
       expect(resourceCalls).toEqual(['img_for_bot']);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not promote plain quote-replies with root_id (no thread_id) into topics', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-bot-feishu-quote-thread-'));
+    try {
+      const fakeClient = {
+        im: {
+          v1: {
+            message: {
+              get: async ({ path }: { path: { message_id: string } }) => ({
+                data: {
+                  items: [
+                    {
+                      message_id: path.message_id,
+                      msg_type: 'text',
+                      body: { content: JSON.stringify({ text: '原始消息' }) },
+                      sender: { id: 'ou_bot', sender_type: 'app' },
+                    },
+                  ],
+                },
+              }),
+            },
+            messageResource: {
+              get: async () => Buffer.alloc(0),
+            },
+          },
+        },
+      };
+
+      const adapter = new FeishuChannelAdapter(
+        'bot-quote-thread',
+        {
+          id: 'feishu-quote-thread',
+          type: 'feishu',
+          enabled: true,
+          appId: 'cli_quote',
+          appSecret: 'sec_quote',
+          domain: 'feishu',
+          access: {
+            dmPolicy: 'allowlist',
+            allowedUsers: ['ou_owner'],
+            groupPolicy: 'allowlist',
+            allowedGroups: ['oc_allowed_grp'],
+            mentionFreeGroups: ['oc_allowed_grp'],
+          },
+          ux: { enableLiveCot: false, enableSlashPanelSync: false, showToolDetails: false },
+        },
+        { customHome: tmpRoot },
+      );
+      (adapter as unknown as { transport: { client: unknown; getBotOpenId: () => string } }).transport = {
+        client: fakeClient as unknown as lark.Client,
+        getBotOpenId: () => 'ou_bot',
+      };
+
+      const plainQuote = await adapter.normalizeInboundMessage({
+        header: { event_id: 'evt_plain_quote' },
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+        message: {
+          message_id: 'om_plain_quote',
+          parent_id: 'om_root_1',
+          root_id: 'om_root_1',
+          chat_id: 'oc_d4f6',
+          chat_type: 'p2p',
+          message_type: 'text',
+          content: JSON.stringify({ text: '普通引用回复' }),
+        },
+      });
+      expect(plainQuote).not.toBeNull();
+      expect(plainQuote?.threadId).toBeUndefined();
+      expect(plainQuote?.quote?.text).toBe('原始消息');
+      const plainTarget = buildFeishuTarget({
+        channelId: 'feishu-quote-thread',
+        chatId: plainQuote!.chatId,
+        chatType: plainQuote!.chatType,
+        messageId: plainQuote!.messageId,
+        threadId: plainQuote!.threadId,
+      });
+      expect(plainTarget.replyInThread).toBe(false);
+      expect(plainTarget.chatKey).toBe('feishu-quote-thread:p2p:oc_d4f6');
+
+      const realThread = await adapter.normalizeInboundMessage({
+        header: { event_id: 'evt_real_thread' },
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+        message: {
+          message_id: 'om_in_thread',
+          parent_id: 'om_root_2',
+          root_id: 'om_root_2',
+          thread_id: 'omt_topic_1',
+          chat_id: 'oc_allowed_grp',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '话题内回复' }),
+        },
+      });
+      expect(realThread).not.toBeNull();
+      expect(realThread?.threadId).toBe('omt_topic_1');
+      const threadTarget = buildFeishuTarget({
+        channelId: 'feishu-quote-thread',
+        chatId: realThread!.chatId,
+        chatType: realThread!.chatType,
+        messageId: realThread!.messageId,
+        threadId: realThread!.threadId,
+      });
+      expect(threadTarget.replyInThread).toBe(true);
+      expect(threadTarget.chatKey).toBe('feishu-quote-thread:group:oc_allowed_grp:topic:omt_topic_1');
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

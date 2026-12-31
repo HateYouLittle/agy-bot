@@ -5,6 +5,7 @@ import type { AgyUsageResult } from '../../runtime/usage-fetcher.js';
 import type { SchedulerService } from '../../scheduler/cron-service.js';
 import type { BusyTurnDispatcher } from '../busy-dispatcher.js';
 import type { ChannelAdapter } from '../channel-adapter.js';
+import type { AccessDecision } from '../router.js';
 import type { SessionStore } from '../session-store.js';
 import type { DeliveryTarget, InboundMessage } from '../types.js';
 
@@ -74,7 +75,12 @@ export interface CommandHandlerContext {
     message: InboundMessage,
     ensureSession: EnsureSessionFn,
   ) => Promise<boolean>;
+  checkAdminAccess: (
+    adapter: ChannelAdapter,
+    ctx: { chatType: 'p2p' | 'group'; senderId?: string; requireExplicitOwnerForHighRisk?: boolean },
+  ) => AccessDecision;
   usageCardRefreshing: Set<string>;
+  evolveInFlight: Set<string>;
 }
 
 export const BYPASS_COMMANDS = new Set([

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { StringDecoder } from 'node:string_decoder';
 import type {
   AcpConfigOption,
   AcpContentBlock,
@@ -47,11 +48,32 @@ interface PendingRequestEntry {
   pauseCount: number;
 }
 
+function killProcessTree(
+  proc: ChildProcessWithoutNullStreams,
+  signal: NodeJS.Signals,
+): void {
+  if (process.platform !== 'win32' && proc.pid) {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {
+      // fall back to direct child kill
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    // ignore if already exited
+  }
+}
+
 export class AcpClient extends EventEmitter {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private startingPromise: Promise<void> | null = null;
   private nextId = 1;
   private buffer = '';
+  private stdoutDecoder = new StringDecoder('utf8');
+  private stderrDecoder = new StringDecoder('utf8');
   private stderrTail: string[] = [];
   private readonly pending = new Map<number, PendingRequestEntry>();
   private initialized = false;
@@ -59,13 +81,19 @@ export class AcpClient extends EventEmitter {
   private questionHandler: QuestionHandler | null = null;
   private readonly sessionHandlers = new Map<string, SessionInteractionHandlers>();
   private static readonly MAX_STDOUT_BUFFER_CHARS = 16 * 1024 * 1024;
+  private static readonly MAX_STDERR_LINE_CHARS = 2000;
 
   constructor(private readonly options: AcpClientOptions) {
     super();
   }
 
   get isRunning(): boolean {
-    return this.proc !== null && !this.proc.killed && this.proc.exitCode === null;
+    return (
+      this.proc !== null &&
+      !this.proc.killed &&
+      this.proc.exitCode === null &&
+      this.proc.signalCode === null
+    );
   }
 
   get diagnosticStderr(): string {
@@ -97,6 +125,47 @@ export class AcpClient extends EventEmitter {
     };
   }
 
+  private rejectAllPending(reason: Error): void {
+    for (const [, entry] of this.pending) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.reject(reason);
+    }
+    this.pending.clear();
+  }
+
+  private pushStderrLine(line: string): void {
+    const capped =
+      line.length > AcpClient.MAX_STDERR_LINE_CHARS
+        ? `${line.slice(0, AcpClient.MAX_STDERR_LINE_CHARS)}…`
+        : line;
+    this.stderrTail.push(capped);
+    if (this.stderrTail.length > 100) {
+      this.stderrTail.splice(0, this.stderrTail.length - 100);
+    }
+  }
+
+  private async terminateProcess(proc: ChildProcessWithoutNullStreams): Promise<void> {
+    if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) {
+      return;
+    }
+    killProcessTree(proc, 'SIGTERM');
+    await new Promise<void>((resolve) => {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        killProcessTree(proc, 'SIGKILL');
+        resolve();
+      }, 2000);
+      timer.unref?.();
+      proc.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
   async start(): Promise<void> {
     if (this.proc && this.initialized) return;
     if (this.startingPromise) {
@@ -126,18 +195,14 @@ export class AcpClient extends EventEmitter {
         cwd: this.options.cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env, ...(this.options.env ?? {}) },
+        detached: process.platform !== 'win32',
       });
       this.proc = proc;
+      this.initialized = false;
       this.buffer = '';
       this.stderrTail = [];
-
-      const rejectAllPending = (reason: Error) => {
-        for (const [, entry] of this.pending) {
-          if (entry.timer) clearTimeout(entry.timer);
-          entry.reject(reason);
-        }
-        this.pending.clear();
-      };
+      this.stdoutDecoder = new StringDecoder('utf8');
+      this.stderrDecoder = new StringDecoder('utf8');
 
       proc.stdin.on('error', () => {
         // Ignore EPIPE when child exits mid-write; exit/error handlers reject pending requests
@@ -146,29 +211,40 @@ export class AcpClient extends EventEmitter {
         if (this.proc !== proc) return;
         this.proc = null;
         this.initialized = false;
-        rejectAllPending(new Error(`agy acp spawn error: ${err.message}`));
+        this.rejectAllPending(new Error(`agy acp spawn error: ${err.message}`));
       });
       proc.stdout.on('data', (chunk: Buffer) => {
         if (this.proc !== proc) return;
         this.handleStdout(chunk);
       });
+      let stderrPending = '';
       proc.stderr.on('data', (chunk: Buffer) => {
         if (this.proc !== proc) return;
-        const lines = chunk.toString('utf8').split('\n').filter(Boolean);
-        this.stderrTail.push(...lines);
-        if (this.stderrTail.length > 100) {
-          this.stderrTail.splice(0, this.stderrTail.length - 100);
+        stderrPending += this.stderrDecoder.write(chunk);
+        const lines = stderrPending.split('\n');
+        stderrPending = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line) this.pushStderrLine(line);
+        }
+        if (stderrPending.length > 4096) {
+          this.pushStderrLine(stderrPending);
+          stderrPending = '';
         }
       });
       proc.on('exit', (code, signal) => {
         if (this.proc !== proc) return;
+        stderrPending += this.stderrDecoder.end();
+        if (stderrPending.trim()) {
+          this.pushStderrLine(stderrPending);
+          stderrPending = '';
+        }
         this.proc = null;
         this.initialized = false;
         this.sessionHandlers.clear();
         const reason = new Error(
           `agy acp exited (code=${code}, signal=${signal})${this.stderrTail.length ? `: ${this.stderrTail.slice(-5).join(' | ')}` : ''}`,
         );
-        rejectAllPending(reason);
+        this.rejectAllPending(reason);
         this.emit('exit', { code, signal });
       });
 
@@ -179,28 +255,14 @@ export class AcpClient extends EventEmitter {
           this.proc = null;
           this.initialized = false;
           this.sessionHandlers.clear();
-          rejectAllPending(
+          this.buffer = '';
+          this.stdoutDecoder = new StringDecoder('utf8');
+          this.stderrDecoder = new StringDecoder('utf8');
+          this.rejectAllPending(
             err instanceof Error ? err : new Error(`ACP initialize failed: ${String(err)}`),
           );
         }
-        if (proc.exitCode === null) {
-          try {
-            proc.kill('SIGTERM');
-          } catch {
-            // ignore
-          }
-          const killTimer = setTimeout(() => {
-            if (proc.exitCode === null) {
-              try {
-                proc.kill('SIGKILL');
-              } catch {
-                // ignore
-              }
-            }
-          }, 2000);
-          killTimer.unref?.();
-          proc.once('exit', () => clearTimeout(killTimer));
-        }
+        await this.terminateProcess(proc);
         throw err;
       }
     })();
@@ -283,33 +345,15 @@ export class AcpClient extends EventEmitter {
 
   async stop(): Promise<void> {
     const proc = this.proc;
-    if (!proc) return;
     this.proc = null;
     this.initialized = false;
     this.buffer = '';
     this.sessionHandlers.clear();
-    for (const [, entry] of this.pending) {
-      if (entry.timer) clearTimeout(entry.timer);
-      entry.reject(new Error('ACP client stopped'));
-    }
-    this.pending.clear();
-    if (proc.exitCode !== null) return;
-    proc.kill('SIGTERM');
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        resolve();
-      }, 2000);
-      timer.unref?.();
-      proc.once('exit', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
+    this.stdoutDecoder = new StringDecoder('utf8');
+    this.stderrDecoder = new StringDecoder('utf8');
+    this.rejectAllPending(new Error('ACP client stopped'));
+    if (!proc) return;
+    await this.terminateProcess(proc);
   }
 
   private notify(method: string, params: unknown): void {
@@ -394,10 +438,16 @@ export class AcpClient extends EventEmitter {
   }
 
   private handleStdout(chunk: Buffer): void {
-    this.buffer += chunk.toString('utf8');
+    this.buffer += this.stdoutDecoder.write(chunk);
     if (this.buffer.length > AcpClient.MAX_STDOUT_BUFFER_CHARS) {
-      const lastNewline = this.buffer.lastIndexOf('\n');
-      this.buffer = lastNewline === -1 ? '' : this.buffer.slice(lastNewline + 1);
+      const err = new Error(
+        `ACP stdout buffer exceeded limit (${AcpClient.MAX_STDOUT_BUFFER_CHARS} chars)`,
+      );
+      this.pushStderrLine(err.message);
+      this.buffer = '';
+      this.stdoutDecoder = new StringDecoder('utf8');
+      this.rejectAllPending(err);
+      return;
     }
     let idx = this.buffer.indexOf('\n');
     while (idx !== -1) {
@@ -450,14 +500,15 @@ export class AcpClient extends EventEmitter {
     method: string,
     params: unknown,
   ): Promise<void> {
+    const originProc = this.proc;
     const sendReply = (result: unknown) => {
-      if (this.proc?.stdin.writable) {
-        this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`);
+      if (originProc && this.proc === originProc && originProc.stdin.writable) {
+        originProc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`);
       }
     };
     const sendError = (code: number, message: string) => {
-      if (this.proc?.stdin.writable) {
-        this.proc.stdin.write(
+      if (originProc && this.proc === originProc && originProc.stdin.writable) {
+        originProc.stdin.write(
           `${JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } })}\n`,
         );
       }
@@ -478,12 +529,12 @@ export class AcpClient extends EventEmitter {
           : undefined;
         const handler = sessionHandler ?? this.permissionHandler;
         if (handler) {
-          if (reqSessionId) this.pauseSessionPending(reqSessionId);
+          if (reqSessionId && this.proc === originProc) this.pauseSessionPending(reqSessionId);
           try {
             const outcome = await handler(permParams);
             sendReply(outcome);
           } finally {
-            if (reqSessionId) this.resumeSessionPending(reqSessionId);
+            if (reqSessionId && this.proc === originProc) this.resumeSessionPending(reqSessionId);
           }
           return;
         }
@@ -502,12 +553,12 @@ export class AcpClient extends EventEmitter {
           : undefined;
         const handler = sessionHandler ?? this.questionHandler;
         if (handler) {
-          if (reqSessionId) this.pauseSessionPending(reqSessionId);
+          if (reqSessionId && this.proc === originProc) this.pauseSessionPending(reqSessionId);
           try {
             const answer = await handler(method, (params ?? {}) as AcpQuestionParams);
             sendReply(answer);
           } finally {
-            if (reqSessionId) this.resumeSessionPending(reqSessionId);
+            if (reqSessionId && this.proc === originProc) this.resumeSessionPending(reqSessionId);
           }
           return;
         }

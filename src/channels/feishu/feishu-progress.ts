@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type * as lark from '@larksuiteoapi/node-sdk';
 import type { ProgressEvent } from '../../semantic/types.js';
+import { withTimeout } from './feishu-stream-card.js';
 
 const COT_API = '/open-apis/im/v1/message_cot';
+const COT_REQUEST_TIMEOUT_MS = 10_000;
 const MAX_EVENT_CONTENT_CHARS = 4096;
 const MAX_TOOL_RESULT_CHARS = 1500;
 const DEFAULT_FLUSH_INTERVAL_MS = 250;
@@ -113,6 +115,7 @@ export class FeishuProgressReporter {
   private flushTimer: NodeJS.Timeout | null = null;
   private consecutiveWriteFailures = 0;
   private readonly flushIntervalMs: number;
+  private readonly requestTimeoutMs: number;
   private readonly onLog?: (msg: string) => void;
 
   constructor(
@@ -120,9 +123,10 @@ export class FeishuProgressReporter {
     private readonly chatId: string,
     private readonly replyTo?: string,
     enabled = true,
-    options?: { flushIntervalMs?: number; onLog?: (msg: string) => void },
+    options?: { flushIntervalMs?: number; requestTimeoutMs?: number; onLog?: (msg: string) => void },
   ) {
     this.flushIntervalMs = options?.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
+    this.requestTimeoutMs = options?.requestTimeoutMs ?? COT_REQUEST_TIMEOUT_MS;
     this.onLog = options?.onLog;
     if (!enabled) this.broken = true;
   }
@@ -348,17 +352,21 @@ export class FeishuProgressReporter {
     if (!this.opening) {
       this.opening = (async () => {
         try {
-          const resp = (await this.client.request({
-            method: 'POST',
-            url: `${COT_API}?receive_id_type=chat_id`,
-            data: {
-              receive_id: this.chatId,
-              ...(this.replyTo ? { origin_message_id: this.replyTo } : {}),
-              cot_hidden: false,
-              enable_badge: false,
-              update_feed_rank: false,
-            },
-          })) as {
+          const resp = (await withTimeout(
+            this.client.request({
+              method: 'POST',
+              url: `${COT_API}?receive_id_type=chat_id`,
+              data: {
+                receive_id: this.chatId,
+                ...(this.replyTo ? { origin_message_id: this.replyTo } : {}),
+                cot_hidden: false,
+                enable_badge: false,
+                update_feed_rank: false,
+              },
+            }),
+            this.requestTimeoutMs,
+            'message_cot.create',
+          )) as {
             code?: number;
             msg?: string;
             data?: { cot_id?: string; message_id?: string };
@@ -397,15 +405,19 @@ export class FeishuProgressReporter {
   private async writeEvents(events: Array<Record<string, unknown>>): Promise<void> {
     if (!this.handle) return;
     try {
-      const resp = (await this.client.request({
-        method: 'PUT',
-        url: COT_API,
-        data: {
-          events,
-          message_id: this.handle.messageId,
-          cot_id: this.handle.cotId,
-        },
-      })) as { code?: number; msg?: string };
+      const resp = (await withTimeout(
+        this.client.request({
+          method: 'PUT',
+          url: COT_API,
+          data: {
+            events,
+            message_id: this.handle.messageId,
+            cot_id: this.handle.cotId,
+          },
+        }),
+        this.requestTimeoutMs,
+        'message_cot.write',
+      )) as { code?: number; msg?: string };
       if (resp?.code && resp.code !== 0) {
         this.recordWriteFailure(
           `code=${resp.code}${resp.msg ? `, msg=${resp.msg}` : ''}`,

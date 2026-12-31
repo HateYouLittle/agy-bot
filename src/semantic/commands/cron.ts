@@ -1,4 +1,5 @@
 import { BotRegistry } from '../../bots/bot-registry.js';
+import type { BotConfig } from '../../config/schema.js';
 import type { CronJobType } from '../../memory/sqlite-store.js';
 import { formatScheduledTime } from '../../scheduler/cron-expr.js';
 import { formatCronJobListMarkdown } from '../../scheduler/cron-service.js';
@@ -138,9 +139,16 @@ export async function handleCronDomainCommand(
   adapter: ChannelAdapter,
   target: DeliveryTarget,
   parsed: ParsedSlashCommand,
+  actor?: { chatType: 'p2p' | 'group'; senderId?: string },
 ): Promise<boolean> {
   if (parsed.name !== 'cron') return false;
-  await handleCronCommand(ctx, adapter, target, parsed.args);
+  const actorCtx = actor ?? { chatType: target.chatType };
+  const adminCheck = ctx.checkAdminAccess(adapter, actorCtx);
+  if (!adminCheck.allowed) {
+    await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限管理定时任务'}`);
+    return true;
+  }
+  await handleCronCommand(ctx, adapter, target, parsed.args, actorCtx);
   return true;
 }
 
@@ -149,6 +157,7 @@ export async function handleCronCommand(
   adapter: ChannelAdapter,
   target: DeliveryTarget,
   args: string,
+  actor?: { chatType: 'p2p' | 'group'; senderId?: string },
 ): Promise<void> {
   const scheduler = ctx.deps.scheduler;
   if (!scheduler) {
@@ -157,21 +166,37 @@ export async function handleCronCommand(
   }
 
   const botId = adapter.botId;
-  const bot = new BotRegistry(ctx.deps.customHome).getBot(botId);
+  let bot: BotConfig;
+  try {
+    bot = new BotRegistry(ctx.deps.customHome).getBot(botId);
+  } catch (err) {
+    await adapter.sendText(
+      target,
+      `❌ 无法加载 Bot 配置：${err instanceof Error ? err.message : String(err)}`,
+    );
+    return;
+  }
   const trimmed = args.trim();
   const match = /^([a-zA-Z-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
   const sub = (match?.[1] ?? 'list').toLowerCase();
   const rest = (match?.[2] ?? '').trim();
 
   if (sub === 'list' || sub === 'ls') {
-    const jobs = scheduler.listJobs(botId);
-    if (adapter.sendCronListCard) {
-      await adapter.sendCronListCard(target, jobs, bot.name);
-    } else {
-      await adapter.sendStatusCard(
+    try {
+      const jobs = scheduler.listJobs(botId);
+      if (adapter.sendCronListCard) {
+        await adapter.sendCronListCard(target, jobs, bot.name);
+      } else {
+        await adapter.sendStatusCard(
+          target,
+          `⏰ 定时任务 · ${bot.name}`,
+          formatCronJobListMarkdown(jobs, bot.name),
+        );
+      }
+    } catch (err) {
+      await adapter.sendText(
         target,
-        `⏰ 定时任务 · ${bot.name}`,
-        formatCronJobListMarkdown(jobs, bot.name),
+        `❌ 获取定时任务列表失败：${err instanceof Error ? err.message : String(err)}`,
       );
     }
     return;
@@ -180,6 +205,21 @@ export async function handleCronCommand(
   if (sub === 'add' || sub === 'create') {
     try {
       const parsed = parseCronAddArgs(rest);
+      if (parsed.preflightCmd) {
+        const actorCtx = actor ?? { chatType: target.chatType };
+        const highRiskCheck = ctx.checkAdminAccess(adapter, {
+          chatType: actorCtx.chatType,
+          senderId: actorCtx.senderId,
+          requireExplicitOwnerForHighRisk: true,
+        });
+        if (!highRiskCheck.allowed) {
+          await adapter.sendText(
+            target,
+            `🔒 ${highRiskCheck.reason ?? '高危 --preflight 命令需配置 allowedUsers 或通过 CLI/Web Console 添加'}`,
+          );
+          return;
+        }
+      }
       const created = scheduler.createJob(botId, {
         name: parsed.name,
         schedule: parsed.schedule,
@@ -327,6 +367,14 @@ export async function handleCronCardAction(
   action: CardActionEvent,
   target: DeliveryTarget,
 ): Promise<string | null> {
+  const adminCheck = ctx.checkAdminAccess(adapter, {
+    chatType: target.chatType,
+    senderId: action.operatorId,
+  });
+  if (!adminCheck.allowed) {
+    return `🔒 ${adminCheck.reason ?? '无权限管理定时任务'}`;
+  }
+
   const scheduler = ctx.deps.scheduler;
   if (!scheduler) return '定时任务引擎未启用';
 

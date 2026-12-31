@@ -262,14 +262,15 @@ describe('Security, Concurrency & Resource Hardening Audit', () => {
     });
 
     const executed: string[] = [];
-    const first = dispatcher.dispatch(makeMsg('m1'), async (msg) => {
+    const runTurn = async (msg: InboundMessage) => {
       executed.push(msg.messageId);
       if (msg.messageId === 'm1') await firstTurnBlocked;
-    });
+    };
+    const first = dispatcher.dispatch(makeMsg('m1'), runTurn);
 
-    const q1 = dispatcher.dispatch(makeMsg('m2'), async () => {});
-    const q2 = dispatcher.dispatch(makeMsg('m3'), async () => {});
-    const q3 = dispatcher.dispatch(makeMsg('m4'), async () => {});
+    const q1 = dispatcher.dispatch(makeMsg('m2'), runTurn);
+    const q2 = dispatcher.dispatch(makeMsg('m3'), runTurn);
+    const q3 = dispatcher.dispatch(makeMsg('m4'), runTurn);
 
     expect(q1.queued).toBe(true);
     expect(q1.dropped).toBeUndefined();

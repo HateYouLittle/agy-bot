@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { auditBotSkills } from '../bots/skill-auditor.js';
 import { detectAgyBinary, getBotPaths, getHomePaths } from '../config/paths.js';
-import { resolveSecretValue } from '../config/schema.js';
+import { BotIdSchema, resolveSecretValue, type BotConfig } from '../config/schema.js';
 import { loadGlobalConfig, reloadHomeEnv } from '../config/store.js';
 import { BotSqliteStore } from '../memory/sqlite-store.js';
 import { getServiceFilePath } from './service.js';
@@ -145,10 +145,42 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
     }
   }
 
-  // 4. Bots, credentials, isolation, SQLite, and skills
+  // 4. Bots, credentials, isolation, SQLite, and skills (fault-tolerant against a single corrupt bot.json)
   const registry = new BotRegistry(options.customHome);
-  const bots = existsSync(homePaths.botsDir) ? registry.listBots() : [];
-  if (bots.length === 0) {
+  const bots: BotConfig[] = [];
+  let brokenBotCount = 0;
+  if (existsSync(homePaths.botsDir)) {
+    const entries = readdirSync(homePaths.botsDir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (!BotIdSchema.safeParse(entry.name).success) {
+        checks.push({
+          category: `Bot:${entry.name}`,
+          name: 'Bot directory name',
+          status: 'warn',
+          detail: `Directory "${entry.name}" is not a valid botId and will be skipped`,
+        });
+        continue;
+      }
+      const botConfigFile = join(homePaths.botsDir, entry.name, 'bot.json');
+      if (!existsSync(botConfigFile)) continue;
+      try {
+        bots.push(registry.getBot(entry.name));
+      } catch (err) {
+        brokenBotCount += 1;
+        checks.push({
+          category: `Bot:${entry.name}`,
+          name: 'Bot configuration (bot.json)',
+          status: 'fail',
+          detail: `Failed to load ${botConfigFile}: ${err instanceof Error ? err.message : String(err)}`,
+          fixHint: `Fix JSON/schema errors in ${botConfigFile} or restore from git history.`,
+        });
+      }
+    }
+  }
+  if (bots.length === 0 && brokenBotCount === 0) {
     checks.push({
       category: 'Bots',
       name: 'Configured bots',
@@ -282,6 +314,7 @@ export async function runDoctorChecks(options: DoctorOptions = {}): Promise<Doct
           detail: `Reachable at ${baseUrl} (${connectedCount}/${channels.length} channels connected)`,
         });
       } else {
+        await resp.body?.cancel().catch(() => undefined);
         checks.push({
           category: 'Gateway',
           name: 'Control Plane API',

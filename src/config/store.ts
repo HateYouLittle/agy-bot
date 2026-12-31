@@ -1,5 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ZodType, ZodTypeDef } from 'zod';
 import { detectAgyBinary, getHomePaths } from './paths.js';
@@ -17,10 +25,14 @@ export function loadHomeEnv(customHome?: string, overwrite = false): void {
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim();
     let val = line.slice(eq + 1).trim();
-    if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
-    ) {
+    if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+      try {
+        const parsed = JSON.parse(val);
+        val = typeof parsed === 'string' ? parsed : val.slice(1, -1);
+      } catch {
+        val = val.slice(1, -1);
+      }
+    } else if (val.length >= 2 && val.startsWith("'") && val.endsWith("'")) {
       val = val.slice(1, -1);
     }
     if (overwrite || !(key in process.env)) {
@@ -91,14 +103,23 @@ export function writeJsonAtomic(
 ): void {
   ensureDir(dirname(filePath));
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, {
-    encoding: 'utf8',
-    mode: options?.mode,
-  });
-  if (options?.mode !== undefined) {
-    chmodSync(tmpPath, options.mode);
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: options?.mode,
+    });
+    if (options?.mode !== undefined) {
+      chmodSync(tmpPath, options.mode);
+    }
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
   }
-  renameSync(tmpPath, filePath);
 }
 
 export function writeTextAtomic(
@@ -108,20 +129,56 @@ export function writeTextAtomic(
 ): void {
   ensureDir(dirname(filePath));
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmpPath, text, {
-    encoding: 'utf8',
-    mode: options?.mode,
-  });
-  if (options?.mode !== undefined) {
-    chmodSync(tmpPath, options.mode);
+  try {
+    writeFileSync(tmpPath, text, {
+      encoding: 'utf8',
+      mode: options?.mode,
+    });
+    if (options?.mode !== undefined) {
+      chmodSync(tmpPath, options.mode);
+    }
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
   }
-  renameSync(tmpPath, filePath);
 }
 
 export function readJsonValidated<T>(filePath: string, schema: ZodType<T, ZodTypeDef, unknown>): T {
   const raw = readFileSync(filePath, 'utf8');
   const parsed = JSON.parse(raw) as unknown;
   return schema.parse(parsed);
+}
+
+function readAndMigrateGlobalConfig(configFile: string): GlobalConfig {
+  const raw = readFileSync(configFile, 'utf8');
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  let migrated = false;
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const cp = parsed.controlPlane;
+    if (
+      cp &&
+      typeof cp === 'object' &&
+      !Array.isArray(cp) &&
+      typeof (cp as Record<string, unknown>).token === 'string' &&
+      /^0+$/.test(((cp as Record<string, unknown>).token as string).trim())
+    ) {
+      parsed.controlPlane = {
+        ...(cp as Record<string, unknown>),
+        token: randomBytes(24).toString('hex'),
+      };
+      migrated = true;
+    }
+  }
+  const validated = GlobalConfigSchema.parse(parsed);
+  if (migrated) {
+    writeJsonAtomic(configFile, validated, { mode: 0o600 });
+  }
+  return validated;
 }
 
 export function initHomeStorage(customHome?: string): GlobalConfig {
@@ -135,11 +192,11 @@ export function initHomeStorage(customHome?: string): GlobalConfig {
 
   if (!existsSync(paths.sharedMcpPoolFile)) {
     const emptyPool: SharedMcpPool = SharedMcpPoolSchema.parse({});
-    writeJsonAtomic(paths.sharedMcpPoolFile, emptyPool);
+    writeJsonAtomic(paths.sharedMcpPoolFile, emptyPool, { mode: 0o600 });
   }
 
   if (existsSync(paths.configFile)) {
-    return readJsonValidated(paths.configFile, GlobalConfigSchema);
+    return readAndMigrateGlobalConfig(paths.configFile);
   }
 
   const config = GlobalConfigSchema.parse({
@@ -163,7 +220,7 @@ export function loadGlobalConfig(customHome?: string): GlobalConfig {
   if (!existsSync(paths.configFile)) {
     return initHomeStorage(customHome);
   }
-  return readJsonValidated(paths.configFile, GlobalConfigSchema);
+  return readAndMigrateGlobalConfig(paths.configFile);
 }
 
 export function saveGlobalConfig(config: GlobalConfig, customHome?: string): void {

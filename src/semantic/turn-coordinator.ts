@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { detectSkillNamesFromToolEvent } from '../bots/skill-auditor.js';
 import { ensureIsolatedDirPermissions, type DelegationMcpContext } from '../bots/workspace-sync.js';
 import { getBotPaths } from '../config/paths.js';
+import type { ChannelBinding } from '../config/schema.js';
 import type { MemoryCompactionResult } from '../evolution/memory-consolidator.js';
 import { formatHindsightRecallBlock, recallHindsight } from '../memory/hindsight-client.js';
 import type { BroadcastMessageRecord } from '../memory/sqlite-store.js';
@@ -37,7 +39,11 @@ import type {
   InboundMessage,
   OutboundArtifact,
 } from './types.js';
-import { evaluateChannelAccess } from './router.js';
+import {
+  evaluateAdminAccess,
+  evaluateChannelAccess,
+  evaluateInboundPreflightAccess,
+} from './router.js';
 
 export function buildWeixinMobileFormattingHint(renderMode: 'native' | 'plain' = 'native'): string {
   if (renderMode === 'plain') {
@@ -104,6 +110,11 @@ function parseChatKey(
   const chatId = rest.slice(secondColon + 1);
   if ((chatType !== 'p2p' && chatType !== 'group') || !chatId) return null;
   return { channelId, chatType, chatId };
+}
+
+function isFatalSessionLoadError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /SessionStore is closed|ACP process is not running|spawn error|EACCES/i.test(msg);
 }
 
 export interface ActiveTurnContext {
@@ -329,6 +340,7 @@ export interface TurnCoordinatorOptions {
   channelManager: ChannelManager;
   scheduler?: SchedulerService;
   dispatcher?: BusyTurnDispatcher;
+  interactionTimeoutMs?: number;
   modelRouter?: ModelRouter;
   drainer?: GatewayDrainer;
   interactionBridge?: InteractionBridge;
@@ -348,10 +360,15 @@ export interface TurnCoordinatorOptions {
 }
 
 export class TurnCoordinator {
+  private static readonly MAX_LOADED_SESSIONS_PER_CLIENT = 500;
   readonly dispatcher: BusyTurnDispatcher;
   readonly commandRouter: CommandRouter;
   readonly interactionBridge: InteractionBridge;
   private readonly loadedSessions = new WeakMap<AcpClient, Set<string>>();
+  private readonly sessionInitInFlight = new Map<
+    string,
+    Promise<{ sessionId: string; configOptions: AcpConfigOption[] }>
+  >();
   private readonly activeTaskCancels = new Map<string, ActiveTaskCancelEntry>();
   private readonly activeTurnContexts = new Map<string, ActiveTurnContext>();
   private readonly activeSessionTargets = new Map<
@@ -359,6 +376,7 @@ export class TurnCoordinator {
     {
       botId: string;
       taskId: string;
+      requesterId: string;
       adapter: ChannelAdapter;
       target: DeliveryTarget;
       stream: ChannelStreamHandle;
@@ -368,7 +386,12 @@ export class TurnCoordinator {
 
   constructor(private readonly options: TurnCoordinatorOptions) {
     this.dispatcher = options.dispatcher ?? new BusyTurnDispatcher();
-    this.interactionBridge = options.interactionBridge ?? new InteractionBridge({ customHome: options.customHome });
+    this.interactionBridge =
+      options.interactionBridge ??
+      new InteractionBridge({
+        customHome: options.customHome,
+        interactionTimeoutMs: options.interactionTimeoutMs,
+      });
     this.dispatcher.setOnCancel?.((handle) => {
       if (!handle.sessionId) return;
       const sessionCtx = this.activeSessionTargets.get(handle.sessionId);
@@ -457,7 +480,7 @@ export class TurnCoordinator {
       if (handled) return;
     }
 
-    this.dispatcher.dispatch(
+    const dispatched = this.dispatcher.dispatch(
       message,
       async (msg, steerNotes) => {
         await this.executeTurn(adapter, msg, steerNotes);
@@ -469,12 +492,43 @@ export class TurnCoordinator {
         );
       },
     );
+    if (dispatched.dropped) {
+      await adapter
+        .sendText(
+          message.target,
+          '⚠️ 当前聊天排队消息已达上限，请等待当前任务完成或发送 `/stop` 后再试。',
+        )
+        .catch(() => undefined);
+      return;
+    }
+    void dispatched.done.catch((err) => {
+      console.error(
+        `[agy-bot] Unhandled turn dispatch error (${adapter.botId}/${message.target.chatKey}):`,
+        err,
+      );
+    });
   }
 
   async handleCardAction(
     adapter: ChannelAdapter,
     action: CardActionEvent,
   ): Promise<Record<string, unknown> | void> {
+    if (!action.operatorId || !action.operatorId.trim()) {
+      return { toast: { type: 'error', content: '无法识别操作者身份，已拒绝操作' } };
+    }
+
+    // Fail-closed: require a valid channel binding before executing any card action
+    let binding: ChannelBinding | undefined;
+    try {
+      const bot = new BotRegistry(this.options.customHome).getBot(adapter.botId);
+      binding = bot.channels.find((c) => c.id === adapter.channelId);
+    } catch {
+      binding = undefined;
+    }
+    if (!binding) {
+      return { toast: { type: 'error', content: '渠道未启用或配置已变更' } };
+    }
+
     const kind = String(action.value.kind ?? '');
 
     if (kind === 'approval' || kind === 'question') {
@@ -483,9 +537,13 @@ export class TurnCoordinator {
       if (pending) {
         return await this.interactionBridge.handleCardAction(adapter, action, pending.target);
       }
-      const fallbackTarget = this.resolveCardActionTarget(adapter, action);
-      if (fallbackTarget) {
-        const auth = this.interactionBridge.validateOperatorAccess(adapter, action, fallbackTarget);
+      const fallbackResolved = this.resolveCardActionTarget(adapter, action, binding);
+      if (fallbackResolved) {
+        const auth = this.interactionBridge.validateOperatorAccess(
+          adapter,
+          action,
+          fallbackResolved.target,
+        );
         if (!auth.allowed) {
           return { toast: { type: 'error', content: auth.reason ?? '无权限操作此 Bot' } };
         }
@@ -494,8 +552,8 @@ export class TurnCoordinator {
     }
 
     // Verify operator authorization fail-closed against authoritative target
-    const actionTarget = this.resolveCardActionTarget(adapter, action);
-    if (!actionTarget) {
+    const resolved = this.resolveCardActionTarget(adapter, action, binding);
+    if (!resolved) {
       if (kind === 'stream_stop') {
         const p2pProbe: DeliveryTarget = {
           channelId: action.channelId,
@@ -513,9 +571,50 @@ export class TurnCoordinator {
       return { toast: { type: 'error', content: '无法确认会话类型，已拒绝操作' } };
     }
 
-    const auth = this.interactionBridge.validateOperatorAccess(adapter, action, actionTarget);
-    if (!auth.allowed) {
-      return { toast: { type: 'error', content: auth.reason ?? '无权限操作此 Bot' } };
+    const actionTarget = resolved.target;
+    const access = evaluateInboundPreflightAccess(binding, {
+      chatType: actionTarget.chatType,
+      chatId: actionTarget.chatId,
+      senderId: action.operatorId,
+      mentionsBot: true,
+    });
+    if (!access.allowed) {
+      return { toast: { type: 'error', content: '无权限操作此 Bot' } };
+    }
+
+    // Prevent group-to-p2p downgrade bypass when Feishu chatType cannot be established from known sessions
+    if (
+      !resolved.chatTypeKnown &&
+      binding.type === 'feishu' &&
+      binding.access.dmPolicy === 'open' &&
+      binding.access.groupPolicy !== 'mention' &&
+      !binding.access.allowedUsers.includes(action.operatorId)
+    ) {
+      if (
+        binding.access.groupPolicy === 'disabled' ||
+        (binding.access.groupPolicy === 'allowlist' &&
+          !binding.access.allowedGroups.includes(action.chatId))
+      ) {
+        return { toast: { type: 'error', content: '无权限操作此 Bot' } };
+      }
+    }
+
+    // Fail-closed for privileged card actions when chatType cannot be established from known sessions
+    const menuAction = kind === 'menu' ? String(action.value.action ?? '') : '';
+    const isPrivilegedCardKind =
+      kind === 'evolution' ||
+      kind === 'cron' ||
+      kind === 'quota' ||
+      (kind === 'menu' &&
+        (menuAction === 'menu_set_approval' ||
+          menuAction === 'menu_compact' ||
+          menuAction === 'menu_evolve'));
+    if (
+      !resolved.chatTypeKnown &&
+      isPrivilegedCardKind &&
+      !binding.access.allowedUsers.includes(action.operatorId)
+    ) {
+      return { toast: { type: 'error', content: '无法确认会话类型，管理操作请先在私聊触发会话' } };
     }
 
     if (kind === 'stream_stop') {
@@ -545,6 +644,16 @@ export class TurnCoordinator {
     }
 
     if (kind === 'evolution') {
+      if (action.value.botId !== undefined && String(action.value.botId) !== adapter.botId) {
+        return { toast: { type: 'error', content: '提案归属 Bot 不匹配，已拒绝' } };
+      }
+      const adminCheck = evaluateAdminAccess(binding, {
+        chatType: actionTarget.chatType,
+        senderId: action.operatorId,
+      });
+      if (!adminCheck.allowed) {
+        return { toast: { type: 'error', content: adminCheck.reason ?? '无权限操作自进化提案' } };
+      }
       if (this.options.onEvolutionCardAction) {
         return await this.options.onEvolutionCardAction(adapter, action);
       }
@@ -577,8 +686,9 @@ export class TurnCoordinator {
   private resolveCardActionTarget(
     adapter: ChannelAdapter,
     action: CardActionEvent,
-  ): DeliveryTarget | null {
-    // 1. Live active turn context (authoritative even on first turn before session row exists)
+    binding?: ChannelBinding,
+  ): { target: DeliveryTarget; chatTypeKnown: boolean } | null {
+    // 1. Live active turn context & active session targets (authoritative even before session row exists)
     for (const ctx of this.activeTurnContexts.values()) {
       if (
         ctx.botId === adapter.botId &&
@@ -586,55 +696,73 @@ export class TurnCoordinator {
         ctx.originChatId === action.chatId
       ) {
         return {
-          channelId: action.channelId,
-          channelType: adapter.type,
-          chatId: action.chatId,
-          chatType: ctx.originChatType,
-          chatKey: ctx.chatKey,
+          target: {
+            channelId: action.channelId,
+            channelType: adapter.type,
+            chatId: action.chatId,
+            chatType: ctx.originChatType,
+            chatKey: ctx.chatKey,
+          },
+          chatTypeKnown: true,
         };
       }
     }
-
-    // 2. Direct O(1) lookup for exact group or p2p session keys
-    const groupKey = `${action.channelId}:group:${action.chatId}`;
-    const groupSession = this.options.sessionStore.getSession(adapter.botId, groupKey);
-    if (groupSession) {
-      return {
-        channelId: action.channelId,
-        channelType: adapter.type,
-        chatId: action.chatId,
-        chatType: 'group',
-        chatKey: groupSession.chatKey,
-      };
+    for (const ctx of this.activeSessionTargets.values()) {
+      if (
+        ctx.botId === adapter.botId &&
+        ctx.target.channelId === action.channelId &&
+        ctx.target.chatId === action.chatId
+      ) {
+        return { target: { ...ctx.target }, chatTypeKnown: true };
+      }
     }
 
-    const p2pKey = `${action.channelId}:p2p:${action.chatId}`;
-    const p2pSession = this.options.sessionStore.getSession(adapter.botId, p2pKey);
-    if (p2pSession) {
-      return {
-        channelId: action.channelId,
-        channelType: adapter.type,
-        chatId: action.chatId,
-        chatType: 'p2p',
-        chatKey: p2pSession.chatKey,
-      };
-    }
-
-    // 3. Fallback exact-parsed scan of stored sessions (never substring matching)
-    const sessions = this.options.sessionStore.listSessions(adapter.botId, 500);
-    const matched = sessions.find((s) => {
-      if (s.channelId !== action.channelId) return false;
-      const parsed = parseChatKey(s.chatKey);
-      return parsed !== null && parsed.channelId === action.channelId && parsed.chatId === action.chatId;
-    });
+    // 2. Exact segmented lookup in SessionStore (avoids 50-row cap and substring collision)
+    const matched = this.options.sessionStore.findSessionByChatId(
+      adapter.botId,
+      action.channelId,
+      action.chatId,
+    );
     if (matched) {
-      const parsed = parseChatKey(matched.chatKey)!;
+      const parsed = parseChatKey(matched.chatKey);
+      const chatType = parsed?.chatType ?? 'p2p';
       return {
-        channelId: action.channelId,
-        channelType: adapter.type,
-        chatId: action.chatId,
-        chatType: parsed.chatType,
-        chatKey: matched.chatKey,
+        target: {
+          channelId: action.channelId,
+          channelType: adapter.type,
+          chatId: action.chatId,
+          chatType,
+          chatKey: matched.chatKey,
+        },
+        chatTypeKnown: true,
+      };
+    }
+
+    // 3. Channel-specific inference when no historical session exists
+    if (binding?.type === 'weixin' || adapter.type === 'weixin') {
+      return {
+        target: {
+          channelId: action.channelId,
+          channelType: adapter.type,
+          chatId: action.chatId,
+          chatType: 'p2p',
+          chatKey: `${action.channelId}:p2p:${action.chatId}`,
+        },
+        chatTypeKnown: true,
+      };
+    }
+
+    if (binding?.type === 'telegram' || adapter.type === 'telegram') {
+      const inferredChatType: 'p2p' | 'group' = action.chatId.startsWith('-') ? 'group' : 'p2p';
+      return {
+        target: {
+          channelId: action.channelId,
+          channelType: adapter.type,
+          chatId: action.chatId,
+          chatType: inferredChatType,
+          chatKey: `${action.channelId}:${inferredChatType}:${action.chatId}`,
+        },
+        chatTypeKnown: true,
       };
     }
 
@@ -642,6 +770,38 @@ export class TurnCoordinator {
   }
 
   private async ensureAcpSession(
+    botId: string,
+    target: DeliveryTarget,
+    opts?: {
+      forceNew?: boolean;
+      title?: string;
+      extraPromptSection?: string;
+      modelOverride?: string;
+      suppressModelPersist?: boolean;
+      delegationContext?: DelegationMcpContext;
+    },
+  ): Promise<{ sessionId: string; configOptions: AcpConfigOption[] }> {
+    const flightKey = `${botId}:${target.chatKey}`;
+    const existingFlight = this.sessionInitInFlight.get(flightKey);
+    if (existingFlight) {
+      if (!opts?.forceNew) {
+        return await existingFlight;
+      }
+      await existingFlight.catch(() => undefined);
+    }
+
+    const task = this.ensureAcpSessionInternal(botId, target, opts);
+    this.sessionInitInFlight.set(flightKey, task);
+    try {
+      return await task;
+    } finally {
+      if (this.sessionInitInFlight.get(flightKey) === task) {
+        this.sessionInitInFlight.delete(flightKey);
+      }
+    }
+  }
+
+  private async ensureAcpSessionInternal(
     botId: string,
     target: DeliveryTarget,
     opts?: {
@@ -686,13 +846,12 @@ export class TurnCoordinator {
       }
       try {
         const cwd = this.getBotWorkspace(botId);
-        const loaded = await client.loadSession(
-          existing.agySessionId,
-          cwd,
-          mcpServers,
-        ).catch(async () => {
-          return await client.resumeSession(existing.agySessionId, cwd, mcpServers);
-        });
+        const loaded = await client
+          .loadSession(existing.agySessionId, cwd, mcpServers)
+          .catch(async (loadErr) => {
+            if (isFatalSessionLoadError(loadErr)) throw loadErr;
+            return await client.resumeSession(existing.agySessionId, cwd, mcpServers);
+          });
         this.markSessionLoaded(client, existing.agySessionId);
         const configOptions = await applySessionRuntimeConfig(
           client,
@@ -717,8 +876,15 @@ export class TurnCoordinator {
         });
         this.commandRouter.cacheConfigOptions(target.chatKey, configOptions);
         return { sessionId: existing.agySessionId, configOptions };
-      } catch {
-        // Fall through to create a fresh session if old session can no longer be loaded
+      } catch (err) {
+        this.loadedSessions.get(client)?.delete(existing.agySessionId);
+        if (isFatalSessionLoadError(err)) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[agy-bot] Failed to load/resume ACP session "${existing.agySessionId}" for ${botId}/${target.chatKey}; creating fresh session: ${msg}`,
+        );
       }
     }
 
@@ -791,7 +957,15 @@ export class TurnCoordinator {
         this.loadedSessions.delete(client);
       });
     }
+    if (set.has(sessionId)) {
+      set.delete(sessionId);
+    }
     set.add(sessionId);
+    while (set.size > TurnCoordinator.MAX_LOADED_SESSIONS_PER_CLIENT) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
   }
 
   private getBotWorkspace(botId: string): string {
@@ -806,6 +980,8 @@ export class TurnCoordinator {
     stream: ChannelStreamHandle,
     params: AcpRequestPermissionParams,
     taskId?: string,
+    allowedOperatorId?: string,
+    signal?: AbortSignal,
   ): Promise<{ outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }> {
     const bot = new BotRegistry(this.options.customHome).getBot(botId);
     const sess = this.options.sessionStore.getSession(botId, target.chatKey);
@@ -827,6 +1003,8 @@ export class TurnCoordinator {
       params,
       stream,
       attribution: { sourceBotId: botId, taskId },
+      allowedOperatorId,
+      signal,
     });
   }
 
@@ -837,6 +1015,7 @@ export class TurnCoordinator {
     client.setPermissionHandler(async (params: AcpRequestPermissionParams) => {
       const ctx = this.activeSessionTargets.get(params.sessionId);
       if (!ctx) return rejectPermissionOutcome(params);
+      const activeHandle = this.dispatcher.getActiveTurn(ctx.target.chatKey);
       return await this.handlePermissionForSession(
         ctx.botId,
         params.sessionId,
@@ -845,12 +1024,15 @@ export class TurnCoordinator {
         ctx.stream,
         params,
         ctx.taskId,
+        ctx.requesterId,
+        activeHandle?.abortController.signal,
       );
     });
 
     client.setQuestionHandler(async (_method: string, params: AcpQuestionParams) => {
       const ctx = this.activeSessionTargets.get(params.sessionId);
       if (!ctx) return { action: 'cancel' };
+      const activeHandle = this.dispatcher.getActiveTurn(ctx.target.chatKey);
       return await this.interactionBridge.requestQuestion({
         botId: ctx.botId,
         sessionId: params.sessionId,
@@ -859,6 +1041,8 @@ export class TurnCoordinator {
         params,
         stream: ctx.stream,
         attribution: { sourceBotId: ctx.botId, taskId: ctx.taskId },
+        allowedOperatorId: ctx.requesterId,
+        signal: activeHandle?.abortController.signal,
       });
     });
   }
@@ -973,6 +1157,7 @@ export class TurnCoordinator {
     let sessionId = '';
     let client: AcpClient | null = null;
     let stream: ChannelStreamHandle | null = null;
+    let streamFinished = false;
     let disposeSessionHandlers: (() => void) | null = null;
     let onUpdate: ((evt: AcpStreamEvent) => void) | null = null;
     let toolCallCount = 0;
@@ -1008,6 +1193,10 @@ export class TurnCoordinator {
         activeHandle.sessionId = sessionId;
       }
 
+      if (cancelledByTask || Boolean(activeHandle?.abortController.signal.aborted)) {
+        throw new Error('Cancelled by user');
+      }
+
       if (adapter.addReaction && message.messageId) {
         void adapter.addReaction(message.messageId, 'THINKING').catch(() => undefined);
       }
@@ -1022,6 +1211,7 @@ export class TurnCoordinator {
       const sessionCtx = {
         botId,
         taskId,
+        requesterId: message.senderId,
         adapter,
         target,
         stream: activeStream,
@@ -1040,6 +1230,8 @@ export class TurnCoordinator {
               activeStream,
               params,
               taskId,
+              message.senderId,
+              activeHandle?.abortController.signal,
             ),
           onQuestion: async (_method, params) =>
             await this.interactionBridge.requestQuestion({
@@ -1051,6 +1243,7 @@ export class TurnCoordinator {
               stream: activeStream,
               attribution: { sourceBotId: botId, taskId },
               allowedOperatorId: message.senderId,
+              signal: activeHandle?.abortController.signal,
             }),
         });
       }
@@ -1091,9 +1284,11 @@ export class TurnCoordinator {
         if (evt.type === 'text_delta') {
           if (evt.text) hasOutputOrSideEffect = true;
           fullText += evt.text;
-          void activeStream.setContent(fullText);
+          void activeStream.setContent(fullText).catch(() => undefined);
         } else if (evt.type === 'thought_delta') {
-          void activeStream.pushProgress?.({ kind: 'thought', title: '思考中', detail: evt.text });
+          void activeStream
+            .pushProgress?.({ kind: 'thought', title: '思考中', detail: evt.text })
+            .catch(() => undefined);
         } else if (evt.type === 'tool_call') {
           hasOutputOrSideEffect = true;
           sessionCtx.toolCallCount += 1;
@@ -1208,17 +1403,21 @@ export class TurnCoordinator {
           this.commandRouter.cacheConfigOptions(target.chatKey, evt.configOptions);
           const liveModel = readLiveConfigValue(evt.configOptions, 'model');
           if (liveModel) actualModel = liveModel;
-          const currentSession = this.options.sessionStore.getSession(botId, target.chatKey);
-          if (currentSession) {
-            this.options.sessionStore.saveSession(botId, {
-              chatKey: target.chatKey,
-              channelId: target.channelId,
-              agySessionId: currentSession.agySessionId,
-              model: fallbackUsed ? currentSession.model : (liveModel ?? currentSession.model),
-              effort:
-                readLiveConfigValue(evt.configOptions, 'thought_level') ?? currentSession.effort,
-              mode: readLiveConfigValue(evt.configOptions, 'mode') ?? currentSession.mode,
-            });
+          try {
+            const currentSession = this.options.sessionStore.getSession(botId, target.chatKey);
+            if (currentSession) {
+              this.options.sessionStore.saveSession(botId, {
+                chatKey: target.chatKey,
+                channelId: target.channelId,
+                agySessionId: currentSession.agySessionId,
+                model: fallbackUsed ? currentSession.model : (liveModel ?? currentSession.model),
+                effort:
+                  readLiveConfigValue(evt.configOptions, 'thought_level') ?? currentSession.effort,
+                mode: readLiveConfigValue(evt.configOptions, 'mode') ?? currentSession.mode,
+              });
+            }
+          } catch {
+            // ignore config snapshot update failure during shutdown
           }
         }
       };
@@ -1233,6 +1432,9 @@ export class TurnCoordinator {
       if (botCfg.hindsight.enabled && botCfg.hindsight.autoRecall) {
         const recalled = await recallHindsight(botCfg.hindsight, message.text).catch(() => []);
         recalledContext = formatHindsightRecallBlock(recalled, botCfg.hindsight.recallMaxChars);
+      }
+      if (cancelledByTask || Boolean(activeHandle?.abortController.signal.aborted)) {
+        throw new Error('Cancelled by user');
       }
       const contentBlocks = buildInboundPromptBlocks(message, broadcastCtx, recalledContext);
 
@@ -1339,59 +1541,69 @@ export class TurnCoordinator {
         toolCallCount: sessionCtx.toolCallCount,
         model: effectiveModel,
       });
+      streamFinished = true;
 
-      // Persist conversation transcript in SQLite FTS5
-      const store = this.options.sessionStore.getStore(botId);
-      store.appendMessage({ sessionId, role: 'user', content: message.text });
-      store.appendMessage({
-        sessionId,
-        role: 'assistant',
-        content: finalResponse,
-        toolSummaryJson: toolSummaries.length ? JSON.stringify(toolSummaries) : null,
-      });
+      // Post-finish persistence, artifact delivery, and hooks are isolated so failures never abort an already-finished stream
+      try {
+        const store = this.options.sessionStore.getStore(botId);
+        store.appendMessage({ sessionId, role: 'user', content: message.text });
+        store.appendMessage({
+          sessionId,
+          role: 'assistant',
+          content: finalResponse,
+          toolSummaryJson: toolSummaries.length ? JSON.stringify(toolSummaries) : null,
+        });
 
-      finishTaskOnce({
-        status: 'succeeded',
-        durationMs,
-        actualModel: effectiveModel ?? null,
-        fallbackReason: fallbackReason ?? null,
-        toolCallsCount: sessionCtx.toolCallCount,
-        summary: finalResponse.slice(0, 200),
-      });
+        finishTaskOnce({
+          status: 'succeeded',
+          durationMs,
+          actualModel: effectiveModel ?? null,
+          fallbackReason: fallbackReason ?? null,
+          toolCallsCount: sessionCtx.toolCallCount,
+          summary: finalResponse.slice(0, 200),
+        });
 
-      // Deliver any outbound artifacts explicitly registered via artifact_send MCP tool
-      const pendingArtifacts = store.claimPendingOutboundArtifacts(target.chatKey);
-      for (const item of pendingArtifacts) {
-        const detectedFormat = detectImageFormatFromFile(item.filePath);
-        const artifactKind: 'image' | 'file' =
-          detectedFormat && isFeishuUploadableImageMime(detectedFormat.mimeType)
-            ? 'image'
-            : 'file';
-        const artifact: OutboundArtifact = {
-          filePath: item.filePath,
-          fileName: item.filePath.split('/').pop() ?? 'artifact',
-          kind: artifactKind,
-          caption: item.caption ?? undefined,
-        };
-        try {
-          await adapter.sendArtifact(target, artifact);
-        } catch (err) {
-          await adapter.sendText(
-            target,
-            `⚠️ 文件发送失败（\`${artifact.fileName}\`）：${err instanceof Error ? err.message : String(err)}`,
-          ).catch(() => undefined);
+        // Deliver any outbound artifacts explicitly registered via artifact_send MCP tool
+        const pendingArtifacts = store.claimPendingOutboundArtifacts(target.chatKey);
+        for (const item of pendingArtifacts) {
+          const detectedFormat = detectImageFormatFromFile(item.filePath);
+          const artifactKind: 'image' | 'file' =
+            detectedFormat && isFeishuUploadableImageMime(detectedFormat.mimeType)
+              ? 'image'
+              : 'file';
+          const artifact: OutboundArtifact = {
+            filePath: item.filePath,
+            fileName: item.filePath.split('/').pop() ?? 'artifact',
+            kind: artifactKind,
+            caption: item.caption ?? undefined,
+          };
+          try {
+            await adapter.sendArtifact(target, artifact);
+          } catch (err) {
+            await adapter
+              .sendText(
+                target,
+                `⚠️ 文件发送失败（\`${artifact.fileName}\`）：${err instanceof Error ? err.message : String(err)}`,
+              )
+              .catch(() => undefined);
+          }
         }
-      }
 
-      // Notify post-turn evolution hook
-      this.options.onTurnCompleted?.({
-        botId,
-        sessionId,
-        chatKey: target.chatKey,
-        toolCallCount: sessionCtx.toolCallCount,
-        userText: message.text,
-        assistantText: finalResponse,
-      });
+        // Notify post-turn evolution hook
+        this.options.onTurnCompleted?.({
+          botId,
+          sessionId,
+          chatKey: target.chatKey,
+          toolCallCount: sessionCtx.toolCallCount,
+          userText: message.text,
+          assistantText: finalResponse,
+        });
+      } catch (postErr) {
+        console.error(
+          `[agy-bot] Post-turn persistence/hook error (${botId}/${target.chatKey}):`,
+          postErr,
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isCancelled =
@@ -1412,10 +1624,10 @@ export class TurnCoordinator {
       if (!isCancelled && adapter.addReaction && message.messageId) {
         void adapter.addReaction(message.messageId, 'CrossMark').catch(() => undefined);
       }
-      if (stream) {
+      if (stream && !streamFinished) {
         await stream.abort(isCancelled ? '任务已取消' : msg).catch(() => undefined);
       }
-      if (!isCancelled) {
+      if (!isCancelled && !streamFinished) {
         await adapter.sendText(target, `❌ 执行出错：${msg}`).catch(() => undefined);
       }
     } finally {
@@ -1431,7 +1643,11 @@ export class TurnCoordinator {
         disposeSessionHandlers();
         disposeSessionHandlers = null;
       }
-      ensureIsolatedDirPermissions(getBotPaths(botId, this.options.customHome).geminiIsolatedDir);
+      try {
+        ensureIsolatedDirPermissions(getBotPaths(botId, this.options.customHome).geminiIsolatedDir);
+      } catch {
+        // ignore permission sync error during shutdown
+      }
       if (client && onUpdate) {
         client.off('session_update', onUpdate);
       }
@@ -1441,11 +1657,43 @@ export class TurnCoordinator {
     }
   }
 
-  private buildPromptBlocks(message: InboundMessage): AcpContentBlock[] {
-    return buildInboundPromptBlocks(message);
+  private async compactSession(botId: string, target: DeliveryTarget): Promise<void> {
+    const adapter = this.options.channelManager.get(target.channelId);
+    if (this.dispatcher.isBusy(target.chatKey)) {
+      await adapter
+        ?.sendText(target, '⚠️ 当前任务运行中，请等待完成或先 /stop 后再压缩上下文。')
+        .catch(() => undefined);
+      return;
+    }
+
+    const syntheticMessage: InboundMessage = {
+      eventId: `compact_${randomUUID().slice(0, 8)}`,
+      messageId: '',
+      channelId: target.channelId,
+      channelType: target.channelType,
+      chatId: target.chatId,
+      chatType: target.chatType,
+      senderId: 'system',
+      text: '/compact',
+      mentionsBot: true,
+      attachments: [],
+      receivedAt: Date.now(),
+      target,
+    };
+
+    const dispatched = this.dispatcher.dispatch(syntheticMessage, async () => {
+      await this.runCompactSession(botId, target);
+    });
+    if (dispatched.queued) {
+      await adapter
+        ?.sendText(target, '⚠️ 当前任务运行中，请等待完成或先 /stop 后再压缩上下文。')
+        .catch(() => undefined);
+      return;
+    }
+    await dispatched.done;
   }
 
-  private async compactSession(botId: string, target: DeliveryTarget): Promise<void> {
+  private async runCompactSession(botId: string, target: DeliveryTarget): Promise<void> {
     const adapter = this.options.channelManager.get(target.channelId);
     const existing = this.options.sessionStore.getSession(botId, target.chatKey);
     if (!existing) {
@@ -1453,41 +1701,59 @@ export class TurnCoordinator {
       return;
     }
 
-    const client = await this.options.runtimePool.getClient(botId);
-    let summary = '';
-    const capture = (evt: AcpStreamEvent) => {
-      if (evt.sessionId === existing.agySessionId && evt.type === 'text_delta') {
-        summary += evt.text;
-      }
-    };
-    client.on('session_update', capture);
-    try {
-      await client.prompt(existing.agySessionId, [
-        {
-          type: 'text',
-          text: '请用简洁的结构化要点总结截至目前我们的核心目标、已完成事项、关键约束和待办，作为交接摘要（只输出摘要，不要执行工具）。',
-        },
-      ]);
-    } finally {
-      client.off('session_update', capture);
+    const activeHandle = this.dispatcher.getActiveTurn(target.chatKey);
+    if (activeHandle) {
+      activeHandle.botId = botId;
+      activeHandle.sessionId = existing.agySessionId;
     }
 
-    await this.ensureAcpSession(botId, target, {
-      forceNew: true,
-      title: existing.title ? `${existing.title} (压缩续接)` : '压缩续接会话',
-      extraPromptSection: `# Compacted Context Handoff\n${summary.trim()}`,
-      delegationContext: {
-        callChain: [botId],
-        originChannelId: target.channelId,
-        originChatId: target.chatId,
-        originChatType: target.chatType,
-      },
-    });
+    try {
+      const client = await this.options.runtimePool.getClient(botId);
+      let summary = '';
+      const capture = (evt: AcpStreamEvent) => {
+        if (evt.sessionId === existing.agySessionId && evt.type === 'text_delta') {
+          summary += evt.text;
+        }
+      };
+      client.on('session_update', capture);
+      let promptResult: { stopReason?: string } | undefined;
+      try {
+        if (activeHandle?.abortController.signal.aborted) return;
+        promptResult = await client.prompt(existing.agySessionId, [
+          {
+            type: 'text',
+            text: '请用简洁的结构化要点总结截至目前我们的核心目标、已完成事项、关键约束和待办，作为交接摘要（只输出摘要，不要执行工具）。',
+          },
+        ]);
+      } finally {
+        client.off('session_update', capture);
+      }
 
-    await adapter?.sendStatusCard(
-      target,
-      '🗜️ 已完成会话压缩并开启新上下文',
-      summary.trim() || '已完成交接。',
-    );
+      if (activeHandle?.abortController.signal.aborted || promptResult?.stopReason === 'cancelled') {
+        await adapter?.sendText(target, '🛑 会话压缩已取消。').catch(() => undefined);
+        return;
+      }
+
+      await this.ensureAcpSession(botId, target, {
+        forceNew: true,
+        title: existing.title ? `${existing.title} (压缩续接)` : '压缩续接会话',
+        extraPromptSection: `# Compacted Context Handoff\n${summary.trim()}`,
+        delegationContext: {
+          callChain: [botId],
+          originChannelId: target.channelId,
+          originChatId: target.chatId,
+          originChatType: target.chatType,
+        },
+      });
+
+      await adapter?.sendStatusCard(
+        target,
+        '🗜️ 已完成会话压缩并开启新上下文',
+        summary.trim() || '已完成交接。',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await adapter?.sendText(target, `❌ 会话压缩失败：${msg}`).catch(() => undefined);
+    }
   }
 }

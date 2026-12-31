@@ -75,8 +75,89 @@ function getHeader(headers: Record<string, string | string[] | undefined>, name:
 }
 
 const HMAC_V2_MAX_SKEW_SECONDS = 300;
+const HMAC_V2_REPLAY_TTL_MS = HMAC_V2_MAX_SKEW_SECONDS * 2 * 1000;
 const REQUEST_ID_TTL_MS = 60 * 60_000;
-const REQUEST_ID_MAX_ENTRIES = 512;
+const MAX_ENTRIES_PER_HOOK = 1024;
+const MAX_HOOK_BUCKETS = 128;
+const MAX_CONCURRENT_PROMPTS_PER_BOT = 4;
+
+interface WebhookAuthResult {
+  ok: boolean;
+  mode?: 'bearer' | 'github-hmac' | 'hmac-v2';
+  hmacV2ReplayKey?: string;
+}
+
+function verifyWebhookAuthWithDetail(
+  endpoint: WebhookEndpointConfig,
+  rawBody: Buffer,
+  headers: Record<string, string | string[] | undefined>,
+  extraEnv?: Record<string, string>,
+  nowMs = Date.now(),
+): WebhookAuthResult {
+  const secret = resolveSecretValue(endpoint.secret, extraEnv);
+  if (!secret || !secret.trim()) {
+    return { ok: false };
+  }
+
+  const checkBearer = (): WebhookAuthResult => {
+    const auth = getHeader(headers, 'authorization').trim();
+    if (auth.toLowerCase().startsWith('bearer ')) {
+      const token = auth.slice(7).trim();
+      if (token && safeEqualString(token, secret)) {
+        return { ok: true, mode: 'bearer' };
+      }
+    }
+    const direct = getHeader(headers, 'x-webhook-secret').trim();
+    if (direct && safeEqualString(direct, secret)) {
+      return { ok: true, mode: 'bearer' };
+    }
+    return { ok: false };
+  };
+
+  const checkGithubHmac = (): WebhookAuthResult => {
+    const sig = getHeader(headers, 'x-hub-signature-256').trim();
+    if (!sig.startsWith('sha256=')) return { ok: false };
+    const expected = `sha256=${createHmac('sha256', secret).update(rawBody).digest('hex')}`;
+    return safeEqualString(sig, expected)
+      ? { ok: true, mode: 'github-hmac' }
+      : { ok: false };
+  };
+
+  const checkHmacV2 = (): WebhookAuthResult => {
+    const tsRaw = getHeader(headers, 'x-webhook-timestamp').trim();
+    let sig = getHeader(headers, 'x-webhook-signature-v2').trim().toLowerCase();
+    if (!tsRaw || !sig) return { ok: false };
+    if (sig.startsWith('sha256=')) sig = sig.slice(7);
+    if (!/^\d+$/.test(tsRaw) || !/^[0-9a-f]{64}$/.test(sig)) return { ok: false };
+    const tsSec = Number(tsRaw);
+    const nowSec = Math.floor(nowMs / 1000);
+    if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > HMAC_V2_MAX_SKEW_SECONDS) {
+      return { ok: false };
+    }
+    const expected = createHmac('sha256', secret)
+      .update(`${tsRaw}.`)
+      .update(rawBody)
+      .digest('hex');
+    if (!safeEqualString(sig, expected)) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      mode: 'hmac-v2',
+      hmacV2ReplayKey: `${tsRaw}:${sig}`,
+    };
+  };
+
+  if (endpoint.authMode === 'bearer') return checkBearer();
+  if (endpoint.authMode === 'github-hmac') return checkGithubHmac();
+  if (endpoint.authMode === 'hmac-v2') return checkHmacV2();
+
+  const bearerRes = checkBearer();
+  if (bearerRes.ok) return bearerRes;
+  const ghRes = checkGithubHmac();
+  if (ghRes.ok) return ghRes;
+  return checkHmacV2();
+}
 
 export function verifyWebhookAuth(
   endpoint: WebhookEndpointConfig,
@@ -85,48 +166,7 @@ export function verifyWebhookAuth(
   extraEnv?: Record<string, string>,
   nowMs = Date.now(),
 ): boolean {
-  const secret = resolveSecretValue(endpoint.secret, extraEnv);
-
-  const checkBearer = (): boolean => {
-    const auth = getHeader(headers, 'authorization').trim();
-    if (auth.toLowerCase().startsWith('bearer ')) {
-      const token = auth.slice(7).trim();
-      if (token && safeEqualString(token, secret)) return true;
-    }
-    const direct = getHeader(headers, 'x-webhook-secret').trim();
-    if (direct && safeEqualString(direct, secret)) return true;
-    return false;
-  };
-
-  const checkGithubHmac = (): boolean => {
-    const sig = getHeader(headers, 'x-hub-signature-256').trim();
-    if (!sig.startsWith('sha256=')) return false;
-    const expected = `sha256=${createHmac('sha256', secret).update(rawBody).digest('hex')}`;
-    return safeEqualString(sig, expected);
-  };
-
-  const checkHmacV2 = (): boolean => {
-    const tsRaw = getHeader(headers, 'x-webhook-timestamp').trim();
-    let sig = getHeader(headers, 'x-webhook-signature-v2').trim().toLowerCase();
-    if (!tsRaw || !sig) return false;
-    if (sig.startsWith('sha256=')) sig = sig.slice(7);
-    if (!/^\d+$/.test(tsRaw) || !/^[0-9a-f]{64}$/.test(sig)) return false;
-    const tsSec = Number(tsRaw);
-    const nowSec = Math.floor(nowMs / 1000);
-    if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > HMAC_V2_MAX_SKEW_SECONDS) {
-      return false;
-    }
-    const expected = createHmac('sha256', secret)
-      .update(`${tsRaw}.`)
-      .update(rawBody)
-      .digest('hex');
-    return safeEqualString(sig, expected);
-  };
-
-  if (endpoint.authMode === 'bearer') return checkBearer();
-  if (endpoint.authMode === 'github-hmac') return checkGithubHmac();
-  if (endpoint.authMode === 'hmac-v2') return checkHmacV2();
-  return checkBearer() || checkGithubHmac() || checkHmacV2();
+  return verifyWebhookAuthWithDetail(endpoint, rawBody, headers, extraEnv, nowMs).ok;
 }
 
 export function renderWebhookTemplate(
@@ -240,7 +280,9 @@ function extractWebhookFields(
 
 export class WebhookService {
   private readonly log: (msg: string) => void;
-  private readonly seenRequestIds = new Map<string, number>();
+  private readonly seenRequestIds = new Map<string, Map<string, number>>();
+  private readonly seenHmacV2 = new Map<string, Map<string, number>>();
+  private readonly activePromptsByBot = new Map<string, number>();
   private readonly activeTaskControllers = new Map<string, AbortController>();
 
   constructor(private readonly options: WebhookServiceOptions) {
@@ -257,23 +299,71 @@ export class WebhookService {
     return true;
   }
 
-  private checkDuplicateRequestId(botId: string, hookId: string, requestId: string): boolean {
-    const trimmed = requestId.trim();
-    if (!trimmed) return false;
-    const now = Date.now();
-    for (const [key, expiresAt] of this.seenRequestIds) {
-      if (expiresAt <= now) this.seenRequestIds.delete(key);
+  private getOrCreateBucket(
+    store: Map<string, Map<string, number>>,
+    scopeKey: string,
+    now: number,
+  ): Map<string, number> {
+    let bucket = store.get(scopeKey);
+    if (bucket) {
+      for (const [k, expiresAt] of bucket) {
+        if (expiresAt <= now) bucket.delete(k);
+      }
+      return bucket;
     }
-    const scopedKey = `${botId}:${hookId}:${trimmed}`;
-    if (this.seenRequestIds.has(scopedKey)) {
-      return true;
+    bucket = new Map<string, number>();
+    store.set(scopeKey, bucket);
+    if (store.size > MAX_HOOK_BUCKETS) {
+      const oldestScope = store.keys().next().value;
+      if (oldestScope && oldestScope !== scopeKey) {
+        store.delete(oldestScope);
+      }
     }
-    this.seenRequestIds.set(scopedKey, now + REQUEST_ID_TTL_MS);
-    if (this.seenRequestIds.size > REQUEST_ID_MAX_ENTRIES) {
-      const oldest = this.seenRequestIds.keys().next().value;
-      if (oldest) this.seenRequestIds.delete(oldest);
+    return bucket;
+  }
+
+  private hasInBucket(
+    store: Map<string, Map<string, number>>,
+    scopeKey: string,
+    entryKey: string,
+    now: number,
+  ): boolean {
+    const bucket = store.get(scopeKey);
+    if (!bucket) return false;
+    for (const [k, expiresAt] of bucket) {
+      if (expiresAt <= now) bucket.delete(k);
     }
-    return false;
+    return bucket.has(entryKey);
+  }
+
+  private recordInBucket(
+    store: Map<string, Map<string, number>>,
+    scopeKey: string,
+    entryKey: string,
+    ttlMs: number,
+    now: number,
+  ): void {
+    const bucket = this.getOrCreateBucket(store, scopeKey, now);
+    bucket.delete(entryKey);
+    bucket.set(entryKey, now + ttlMs);
+    while (bucket.size > MAX_ENTRIES_PER_HOOK) {
+      const oldest = bucket.keys().next().value;
+      if (oldest === undefined) break;
+      bucket.delete(oldest);
+    }
+  }
+
+  private deleteFromBucket(
+    store: Map<string, Map<string, number>>,
+    scopeKey: string,
+    entryKey: string,
+  ): void {
+    const bucket = store.get(scopeKey);
+    if (!bucket) return;
+    bucket.delete(entryKey);
+    if (bucket.size === 0) {
+      store.delete(scopeKey);
+    }
   }
 
   private resolveTarget(
@@ -350,16 +440,16 @@ export class WebhookService {
       throw new WebhookHttpError(403, `Webhook "${hookId}" is disabled`);
     }
 
-    let authed = false;
+    let authResult: WebhookAuthResult;
     try {
-      authed = verifyWebhookAuth(hook, rawBody, headers);
+      authResult = verifyWebhookAuthWithDetail(hook, rawBody, headers);
     } catch (err) {
       this.log(
         `[webhook:${botId}:${hookId}] secret resolution failed: ${err instanceof Error ? err.message : String(err)}`,
       );
       throw new WebhookHttpError(500, 'Webhook secret configuration error');
     }
-    if (!authed) {
+    if (!authResult.ok) {
       throw new WebhookHttpError(401, 'Invalid webhook signature or secret');
     }
 
@@ -367,9 +457,10 @@ export class WebhookService {
       throw new WebhookHttpError(503, 'Gateway is draining for restart; retry shortly');
     }
 
+    const scopeKey = `${botId}:${hook.id}`;
+    const now = Date.now();
     const requestId = getHeader(headers, 'x-request-id').trim();
-    const scopedRequestId = requestId ? `${botId}:${hookId}:${requestId}` : '';
-    if (requestId && this.checkDuplicateRequestId(botId, hookId, requestId)) {
+    if (requestId && this.hasInBucket(this.seenRequestIds, scopeKey, requestId, now)) {
       const store = this.options.sessionStore.getStore(botId);
       const run = store.recordWebhookRun({
         hookId: hook.id,
@@ -392,11 +483,35 @@ export class WebhookService {
       };
     }
 
+    const hmacV2Key = authResult.mode === 'hmac-v2' ? authResult.hmacV2ReplayKey : undefined;
+    if (hmacV2Key && this.hasInBucket(this.seenHmacV2, scopeKey, hmacV2Key, now)) {
+      throw new WebhookHttpError(401, 'Replayed HMAC-V2 webhook signature rejected');
+    }
+
+    if (requestId) {
+      this.recordInBucket(this.seenRequestIds, scopeKey, requestId, REQUEST_ID_TTL_MS, now);
+    }
+    if (hmacV2Key) {
+      this.recordInBucket(this.seenHmacV2, scopeKey, hmacV2Key, HMAC_V2_REPLAY_TTL_MS, now);
+    }
+
+    const rollbackIdempotency = () => {
+      if (requestId) {
+        this.deleteFromBucket(this.seenRequestIds, scopeKey, requestId);
+      }
+      if (hmacV2Key) {
+        this.deleteFromBucket(this.seenHmacV2, scopeKey, hmacV2Key);
+      }
+    };
+
     const rawText = rawBody.toString('utf8').trim();
     const { event, source, subject, payloadText } = extractWebhookFields(hook, rawText, headers);
 
     const safeHeaderSummary = Object.entries(headers)
-      .filter(([k]) => !/authorization|secret|cookie|signature/i.test(k))
+      .filter(
+        ([k]) =>
+          !/authorization|secret|cookie|signature|api[-_]?key|token|password|credential/i.test(k),
+      )
       .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : (v ?? '')}`)
       .join('\n')
       .slice(0, 1500);
@@ -408,6 +523,20 @@ export class WebhookService {
       payload: payloadText || '(empty payload)',
       headers: safeHeaderSummary,
     });
+
+    let reservedPromptSlot = false;
+    if (hook.action === 'prompt') {
+      const activeCount = this.activePromptsByBot.get(botId) ?? 0;
+      if (activeCount >= MAX_CONCURRENT_PROMPTS_PER_BOT) {
+        rollbackIdempotency();
+        throw new WebhookHttpError(
+          429,
+          `Too many concurrent prompt webhooks for bot "${botId}" (max ${MAX_CONCURRENT_PROMPTS_PER_BOT})`,
+        );
+      }
+      this.activePromptsByBot.set(botId, activeCount + 1);
+      reservedPromptSlot = true;
+    }
 
     const store = this.options.sessionStore.getStore(botId);
     const startedAt = Date.now();
@@ -510,6 +639,11 @@ export class WebhookService {
                     signal: opts.signal,
                   });
                   if (res.error) throw new Error(res.error);
+                  if (res.status && res.status !== 'SUCCESS') {
+                    throw new Error(
+                      res.response || `Headless webhook prompt failed (status=${res.status})`,
+                    );
+                  }
                   return res.response ?? '';
                 };
             const runCall = async () =>
@@ -535,9 +669,7 @@ export class WebhookService {
           }
         } catch (err) {
           if (err instanceof DrainInProgressError) {
-            if (scopedRequestId) {
-              this.seenRequestIds.delete(scopedRequestId);
-            }
+            rollbackIdempotency();
             const finishedAt = Date.now();
             store.finishTaskRun(task.taskId, {
               status: 'interrupted',
@@ -554,6 +686,16 @@ export class WebhookService {
             abortController.signal.aborted || (err instanceof Error && err.name === 'AbortError');
           status = 'error';
           errorMsg = err instanceof Error ? err.message : String(err);
+        } finally {
+          if (reservedPromptSlot) {
+            reservedPromptSlot = false;
+            const remaining = (this.activePromptsByBot.get(botId) ?? 1) - 1;
+            if (remaining <= 0) {
+              this.activePromptsByBot.delete(botId);
+            } else {
+              this.activePromptsByBot.set(botId, remaining);
+            }
+          }
         }
       }
 
@@ -597,6 +739,7 @@ export class WebhookService {
             });
           }
         } catch (err) {
+          status = 'error';
           this.log(
             `Webhook "${hook.id}" delivery failed: ${err instanceof Error ? err.message : String(err)}`,
           );
@@ -629,6 +772,11 @@ export class WebhookService {
             );
           }
         }
+      }
+
+      // Roll back idempotency/replay reservation on transient failure with no delivery so upstream can retry
+      if (status === 'error' && !delivered) {
+        rollbackIdempotency();
       }
 
       const summary =
@@ -688,6 +836,14 @@ export class WebhookService {
         run,
       };
     } finally {
+      if (reservedPromptSlot) {
+        const remaining = (this.activePromptsByBot.get(botId) ?? 1) - 1;
+        if (remaining <= 0) {
+          this.activePromptsByBot.delete(botId);
+        } else {
+          this.activePromptsByBot.set(botId, remaining);
+        }
+      }
       this.activeTaskControllers.delete(taskKey);
     }
   }

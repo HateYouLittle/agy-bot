@@ -386,6 +386,14 @@ export function buildSseAndLogsSection(): string {
         headers: { authorization: 'Bearer ' + state.token, accept: 'text/event-stream' },
         signal: ctrl.signal,
       });
+      if (resp.status === 401) {
+        sessionStorage.removeItem('agy_cp_token');
+        state.token = '';
+        disconnectSse();
+        $('auth-error').textContent = 'Bearer Token 已失效（HTTP 401），请重新输入。';
+        $('auth-overlay').classList.remove('hidden');
+        return;
+      }
       if (!resp.ok || !resp.body) throw new Error('SSE HTTP ' + resp.status);
       pill.textContent = 'SSE 实时已连';
       pill.className = 'pill ok';

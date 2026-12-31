@@ -1,11 +1,20 @@
 import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
 import { auditBotSkills, formatSkillAuditMarkdown } from '../bots/skill-auditor.js';
 import { detectAgyBinary, getBotPaths, getHomePaths } from '../config/paths.js';
-import { BotDelegationConfigSchema, resolveSecretValue, WebhookEndpointSchema } from '../config/schema.js';
+import {
+  BotDelegationConfigSchema,
+  FeishuChannelBindingSchema,
+  resolveSecretValue,
+  TelegramChannelBindingSchema,
+  WebhookEndpointSchema,
+} from '../config/schema.js';
 import { initHomeStorage, loadGlobalConfig, upsertHomeEnvSecret } from '../config/store.js';
 import { EvolutionEngine } from '../evolution/evolution-engine.js';
 import {
@@ -38,12 +47,29 @@ import {
 import { runInteractiveSetupMenu } from './setup-menu.js';
 import { runWeixinChannelBinding } from './weixin-bind.js';
 
+function readCliVersion(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (const rel of ['../../package.json', '../../../package.json']) {
+    const candidate = resolve(here, rel);
+    if (!existsSync(candidate)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as { version?: unknown };
+      if (typeof parsed.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // fall through to next candidate
+    }
+  }
+  return process.env.npm_package_version ?? '0.0.0';
+}
+
 export function buildCli(): Command {
   const program = new Command();
   program
     .name('agy-bot')
     .description('Multi-bot, multi-channel, self-evolving IM agent platform built on agy CLI')
-    .version('0.2.0')
+    .version(readCliVersion())
     .option('--home <dir>', 'Override AGY_BOT_HOME directory');
 
   const homeOf = () => program.opts<{ home?: string }>().home;
@@ -61,8 +87,11 @@ export function buildCli(): Command {
       }
       shuttingDown = true;
       console.log(`\n[agy-bot] Received ${signal}; draining in-flight tasks before shutdown...`);
-      await gateway.stop({ drainTimeoutMs: 60_000 });
-      process.exit(0);
+      try {
+        await gateway.stop({ drainTimeoutMs: 60_000 });
+      } finally {
+        process.exit(0);
+      }
     };
     process.on('SIGINT', () => void shutdown('SIGINT'));
     process.on('SIGTERM', () => void shutdown('SIGTERM'));
@@ -74,6 +103,7 @@ export function buildCli(): Command {
     try {
       const resp = await fetch(url, {
         headers: { authorization: `Bearer ${cfg.controlPlane.token}` },
+        signal: AbortSignal.timeout(10_000),
       });
       const data = await resp.json();
       console.log(JSON.stringify(data, null, 2));
@@ -171,17 +201,40 @@ export function buildCli(): Command {
     .description('Show bot configuration')
     .action((id: string) => {
       const bot = new BotRegistry(homeOf()).getBot(id);
+      const maskSecret = (val: string) => (val.startsWith('env:') ? val : '***REDACTED***');
+      const maskRecord = (rec: Record<string, string>) =>
+        Object.fromEntries(Object.entries(rec).map(([k, v]) => [k, maskSecret(v)]));
+      const maskedLocalMcp = Object.fromEntries(
+        Object.entries(bot.isolation.localMcpServers).map(([name, spec]) => [
+          name,
+          'url' in spec
+            ? { ...spec, headers: maskRecord(spec.headers ?? {}) }
+            : { ...spec, env: maskRecord(spec.env ?? {}) },
+        ]),
+      );
       const masked = {
         ...bot,
+        isolation: {
+          ...bot.isolation,
+          localMcpServers: maskedLocalMcp,
+        },
+        hindsight: {
+          ...bot.hindsight,
+          ...(bot.hindsight.apiKey ? { apiKey: maskSecret(bot.hindsight.apiKey) } : {}),
+        },
+        webhooks: bot.webhooks.map((w) => ({
+          ...w,
+          secret: maskSecret(w.secret),
+        })),
         channels: bot.channels.map((c) =>
           c.type === 'feishu'
             ? {
                 ...c,
-                appSecret: c.appSecret.startsWith('env:') ? c.appSecret : '***REDACTED***',
+                appSecret: maskSecret(c.appSecret),
               }
             : {
                 ...c,
-                botToken: c.botToken.startsWith('env:') ? c.botToken : '***REDACTED***',
+                botToken: maskSecret(c.botToken),
               },
         ),
       };
@@ -410,12 +463,25 @@ export function buildCli(): Command {
       if (opts.type !== 'feishu') {
         throw new Error(`Unsupported channel type: ${opts.type}`);
       }
-      const updated = new BotRegistry(homeOf()).addChannel(botId, {
-        id: opts.id,
+      const registry = new BotRegistry(homeOf());
+      const bot = registry.getBot(botId);
+      const channelId = String(opts.id).trim();
+      if (bot.channels.some((c) => c.id === channelId)) {
+        throw new Error(`Channel "${channelId}" already exists on bot "${botId}"`);
+      }
+      const rawSecret = String(opts.appSecret).trim();
+      const envKey = `FEISHU_APP_SECRET_${botId}_${channelId}`
+        .toUpperCase()
+        .replace(/[^A-Z0-9_]/g, '_');
+      const secretRef = rawSecret.startsWith('env:') ? rawSecret : `env:${envKey}`;
+
+      // Validate full channel binding schema BEFORE writing secret to .env
+      const binding = FeishuChannelBindingSchema.parse({
+        id: channelId,
         type: 'feishu',
         enabled: true,
         appId: opts.appId,
-        appSecret: opts.appSecret,
+        appSecret: secretRef,
         domain: opts.domain,
         access: {
           dmPolicy: opts.dmPolicy,
@@ -429,7 +495,16 @@ export function buildCli(): Command {
           showToolDetails: true,
         },
       });
-      console.log(`Attached Feishu channel "${opts.id}" to bot "${updated.id}".`);
+      if (!rawSecret.startsWith('env:')) {
+        if (!rawSecret) {
+          throw new Error('--app-secret must not be empty');
+        }
+        upsertHomeEnvSecret(envKey, rawSecret, homeOf());
+      }
+      const updated = registry.addChannel(botId, binding);
+      console.log(
+        `Attached Feishu channel "${channelId}" to bot "${updated.id}" (secret stored as ${secretRef}).`,
+      );
     });
 
   channelCmd
@@ -474,15 +549,18 @@ export function buildCli(): Command {
       const registry = new BotRegistry(homeOf());
       const bot = registry.getBot(botId);
       const nextIdx = bot.channels.filter((c) => c.type === 'telegram').length + 1;
-      const channelId = opts.id ?? `telegram-${botId}-${nextIdx}`;
-      let botTokenRef = String(opts.token).trim();
-      if (!botTokenRef.startsWith('env:')) {
-        const envKey = `TELEGRAM_BOT_TOKEN_${botId}_${channelId}`
-          .toUpperCase()
-          .replace(/[^A-Z0-9_]/g, '_');
-        botTokenRef = upsertHomeEnvSecret(envKey, botTokenRef, homeOf());
+      const channelId = String(opts.id ?? `telegram-${botId}-${nextIdx}`).trim();
+      if (bot.channels.some((c) => c.id === channelId)) {
+        throw new Error(`Channel "${channelId}" already exists on bot "${botId}"`);
       }
-      const updated = registry.addChannel(botId, {
+      const rawToken = String(opts.token).trim();
+      const envKey = `TELEGRAM_BOT_TOKEN_${botId}_${channelId}`
+        .toUpperCase()
+        .replace(/[^A-Z0-9_]/g, '_');
+      const botTokenRef = rawToken.startsWith('env:') ? rawToken : `env:${envKey}`;
+
+      // Validate channel binding schema BEFORE mutating .env
+      const binding = TelegramChannelBindingSchema.parse({
         id: channelId,
         type: 'telegram',
         enabled: true,
@@ -500,6 +578,13 @@ export function buildCli(): Command {
           showProgress: true,
         },
       });
+      if (!rawToken.startsWith('env:')) {
+        if (!rawToken) {
+          throw new Error('--token must not be empty');
+        }
+        upsertHomeEnvSecret(envKey, rawToken, homeOf());
+      }
+      const updated = registry.addChannel(botId, binding);
       console.log(`Attached Telegram channel "${channelId}" to bot "${updated.id}" (token stored as ${botTokenRef}).`);
     });
 
@@ -812,6 +897,7 @@ export function buildCli(): Command {
                 'content-type': 'application/json',
               },
               body: '{}',
+              signal: AbortSignal.timeout(10_000),
             },
           );
           if (resp.ok) {
@@ -819,6 +905,7 @@ export function buildCli(): Command {
             console.log(JSON.stringify(data, null, 2));
             return;
           }
+          await resp.body?.cancel().catch(() => undefined);
         } catch {
           // gateway offline: fall back to local execution
         }
@@ -913,6 +1000,7 @@ export function buildCli(): Command {
                 'content-type': 'application/json',
               },
               body: JSON.stringify({ force: Boolean(opts.force) }),
+              signal: AbortSignal.timeout(10_000),
             },
           );
           if (resp.ok) {
@@ -920,6 +1008,7 @@ export function buildCli(): Command {
             console.log(JSON.stringify(data, null, 2));
             return;
           }
+          await resp.body?.cancel().catch(() => undefined);
         } catch {
           // gateway offline: fall back to local check
         }
@@ -1321,23 +1410,28 @@ export function buildCli(): Command {
     .option('--chat <chatId>', 'Explicit target chat ID')
     .option('--chat-type <type>', 'p2p or group')
     .action((botId: string, hookId: string, opts) => {
+      const registry = new BotRegistry(homeOf());
+      const bot = registry.getBot(botId);
+      if (bot.webhooks.some((w) => w.id === hookId)) {
+        throw new Error(`Webhook "${hookId}" already exists on bot "${botId}"`);
+      }
+
       let secretInput = typeof opts.secret === 'string' ? opts.secret.trim() : '';
       let generatedSecret: string | null = null;
       if (!secretInput) {
         generatedSecret = randomBytes(24).toString('hex');
         secretInput = generatedSecret;
       }
-      let secretRef = secretInput;
-      if (!secretRef.startsWith('env:')) {
-        const envKey = `WEBHOOK_SECRET_${botId}_${hookId}`
-          .toUpperCase()
-          .replace(/[^A-Z0-9_]/g, '_');
-        secretRef = upsertHomeEnvSecret(envKey, secretInput, homeOf());
-      }
       const rawExecMode = String(opts.execMode ?? 'acp').trim().toLowerCase();
       if (rawExecMode !== 'acp' && rawExecMode !== 'headless') {
         throw new Error('--exec-mode must be "acp" or "headless"');
       }
+      const envKey = `WEBHOOK_SECRET_${botId}_${hookId}`
+        .toUpperCase()
+        .replace(/[^A-Z0-9_]/g, '_');
+      const secretRef = secretInput.startsWith('env:') ? secretInput : `env:${envKey}`;
+
+      // Validate WebhookEndpointSchema BEFORE writing secret into .env
       const endpoint = WebhookEndpointSchema.parse({
         id: hookId,
         name: opts.name ?? hookId,
@@ -1351,7 +1445,11 @@ export function buildCli(): Command {
         targetChatId: opts.chat,
         targetChatType: opts.chatType,
       });
-      new BotRegistry(homeOf()).addWebhook(botId, endpoint);
+
+      if (!secretInput.startsWith('env:')) {
+        upsertHomeEnvSecret(envKey, secretInput, homeOf());
+      }
+      registry.addWebhook(botId, endpoint);
       const cfg = loadGlobalConfig(homeOf());
       console.log(`Created webhook "${hookId}" on bot "${botId}" (secret stored as ${secretRef}).`);
       console.log(`Endpoint: POST http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/hooks/${botId}/${hookId}`);
@@ -1395,6 +1493,7 @@ export function buildCli(): Command {
           subject: opts.subject,
           body: opts.body,
         }),
+        signal: AbortSignal.timeout(10_000),
       });
       const text = await resp.text();
       console.log(`HTTP ${resp.status}:`, text);

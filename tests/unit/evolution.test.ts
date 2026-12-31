@@ -232,6 +232,28 @@ describe('Self-Evolution Engine & Governance', () => {
     expect(jaSystemAppend).toContain('in ja');
   });
 
+  it('includes full existing memory keys index and durable/in-place guardrails in reflection prompt', () => {
+    const prompt = buildReflectionPrompt({
+      botName: 'Demo',
+      botId: 'demo',
+      configuredLanguage: 'auto',
+      existingSkills: [],
+      existingMemoryNotes: [
+        { scope: 'memory', category: 'project', key: 'agy_bot_repository' },
+        { scope: 'user', category: 'preference', key: 'preferred_language' },
+      ],
+      userMd: '# USER',
+      memoryMd: 'x'.repeat(8000) + '\nTAIL_SENTINEL',
+      recentMessages: [{ role: 'user', content: '更新 agy-bot 现状' }],
+    });
+    expect(prompt).toContain('DURABLE FACTS ONLY — SKIP VOLATILE & EPHEMERAL DATA');
+    expect(prompt).toContain('UPDATE IN PLACE — NEVER FORK DUPLICATE KEYS');
+    expect(prompt).toContain('- [memory/project] agy_bot_repository');
+    expect(prompt).toContain('- [user/preference] preferred_language');
+    // MEMORY.md is capped at 6000 chars so the tail is truncated, while the key index stays complete
+    expect(prompt).not.toContain('TAIL_SENTINEL');
+  });
+
   it('auto-applies skills immediately when skillGovernance is auto', async () => {
     const home = makeTempHome();
     new BotRegistry(home).createBot({ id: 'auto-bot', skillGovernance: 'auto' });

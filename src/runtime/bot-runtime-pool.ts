@@ -57,6 +57,7 @@ const DEFAULT_CRASH_COOLDOWN_MS = 60_000;
 export class BotRuntimePool {
   private readonly clients = new Map<string, AcpClient>();
   private readonly starting = new Map<string, Promise<AcpClient>>();
+  private readonly startingClients = new Map<string, AcpClient>();
   private readonly activeTurns = new Map<string, number>();
   private readonly lastActivityAt = new Map<string, number>();
   private readonly clientIdleTimeoutMs = new Map<string, number>();
@@ -64,6 +65,7 @@ export class BotRuntimePool {
   private readonly totalCrashes = new Map<string, number>();
   private readonly cooldownUntil = new Map<string, number>();
   private readonly manualStops = new WeakSet<AcpClient>();
+  private readonly stoppedClients = new WeakSet<AcpClient>();
   private readonly botStopGen = new Map<string, number>();
   private globalStopGen = 0;
   private reaperTimer: NodeJS.Timeout | null = null;
@@ -79,6 +81,15 @@ export class BotRuntimePool {
     this.crashLoopThreshold = Math.max(1, options.crashLoopThreshold ?? DEFAULT_CRASH_LOOP_THRESHOLD);
     this.crashLoopWindowMs = Math.max(1000, options.crashLoopWindowMs ?? DEFAULT_CRASH_LOOP_WINDOW_MS);
     this.crashCooldownMs = Math.max(0, options.crashCooldownMs ?? DEFAULT_CRASH_COOLDOWN_MS);
+  }
+
+  private stopClientOnce(client: AcpClient): Promise<void> {
+    this.manualStops.add(client);
+    if (this.stoppedClients.has(client)) {
+      return Promise.resolve();
+    }
+    this.stoppedClients.add(client);
+    return client.stop();
   }
 
   async getClient(botId: string): Promise<AcpClient> {
@@ -115,6 +126,10 @@ export class BotRuntimePool {
         const paths = getBotPaths(botId, this.options.customHome);
         new WorkspaceSync(this.options.customHome).syncBotWorkspace(bot);
 
+        if (isStale()) {
+          throw new Error(`Bot "${botId}" startup aborted by stop`);
+        }
+
         client = new AcpClient({
           agyBinary: detectAgyBinary(globalConfig.agyBinary),
           cwd: paths.workspaceDir,
@@ -130,10 +145,11 @@ export class BotRuntimePool {
       }
 
       if (isStale()) {
-        this.manualStops.add(client);
-        await client.stop().catch(() => undefined);
+        await this.stopClientOnce(client).catch(() => undefined);
         throw new Error(`Bot "${botId}" startup aborted by stop`);
       }
+
+      this.startingClients.set(botId, client);
 
       client.on('exit', (info?: { code?: number | null; signal?: NodeJS.Signals | null }) => {
         const isManual = this.manualStops.has(client);
@@ -146,10 +162,16 @@ export class BotRuntimePool {
         }
       });
 
-      await client.start();
+      try {
+        await client.start();
+      } finally {
+        if (this.startingClients.get(botId) === client) {
+          this.startingClients.delete(botId);
+        }
+      }
+
       if (isStale()) {
-        this.manualStops.add(client);
-        await client.stop().catch(() => undefined);
+        await this.stopClientOnce(client).catch(() => undefined);
         throw new Error(`Bot "${botId}" startup aborted by stop`);
       }
       this.clients.set(botId, client);
@@ -239,12 +261,11 @@ export class BotRuntimePool {
         const last = this.lastActivityAt.get(botId) ?? ts;
         if (ts - last >= idleTimeoutMs) {
           if (this.clients.get(botId) !== client) continue;
-          this.manualStops.add(client);
           this.clients.delete(botId);
           this.clientIdleTimeoutMs.delete(botId);
           reaped.push(botId);
           try {
-            await client.stop();
+            await this.stopClientOnce(client);
           } catch {
             // Continue reaping other idle clients even if one stop() rejects
           }
@@ -313,14 +334,18 @@ export class BotRuntimePool {
     if (inFlight) {
       this.starting.delete(botId);
     }
+    const startingClient = this.startingClients.get(botId);
+    if (startingClient) {
+      this.startingClients.delete(botId);
+    }
     const client = this.clients.get(botId);
     if (client) {
-      this.manualStops.add(client);
       this.clients.delete(botId);
       this.clientIdleTimeoutMs.delete(botId);
     }
     const tasks: Array<Promise<unknown>> = [];
-    if (client) tasks.push(client.stop());
+    if (client) tasks.push(this.stopClientOnce(client));
+    if (startingClient && startingClient !== client) tasks.push(this.stopClientOnce(startingClient));
     if (inFlight) tasks.push(inFlight.catch(() => undefined));
     if (tasks.length > 0) {
       await Promise.all(tasks);
@@ -332,14 +357,14 @@ export class BotRuntimePool {
     this.globalStopGen += 1;
     const inFlight = Array.from(this.starting.values());
     this.starting.clear();
+    const startingList = Array.from(this.startingClients.values());
+    this.startingClients.clear();
     const all = Array.from(this.clients.values());
-    for (const client of all) {
-      this.manualStops.add(client);
-    }
+    const uniqueClients = new Set<AcpClient>([...all, ...startingList]);
     this.clients.clear();
     this.clientIdleTimeoutMs.clear();
     await Promise.all([
-      ...all.map((c) => c.stop()),
+      ...Array.from(uniqueClients).map((c) => this.stopClientOnce(c)),
       ...inFlight.map((p) => p.catch(() => undefined)),
     ]);
   }

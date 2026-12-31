@@ -50,6 +50,7 @@ export interface PendingInteraction {
   allowedOperatorId?: string;
   createdAt: number;
   resolve: (value: unknown) => void;
+  cleanup: () => void;
 }
 
 interface InflightInteraction {
@@ -64,10 +65,12 @@ interface InflightInteraction {
   cancelReason: string;
   settled: boolean;
   resolve: (value: unknown) => void;
+  cleanup: () => void;
 }
 
 export interface InteractionBridgeOptions {
   customHome?: string;
+  interactionTimeoutMs?: number;
 }
 
 export interface RequestApprovalOptions {
@@ -80,6 +83,7 @@ export interface RequestApprovalOptions {
   attribution?: InteractionAttribution;
   allowedOperatorId?: string;
   requestId?: string;
+  signal?: AbortSignal;
 }
 
 export interface RequestQuestionOptions {
@@ -92,6 +96,7 @@ export interface RequestQuestionOptions {
   attribution?: InteractionAttribution;
   allowedOperatorId?: string;
   requestId?: string;
+  signal?: AbortSignal;
 }
 
 export type PermissionOutcome = {
@@ -122,12 +127,18 @@ function formatAttributionPrefix(attribution?: InteractionAttribution): string {
 }
 
 export class InteractionBridge {
+  private static readonly DEFAULT_INTERACTION_TIMEOUT_MS = 10 * 60_000;
   private readonly pending = new Map<string, PendingInteraction>();
   private readonly inflight = new Map<string, InflightInteraction>();
   private readonly customHome?: string;
+  private readonly interactionTimeoutMs: number;
 
   constructor(options: InteractionBridgeOptions = {}) {
     this.customHome = options.customHome;
+    this.interactionTimeoutMs = Math.max(
+      1000,
+      options.interactionTimeoutMs ?? InteractionBridge.DEFAULT_INTERACTION_TIMEOUT_MS,
+    );
   }
 
   get pendingCount(): number {
@@ -230,6 +241,7 @@ export class InteractionBridge {
       }
 
       this.pending.delete(interactionId);
+      pending.cleanup();
       const decision: ApprovalDecision = selected
         ? { outcome: 'selected', optionId: selected.optionId, label: selected.name }
         : { outcome: 'cancelled', label: '已通过控制台拒绝' };
@@ -250,6 +262,7 @@ export class InteractionBridge {
     const prompt = pending.prompt as QuestionPrompt;
     if (payload.decision === 'deny' && !payload.optionId && !payload.answer) {
       this.pending.delete(interactionId);
+      pending.cleanup();
       const answer: QuestionAnswer = { action: 'cancel' };
       try {
         await pending.adapter.updateQuestionCard(pending.cardRef, prompt, answer);
@@ -278,6 +291,7 @@ export class InteractionBridge {
     }
 
     this.pending.delete(interactionId);
+    pending.cleanup();
     const answer: QuestionAnswer = {
       action: 'accept',
       selectedOptionId,
@@ -329,6 +343,9 @@ export class InteractionBridge {
   }
 
   async requestApproval(options: RequestApprovalOptions): Promise<PermissionOutcome> {
+    if (options.signal?.aborted) {
+      return { outcome: { outcome: 'cancelled' } };
+    }
     const requestId = options.requestId?.trim() || `perm_${randomUUID().slice(0, 8)}`;
     const rawSummary = options.params.toolCall?.rawInput
       ? JSON.stringify(options.params.toolCall.rawInput, null, 2).slice(0, 800)
@@ -356,6 +373,32 @@ export class InteractionBridge {
       rejectPromise = reject;
     });
 
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const signal = options.signal;
+    const cancelPendingOrInflight = (reason: string) => {
+      const existingPending = this.pending.get(requestId);
+      if (existingPending) {
+        this.pending.delete(requestId);
+        this.cancelEntry(existingPending, existingPending.adapter, reason);
+        return;
+      }
+      if (!inflightEntry.cancelled) {
+        inflightEntry.cancelled = true;
+        inflightEntry.cancelReason = reason;
+        this.inflight.delete(requestId);
+        inflightEntry.cleanup();
+        inflightEntry.resolve({ outcome: { outcome: 'cancelled' } });
+      }
+    };
+    const onAbort = () => cancelPendingOrInflight('任务已中止，审批已取消');
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
     const inflightEntry: InflightInteraction = {
       kind: 'approval',
       requestId,
@@ -370,10 +413,20 @@ export class InteractionBridge {
       resolve: (val) => {
         if (inflightEntry.settled) return;
         inflightEntry.settled = true;
+        cleanup();
         resolvePromise(val as PermissionOutcome);
       },
+      cleanup,
     };
     this.inflight.set(requestId, inflightEntry);
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return await resultPromise;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     void (async () => {
       // Rotate stream card so interaction card appears cleanly below progress
@@ -381,6 +434,7 @@ export class InteractionBridge {
         await options.stream?.rotate();
       } catch (err) {
         this.inflight.delete(requestId);
+        cleanup();
         if (inflightEntry.cancelled) {
           inflightEntry.resolve({ outcome: { outcome: 'cancelled' } });
           return;
@@ -403,6 +457,7 @@ export class InteractionBridge {
         cardRef = await options.adapter.sendApprovalCard(options.target, prompt);
       } catch (err) {
         this.inflight.delete(requestId);
+        cleanup();
         if (inflightEntry.cancelled) {
           inflightEntry.resolve({ outcome: { outcome: 'cancelled' } });
           return;
@@ -417,7 +472,7 @@ export class InteractionBridge {
       }
 
       this.inflight.delete(requestId);
-      if (inflightEntry.cancelled) {
+      if (inflightEntry.cancelled || signal?.aborted) {
         inflightEntry.resolve({ outcome: { outcome: 'cancelled' } });
         void options.adapter
           .updateApprovalCard(cardRef, prompt, {
@@ -441,13 +496,22 @@ export class InteractionBridge {
         allowedOperatorId: options.allowedOperatorId?.trim() || undefined,
         createdAt: Date.now(),
         resolve: inflightEntry.resolve,
+        cleanup,
       });
+
+      timer = setTimeout(() => {
+        cancelPendingOrInflight('审批已超时，已自动取消');
+      }, this.interactionTimeoutMs);
+      timer.unref?.();
     })();
 
     return await resultPromise;
   }
 
   async requestQuestion(options: RequestQuestionOptions): Promise<Record<string, unknown>> {
+    if (options.signal?.aborted) {
+      return { action: 'cancel' };
+    }
     const requestId = options.requestId?.trim() || `q_${randomUUID().slice(0, 8)}`;
     const basePrompt = options.params.message ?? options.params.prompt ?? '请选择或回复你的确认信息：';
     const prefix = formatAttributionPrefix(options.attribution);
@@ -472,6 +536,32 @@ export class InteractionBridge {
       rejectPromise = reject;
     });
 
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const signal = options.signal;
+    const cancelPendingOrInflight = (reason: string) => {
+      const existingPending = this.pending.get(requestId);
+      if (existingPending) {
+        this.pending.delete(requestId);
+        this.cancelEntry(existingPending, existingPending.adapter, reason);
+        return;
+      }
+      if (!inflightEntry.cancelled) {
+        inflightEntry.cancelled = true;
+        inflightEntry.cancelReason = reason;
+        this.inflight.delete(requestId);
+        inflightEntry.cleanup();
+        inflightEntry.resolve({ action: 'cancel' });
+      }
+    };
+    const onAbort = () => cancelPendingOrInflight('任务已中止，提问已取消');
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
     const inflightEntry: InflightInteraction = {
       kind: 'question',
       requestId,
@@ -486,16 +576,27 @@ export class InteractionBridge {
       resolve: (val) => {
         if (inflightEntry.settled) return;
         inflightEntry.settled = true;
+        cleanup();
         resolvePromise(val as Record<string, unknown>);
       },
+      cleanup,
     };
     this.inflight.set(requestId, inflightEntry);
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return await resultPromise;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     void (async () => {
       try {
         await options.stream?.rotate();
       } catch (err) {
         this.inflight.delete(requestId);
+        cleanup();
         if (inflightEntry.cancelled) {
           inflightEntry.resolve({ action: 'cancel' });
           return;
@@ -518,6 +619,7 @@ export class InteractionBridge {
         cardRef = await options.adapter.sendQuestionCard(options.target, prompt);
       } catch (err) {
         this.inflight.delete(requestId);
+        cleanup();
         if (inflightEntry.cancelled) {
           inflightEntry.resolve({ action: 'cancel' });
           return;
@@ -532,7 +634,7 @@ export class InteractionBridge {
       }
 
       this.inflight.delete(requestId);
-      if (inflightEntry.cancelled) {
+      if (inflightEntry.cancelled || signal?.aborted) {
         inflightEntry.resolve({ action: 'cancel' });
         void options.adapter
           .updateQuestionCard(cardRef, prompt, { action: 'cancel' })
@@ -553,7 +655,13 @@ export class InteractionBridge {
         allowedOperatorId: options.allowedOperatorId?.trim() || undefined,
         createdAt: Date.now(),
         resolve: inflightEntry.resolve,
+        cleanup,
       });
+
+      timer = setTimeout(() => {
+        cancelPendingOrInflight('提问已超时，已自动取消');
+      }, this.interactionTimeoutMs);
+      timer.unref?.();
     })();
 
     return await resultPromise;
@@ -568,6 +676,10 @@ export class InteractionBridge {
     action: CardActionEvent,
     target?: DeliveryTarget,
   ): Promise<Record<string, unknown>> {
+    if (!action.operatorId || !action.operatorId.trim()) {
+      return { toast: { type: 'error', content: '无法识别操作者身份，已拒绝操作' } };
+    }
+
     const requestId = String(action.value.requestId ?? '');
     const pending = this.pending.get(requestId);
     if (!pending) {
@@ -602,14 +714,35 @@ export class InteractionBridge {
     }
 
     if (pending.allowedOperatorId && action.operatorId !== pending.allowedOperatorId) {
-      return { toast: { type: 'error', content: '仅发起该任务的用户可操作此卡片' } };
+      let isExplicitAdmin = false;
+      try {
+        const bot = new BotRegistry(this.customHome).getBot(adapter.botId);
+        const binding = bot.channels.find((c) => c.id === adapter.channelId);
+        if (binding) {
+          isExplicitAdmin =
+            (binding.type === 'weixin' &&
+              Boolean(binding.ownerUserId) &&
+              action.operatorId === binding.ownerUserId) ||
+            binding.access.allowedUsers.includes(action.operatorId);
+        }
+      } catch {
+        isExplicitAdmin = false;
+      }
+      if (!isExplicitAdmin) {
+        return { toast: { type: 'error', content: '仅原发起人或管理员可操作此确认卡片' } };
+      }
     }
-
-    this.pending.delete(requestId);
 
     if (pending.kind === 'approval') {
       const optionId = String(action.value.optionId ?? '');
-      const label = String(action.value.label ?? optionId);
+      const approvalPrompt = pending.prompt as ApprovalPrompt;
+      if (optionId && !approvalPrompt.options.some((opt) => opt.optionId === optionId)) {
+        return { toast: { type: 'error', content: '无效的审批选项' } };
+      }
+      this.pending.delete(requestId);
+      pending.cleanup();
+      const matchedOpt = approvalPrompt.options.find((opt) => opt.optionId === optionId);
+      const label = String(action.value.label ?? matchedOpt?.name ?? optionId);
       const decision: ApprovalDecision = optionId
         ? { outcome: 'selected', optionId, label }
         : { outcome: 'cancelled', label: '已取消' };
@@ -617,7 +750,7 @@ export class InteractionBridge {
       try {
         cardPatch = await adapter.updateApprovalCard(
           pending.cardRef,
-          pending.prompt as ApprovalPrompt,
+          approvalPrompt,
           decision,
           { inCallback: true },
         );
@@ -629,6 +762,8 @@ export class InteractionBridge {
       return { toast: { type: 'success', content: `已选择: ${label}` }, ...(cardPatch ?? {}) };
     }
 
+    this.pending.delete(requestId);
+    pending.cleanup();
     const selectedOptionId =
       action.selectedOption ?? (action.value.optionId ? String(action.value.optionId) : undefined);
     const answer: QuestionAnswer = selectedOptionId
@@ -724,6 +859,7 @@ export class InteractionBridge {
   }
 
   private cancelEntry(entry: PendingInteraction, adapter: ChannelAdapter, reason: string): void {
+    entry.cleanup();
     if (entry.kind === 'approval') {
       const cancelledDecision: ApprovalDecision = {
         outcome: 'cancelled',

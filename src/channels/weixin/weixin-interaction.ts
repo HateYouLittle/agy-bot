@@ -87,15 +87,43 @@ export function formatWeixinQuestionText(req: QuestionPrompt): string {
   return lines.join('\n');
 }
 
+export const WEIXIN_INTERACTION_TTL_MS = 10 * 60_000;
+
 export class WeixinInteractionManager {
   private readonly pendingByChat = new Map<string, WeixinPendingInteraction[]>();
   private readonly byRequestId = new Map<string, WeixinPendingInteraction>();
+
+  constructor(
+    private readonly ttlMs = WEIXIN_INTERACTION_TTL_MS,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
+
+  private pruneExpired(current = this.now()): void {
+    if (this.byRequestId.size === 0) return;
+    for (const [chatId, list] of this.pendingByChat) {
+      let writeIdx = 0;
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i];
+        if (current - entry.createdAt > this.ttlMs) {
+          this.byRequestId.delete(entry.requestId);
+        } else {
+          list[writeIdx] = entry;
+          writeIdx += 1;
+        }
+      }
+      if (writeIdx === 0) {
+        this.pendingByChat.delete(chatId);
+      } else if (writeIdx < list.length) {
+        list.length = writeIdx;
+      }
+    }
+  }
 
   registerApproval(
     chatId: string,
     prompt: ApprovalPrompt,
     messageId = '',
-    now = Date.now(),
+    now = this.now(),
   ): WeixinPendingApproval {
     const entry: WeixinPendingApproval = {
       kind: 'approval',
@@ -106,7 +134,7 @@ export class WeixinInteractionManager {
       options: prompt.options,
       createdAt: now,
     };
-    this.add(entry);
+    this.add(entry, now);
     return entry;
   }
 
@@ -114,7 +142,7 @@ export class WeixinInteractionManager {
     chatId: string,
     prompt: QuestionPrompt,
     messageId = '',
-    now = Date.now(),
+    now = this.now(),
   ): WeixinPendingQuestion {
     const entry: WeixinPendingQuestion = {
       kind: 'question',
@@ -125,7 +153,7 @@ export class WeixinInteractionManager {
       options: prompt.options,
       createdAt: now,
     };
-    this.add(entry);
+    this.add(entry, now);
     return entry;
   }
 
@@ -142,7 +170,11 @@ export class WeixinInteractionManager {
     if (entry) entry.messageId = messageId;
   }
 
-  private add(entry: WeixinPendingInteraction): void {
+  private add(entry: WeixinPendingInteraction, current = this.now()): void {
+    this.pruneExpired(current);
+    if (this.byRequestId.has(entry.requestId)) {
+      this.clear(entry.requestId);
+    }
     const list = this.pendingByChat.get(entry.chatId) ?? [];
     list.push(entry);
     this.pendingByChat.set(entry.chatId, list);
@@ -158,15 +190,18 @@ export class WeixinInteractionManager {
     if (list.length === 0) this.pendingByChat.delete(entry.chatId);
   }
 
-  hasPending(chatId: string): boolean {
+  hasPending(chatId: string, current = this.now()): boolean {
+    this.pruneExpired(current);
     return (this.pendingByChat.get(chatId)?.length ?? 0) > 0;
   }
 
-  getPending(chatId: string): WeixinPendingInteraction | undefined {
+  getPending(chatId: string, current = this.now()): WeixinPendingInteraction | undefined {
+    this.pruneExpired(current);
     return this.pendingByChat.get(chatId)?.[0];
   }
 
-  listPending(chatId: string): WeixinPendingInteraction[] {
+  listPending(chatId: string, current = this.now()): WeixinPendingInteraction[] {
+    this.pruneExpired(current);
     return [...(this.pendingByChat.get(chatId) ?? [])];
   }
 

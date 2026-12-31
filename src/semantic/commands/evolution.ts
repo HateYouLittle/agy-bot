@@ -42,19 +42,44 @@ export async function handleEvolutionDomainCommand(
   adapter: ChannelAdapter,
   target: DeliveryTarget,
   parsed: ParsedSlashCommand,
+  actor?: { chatType: 'p2p' | 'group'; senderId?: string },
 ): Promise<boolean> {
+  const actorCtx = actor ?? { chatType: target.chatType };
   if (parsed.name === 'evolve') {
+    const adminCheck = ctx.checkAdminAccess(adapter, actorCtx);
+    if (!adminCheck.allowed) {
+      await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限触发自进化反思'}`);
+      return true;
+    }
     if (!ctx.deps.onEvolveRequested) {
       await adapter.sendText(target, '自进化引擎尚未启用。');
       return true;
     }
-    await adapter.sendText(target, '🧬 正在启动后台反思与自进化分析，请稍候…');
-    const summary = await ctx.deps.onEvolveRequested(adapter.botId, target);
-    await adapter.sendStatusCard(target, '自进化反思完成', summary);
+    const botId = adapter.botId;
+    if (ctx.evolveInFlight.has(botId)) {
+      await adapter.sendText(target, '⏳ 当前 Bot 正在执行自进化反思，请等待本次完成后再试。');
+      return true;
+    }
+    ctx.evolveInFlight.add(botId);
+    try {
+      await adapter.sendText(target, '🧬 正在启动后台反思与自进化分析，请稍候…');
+      const summary = await ctx.deps.onEvolveRequested(botId, target);
+      await adapter.sendStatusCard(target, '自进化反思完成', summary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await adapter.sendText(target, `❌ 自进化反思失败：${msg}`).catch(() => undefined);
+    } finally {
+      ctx.evolveInFlight.delete(botId);
+    }
     return true;
   }
 
   if (parsed.name === 'evo') {
+    const adminCheck = ctx.checkAdminAccess(adapter, actorCtx);
+    if (!adminCheck.allowed) {
+      await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限管理自进化提案'}`);
+      return true;
+    }
     await handleEvoCommand(ctx, adapter, target, parsed.args);
     return true;
   }

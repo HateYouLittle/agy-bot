@@ -44,8 +44,10 @@ import {
 } from './feishu-message-utils.js';
 import { FeishuProgressReporter } from './feishu-progress.js';
 import { syncFeishuSlashCommands } from './feishu-slash-panel.js';
-import { FeishuStreamSession } from './feishu-stream-card.js';
+import { FeishuStreamSession, withTimeout } from './feishu-stream-card.js';
 import { FeishuTransport } from './feishu-transport.js';
+
+const MESSAGE_GET_TIMEOUT_MS = 15_000;
 
 export class FeishuChannelAdapter implements ChannelAdapter {
   readonly channelId: string;
@@ -339,11 +341,25 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   }
 
   private async fetchMessageItems(messageId: string) {
-    const resp = await this.transport.client.im.v1.message.get({
-      path: { message_id: messageId },
-      params: { card_msg_content_type: 'user_card_content' },
-    });
+    const resp = await withTimeout(
+      this.transport.client.im.v1.message.get({
+        path: { message_id: messageId },
+        params: { card_msg_content_type: 'user_card_content' },
+      }),
+      MESSAGE_GET_TIMEOUT_MS,
+      'im.v1.message.get',
+    );
     return resp?.data?.items ?? [];
+  }
+
+  private isSenderThisBot(sender?: { id?: string; sender_type?: string }): boolean {
+    if (!sender) return false;
+    const botOpenId = this.transport.getBotOpenId();
+    if (botOpenId && sender.id === botOpenId) return true;
+    if (sender.sender_type === 'app') {
+      return !sender.id || sender.id === this.binding.appId;
+    }
+    return false;
   }
 
   async normalizeInboundMessage(
@@ -359,26 +375,37 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     const msg = (evt.message ?? {}) as Record<string, unknown>;
     const messageId = String(msg.message_id ?? '');
     const chatId = String(msg.chat_id ?? '');
-    const rawChatType = String(msg.chat_type ?? 'p2p');
-    const chatType: 'p2p' | 'group' = rawChatType === 'group' ? 'group' : 'p2p';
+    const rawChatType = typeof msg.chat_type === 'string' ? msg.chat_type.trim() : '';
+    if (!rawChatType) return null;
+    if (rawChatType !== 'p2p' && rawChatType !== 'group' && rawChatType !== 'topic_group') {
+      this.onLog(`[feishu:${this.channelId}] ignoring unsupported chat_type: ${rawChatType}`);
+      return null;
+    }
+    const chatType: 'p2p' | 'group' = rawChatType === 'p2p' ? 'p2p' : 'group';
     const messageType = String(msg.message_type ?? 'text');
     const contentJson = String(msg.content ?? '{}');
+    // Plain quote-replies carry root_id/parent_id without thread_id; only treat
+    // messages with a native Feishu thread_id (omt_...) as topic/thread replies.
     const threadId =
-      typeof msg.thread_id === 'string' && msg.thread_id
-        ? msg.thread_id
-        : typeof msg.root_id === 'string' && msg.root_id
-          ? msg.root_id
-          : undefined;
+      typeof msg.thread_id === 'string' && msg.thread_id.trim()
+        ? msg.thread_id.trim()
+        : undefined;
     const mentions = Array.isArray(msg.mentions)
       ? (msg.mentions as Array<{ key?: string; id?: { open_id?: string }; name?: string }>)
       : undefined;
     const parentId = typeof msg.parent_id === 'string' && msg.parent_id ? msg.parent_id : undefined;
 
+    const botOpenId =
+      this.transport.getBotOpenId() ??
+      (chatType === 'group' && mentions && mentions.length > 0 && typeof this.transport.ensureBotOpenId === 'function'
+        ? await this.transport.ensureBotOpenId(this.onLog)
+        : undefined);
+
     const parsed = parseFeishuInboundContent(
       messageType,
       contentJson,
       mentions,
-      this.transport.getBotOpenId(),
+      botOpenId,
     );
 
     const preflight = evaluateInboundPreflightAccess(this.binding, {
@@ -406,12 +433,11 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         const parentItem =
           prefetchedParentItems.find((entry) => entry.message_id === parentId) ??
           prefetchedParentItems[0];
-        const botOpenId = this.transport.getBotOpenId();
-        isReplyToBot = Boolean(
-          parentItem?.sender?.sender_type === 'app' ||
-            (botOpenId && parentItem?.sender?.id === botOpenId),
+        isReplyToBot = this.isSenderThisBot(parentItem?.sender);
+      } catch (err) {
+        this.onLog(
+          `[feishu:${this.channelId}] parent message lookup error (${parentId}): ${err instanceof Error ? err.message : String(err)}`,
         );
-      } catch {
         isReplyToBot = false;
       }
       if (!isReplyToBot) {
@@ -503,11 +529,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       try {
         const items = prefetchedParentItems ?? (await this.fetchMessageItems(parentId));
         const item = items.find((entry) => entry.message_id === parentId) ?? items[0];
-        const botOpenId = this.transport.getBotOpenId();
-        isReplyToBot = Boolean(
-          item?.sender?.sender_type === 'app' ||
-            (botOpenId && item?.sender?.id === botOpenId),
-        );
+        isReplyToBot = this.isSenderThisBot(item?.sender);
         if (item) {
           const quoteMsgType = item.msg_type ?? 'text';
           const qParsed = parseFeishuInboundContent(
@@ -559,8 +581,10 @@ export class FeishuChannelAdapter implements ChannelAdapter {
             attachments.push(...quoteAttachments);
           }
         }
-      } catch {
-        // ignore quote lookup failure
+      } catch (err) {
+        this.onLog(
+          `[feishu:${this.channelId}] quote message lookup error (${parentId}): ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
 
@@ -598,7 +622,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     const value = (action.value ?? {}) as Record<string, unknown>;
     const selectedOption = typeof action.option === 'string' ? action.option : undefined;
 
-    if (!chatId || !messageId) return null;
+    if (!chatId || !messageId || !operatorId) return null;
 
     return {
       actionId: String(action.tag ?? 'callback'),

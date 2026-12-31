@@ -774,9 +774,10 @@ export function parseFeishuInboundContent(
   }
 
   const mentionsBot =
+    Boolean(botOpenId) &&
     Array.isArray(mentions) &&
     mentions.length > 0 &&
-    (!botOpenId || mentions.some((m) => m.id?.open_id === botOpenId || m.key?.startsWith('@_user_')));
+    mentions.some((m) => m.id?.open_id === botOpenId);
   const isQuote = Boolean(options?.isQuote);
 
   if (messageType === 'text') {

@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs';
+import { BotRegistry } from '../bots/bot-registry.js';
 import { getBotPaths } from '../config/paths.js';
+import type { ChannelBinding } from '../config/schema.js';
 import type { AcpConfigOption } from '../runtime/acp-protocol.js';
 import { fetchAgyUsage, type AgyUsageResult } from '../runtime/usage-fetcher.js';
 import type { ChannelAdapter } from './channel-adapter.js';
@@ -35,6 +37,7 @@ import {
   type ParsedSlashCommand,
 } from './commands/types.js';
 import { handleWeixinDomainCommand } from './commands/weixin.js';
+import { evaluateAdminAccess, type AccessDecision } from './router.js';
 import type { CardActionEvent, DeliveryTarget, InboundMessage } from './types.js';
 
 export {
@@ -53,9 +56,11 @@ export {
 };
 
 export class CommandRouter {
+  private static readonly MAX_CONFIG_CACHE_ENTRIES = 500;
   private readonly lastConfigOptions = new Map<string, AcpConfigOption[]>();
   private readonly usageInFlight = new Map<string, Promise<AgyUsageResult>>();
   private readonly usageCardRefreshing = new Set<string>();
+  private readonly evolveInFlight = new Set<string>();
   private readonly ctx: CommandHandlerContext;
 
   constructor(private readonly deps: CommandDependencies) {
@@ -66,13 +71,39 @@ export class CommandRouter {
       loadUsage: (botId) => this.loadUsage(botId),
       handleTextCommand: (adapter, message, ensureSession) =>
         this.handleTextCommand(adapter, message, ensureSession),
+      checkAdminAccess: (adapter, ctx) => this.checkAdminAccess(adapter, ctx),
       usageCardRefreshing: this.usageCardRefreshing,
+      evolveInFlight: this.evolveInFlight,
     };
   }
 
+  private checkAdminAccess(
+    adapter: ChannelAdapter,
+    ctx: { chatType: 'p2p' | 'group'; senderId?: string; requireExplicitOwnerForHighRisk?: boolean },
+  ): AccessDecision {
+    let binding: ChannelBinding | undefined;
+    try {
+      const bot = new BotRegistry(this.deps.customHome).getBot(adapter.botId);
+      binding = bot.channels.find((c) => c.id === adapter.channelId);
+    } catch {
+      binding = undefined;
+    }
+    if (!binding) {
+      return { allowed: false, reason: '渠道未配置或已移除，管理命令已拒绝' };
+    }
+    return evaluateAdminAccess(binding, ctx);
+  }
+
   cacheConfigOptions(chatKey: string, options?: AcpConfigOption[]): void {
-    if (options && options.length > 0) {
-      this.lastConfigOptions.set(chatKey, options);
+    if (!options || options.length === 0) return;
+    if (this.lastConfigOptions.has(chatKey)) {
+      this.lastConfigOptions.delete(chatKey);
+    }
+    this.lastConfigOptions.set(chatKey, options);
+    while (this.lastConfigOptions.size > CommandRouter.MAX_CONFIG_CACHE_ENTRIES) {
+      const oldestKey = this.lastConfigOptions.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.lastConfigOptions.delete(oldestKey);
     }
   }
 
@@ -87,14 +118,19 @@ export class CommandRouter {
   ): Promise<boolean> {
     const parsed = parseSlashCommand(message.text);
     if (!parsed) return false;
+    const actor = { chatType: message.chatType, senderId: message.senderId };
 
     if (await handleCoreCommand(this.ctx, adapter, message, parsed, ensureSession)) return true;
-    if (await handleModelCommand(this.ctx, adapter, message.target, parsed, ensureSession)) {
+    if (await handleModelCommand(this.ctx, adapter, message.target, parsed, ensureSession, actor)) {
       return true;
     }
     if (await handleDelegationDomainCommand(this.ctx, adapter, message, parsed)) return true;
-    if (await handleEvolutionDomainCommand(this.ctx, adapter, message.target, parsed)) return true;
-    if (await handleCronDomainCommand(this.ctx, adapter, message.target, parsed)) return true;
+    if (await handleEvolutionDomainCommand(this.ctx, adapter, message.target, parsed, actor)) {
+      return true;
+    }
+    if (await handleCronDomainCommand(this.ctx, adapter, message.target, parsed, actor)) {
+      return true;
+    }
     if (await handleQuotaDomainCommand(this.ctx, adapter, message.target, parsed)) return true;
     if (await handleWeixinDomainCommand(adapter, message.target, parsed)) return true;
 

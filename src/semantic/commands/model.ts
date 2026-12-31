@@ -11,11 +11,21 @@ export async function handleModelCommand(
   target: DeliveryTarget,
   parsed: ParsedSlashCommand,
   ensureSession: EnsureSessionFn,
+  actor?: { chatType: 'p2p' | 'group'; senderId?: string },
 ): Promise<boolean> {
+  const actorCtx = actor ?? { chatType: target.chatType };
   switch (parsed.name) {
     case 'model': {
       const fbMatch = /^fallback(?:\s+([\s\S]*))?$/i.exec(parsed.args.trim());
       if (fbMatch) {
+        const fbSub = (fbMatch[1] ?? '').trim().split(/\s+/)[0]?.toLowerCase() ?? 'list';
+        if (!['', 'list', 'show', 'status'].includes(fbSub)) {
+          const adminCheck = ctx.checkAdminAccess(adapter, actorCtx);
+          if (!adminCheck.allowed) {
+            await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限修改模型回退策略'}`);
+            return true;
+          }
+        }
         await handleModelFallbackCommand(ctx, adapter, target, fbMatch[1] ?? '');
         return true;
       }
@@ -31,6 +41,11 @@ export async function handleModelCommand(
     case 'permission':
     case 'mode': {
       if (['smart', 'turbo', 'strict'].includes(parsed.args.toLowerCase())) {
+        const adminCheck = ctx.checkAdminAccess(adapter, actorCtx);
+        if (!adminCheck.allowed) {
+          await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限修改审批策略'}`);
+          return true;
+        }
         await handleApprovalSwitch(ctx, adapter, target, parsed.args.toLowerCase());
       } else {
         await handleConfigSwitch(ctx, adapter, target, 'mode', parsed.args, ensureSession);
@@ -39,16 +54,31 @@ export async function handleModelCommand(
     }
 
     case 'approval': {
+      const adminCheck = ctx.checkAdminAccess(adapter, actorCtx);
+      if (!adminCheck.allowed) {
+        await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限修改审批策略'}`);
+        return true;
+      }
       await handleApprovalSwitch(ctx, adapter, target, parsed.args);
       return true;
     }
 
     case 'turbo': {
+      const adminCheck = ctx.checkAdminAccess(adapter, actorCtx);
+      if (!adminCheck.allowed) {
+        await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限修改审批策略'}`);
+        return true;
+      }
       await handleApprovalSwitch(ctx, adapter, target, 'turbo');
       return true;
     }
 
     case 'smart': {
+      const adminCheck = ctx.checkAdminAccess(adapter, actorCtx);
+      if (!adminCheck.allowed) {
+        await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限修改审批策略'}`);
+        return true;
+      }
       await handleApprovalSwitch(ctx, adapter, target, 'smart');
       return true;
     }

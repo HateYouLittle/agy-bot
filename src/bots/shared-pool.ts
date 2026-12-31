@@ -1,14 +1,52 @@
-import { cpSync, existsSync, readdirSync, rmSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { cpSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { getHomePaths } from '../config/paths.js';
-import { McpServerSpecSchema, SharedMcpPoolSchema, type McpServerSpec, type SharedMcpPool } from '../config/schema.js';
+import {
+  BotConfigSchema,
+  BotIdSchema,
+  McpServerSpecSchema,
+  SharedMcpPoolSchema,
+  type McpServerSpec,
+  type SharedMcpPool,
+} from '../config/schema.js';
 import { ensureDir, readJsonValidated, writeJsonAtomic } from '../config/store.js';
+
+export function validatePoolEntryName(name: string): string {
+  const trimmed = name.trim();
+  if (
+    !trimmed ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('..') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    throw new Error(`Invalid shared pool entry name: "${name}"`);
+  }
+  return trimmed;
+}
+
+function resolveContainedPoolPath(baseDir: string, entryName: string): string {
+  const validName = validatePoolEntryName(entryName);
+  const resolvedBase = resolve(baseDir);
+  const target = resolve(resolvedBase, validName);
+  const rel = relative(resolvedBase, target);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel) || rel !== validName) {
+    throw new Error(`Security violation: pool entry "${entryName}" escapes "${resolvedBase}"`);
+  }
+  return target;
+}
 
 export class SharedPoolManager {
   constructor(private readonly customHome?: string) {}
 
   private get paths() {
     return getHomePaths(this.customHome);
+  }
+
+  validatePoolEntryName(name: string): string {
+    return validatePoolEntryName(name);
   }
 
   listSkills(): string[] {
@@ -21,19 +59,19 @@ export class SharedPoolManager {
 
   addSkill(sourceDir: string, name?: string): string {
     const absSource = resolve(sourceDir);
-    const skillName = name ?? basename(absSource);
+    const skillName = validatePoolEntryName(name ?? basename(absSource));
     const skillMd = join(absSource, 'SKILL.md');
     if (!existsSync(skillMd)) {
       throw new Error(`Invalid skill directory "${absSource}": missing SKILL.md`);
     }
-    const dest = join(this.paths.sharedSkillsDir, skillName);
+    const dest = resolveContainedPoolPath(this.paths.sharedSkillsDir, skillName);
     ensureDir(this.paths.sharedSkillsDir);
     cpSync(absSource, dest, { recursive: true, force: true });
     return skillName;
   }
 
   removeSkill(name: string): void {
-    const target = join(this.paths.sharedSkillsDir, name);
+    const target = resolveContainedPoolPath(this.paths.sharedSkillsDir, name);
     if (existsSync(target)) {
       rmSync(target, { recursive: true, force: true });
     }
@@ -52,16 +90,18 @@ export class SharedPoolManager {
     if (!existsSync(absSource)) {
       throw new Error(`Rule file does not exist: "${absSource}"`);
     }
-    const rawName = name ?? basename(absSource);
+    const rawName = validatePoolEntryName(name ?? basename(absSource));
     const ruleName = rawName.endsWith('.md') ? rawName : `${rawName}.md`;
+    const dest = resolveContainedPoolPath(this.paths.sharedRulesDir, ruleName);
     ensureDir(this.paths.sharedRulesDir);
-    cpSync(absSource, join(this.paths.sharedRulesDir, ruleName), { force: true });
+    cpSync(absSource, dest, { force: true });
     return ruleName;
   }
 
   removeRule(name: string): void {
-    const ruleName = name.endsWith('.md') ? name : `${name}.md`;
-    const target = join(this.paths.sharedRulesDir, ruleName);
+    const clean = validatePoolEntryName(name);
+    const ruleName = clean.endsWith('.md') ? clean : `${clean}.md`;
+    const target = resolveContainedPoolPath(this.paths.sharedRulesDir, ruleName);
     if (existsSync(target)) {
       rmSync(target, { force: true });
     }
@@ -79,17 +119,50 @@ export class SharedPoolManager {
   }
 
   addMcpServer(name: string, spec: McpServerSpec): void {
+    const validName = validatePoolEntryName(name);
+    if (validName === 'hermes-memory') {
+      throw new Error('Cannot register reserved MCP server name "hermes-memory"');
+    }
     const validated = McpServerSpecSchema.parse(spec);
     const pool = this.loadMcpPool();
-    pool.servers[name] = validated;
-    writeJsonAtomic(this.paths.sharedMcpPoolFile, pool);
+    pool.servers[validName] = validated;
+    writeJsonAtomic(this.paths.sharedMcpPoolFile, pool, { mode: 0o600 });
   }
 
   removeMcpServer(name: string): boolean {
+    const validName = validatePoolEntryName(name);
     const pool = this.loadMcpPool();
-    if (!(name in pool.servers)) return false;
-    delete pool.servers[name];
-    writeJsonAtomic(this.paths.sharedMcpPoolFile, pool);
+    if (!(validName in pool.servers)) return false;
+
+    const mountedBy = this.findBotsMountingMcp(validName);
+    if (mountedBy.length > 0) {
+      throw new Error(
+        `Cannot remove shared MCP server "${validName}": currently mounted by bot(s): ${mountedBy.join(', ')}`,
+      );
+    }
+
+    delete pool.servers[validName];
+    writeJsonAtomic(this.paths.sharedMcpPoolFile, pool, { mode: 0o600 });
     return true;
+  }
+
+  private findBotsMountingMcp(mcpName: string): string[] {
+    const botsDir = this.paths.botsDir;
+    if (!existsSync(botsDir)) return [];
+    const mountedBy: string[] = [];
+    for (const entry of readdirSync(botsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !BotIdSchema.safeParse(entry.name).success) continue;
+      const cfgPath = join(botsDir, entry.name, 'bot.json');
+      if (!existsSync(cfgPath)) continue;
+      try {
+        const parsed = BotConfigSchema.safeParse(JSON.parse(readFileSync(cfgPath, 'utf8')));
+        if (parsed.success && parsed.data.isolation.mountedSharedMcp.includes(mcpName)) {
+          mountedBy.push(parsed.data.id);
+        }
+      } catch {
+        // Ignore broken bot.json while checking mounts
+      }
+    }
+    return mountedBy.sort();
   }
 }

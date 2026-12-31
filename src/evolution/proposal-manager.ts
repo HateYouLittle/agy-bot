@@ -1,12 +1,12 @@
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
 import { getBotPaths } from '../config/paths.js';
-import { ensureDir, writeJsonAtomic } from '../config/store.js';
+import { ensureDir, writeJsonAtomic, writeTextAtomic } from '../config/store.js';
 import { BotSqliteStore, type EvolutionProposalRecord } from '../memory/sqlite-store.js';
 
-function sanitizeSlug(name: string): string {
+export function sanitizeSlug(name: string): string {
   const cleaned = name
     .trim()
     .toLowerCase()
@@ -16,6 +16,60 @@ function sanitizeSlug(name: string): string {
     throw new Error(`Invalid skill/rule name: "${name}"`);
   }
   return cleaned;
+}
+
+export function buildSkillMarkdown(name: string, description: string, content: string): string {
+  if (content.trimStart().startsWith('---')) {
+    return content;
+  }
+  const safeName = sanitizeSlug(name);
+  const cleanDescription = description.replace(/[\r\n]+/g, ' ').trim() || safeName;
+  return `---\nname: ${safeName}\ndescription: ${JSON.stringify(cleanDescription)}\n---\n\n${content}\n`;
+}
+
+function isPathWithinRoot(rootDir: string, targetPath: string): boolean {
+  const rel = relative(rootDir, targetPath);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function assertNoSymlinkEscape(allowedRoot: string, targetPath: string): void {
+  const resolvedRoot = resolve(allowedRoot);
+  const resolvedTarget = resolve(targetPath);
+  if (!isPathWithinRoot(resolvedRoot, resolvedTarget)) {
+    throw new Error(`Security violation: target path escapes allowed root (${targetPath})`);
+  }
+
+  ensureDir(resolvedRoot);
+  const realRoot = realpathSync(resolvedRoot);
+
+  // Inspect every path segment from allowedRoot down to targetPath
+  const relSegments = relative(resolvedRoot, resolvedTarget).split(sep).filter(Boolean);
+  let cursor = resolvedRoot;
+  for (const segment of relSegments) {
+    cursor = join(cursor, segment);
+    if (!existsSync(cursor)) {
+      // Also check for dangling symlink via lstatSync
+      try {
+        const lst = lstatSync(cursor);
+        if (lst.isSymbolicLink()) {
+          throw new Error(`Security violation: symlink not allowed at proposal target "${cursor}"`);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+      break;
+    }
+    const lst = lstatSync(cursor);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Security violation: symlink not allowed along proposal path "${cursor}"`);
+    }
+    const realCursor = realpathSync(cursor);
+    if (realCursor !== realRoot && !isPathWithinRoot(realRoot, realCursor)) {
+      throw new Error(`Security violation: resolved path "${realCursor}" escapes "${realRoot}"`);
+    }
+  }
 }
 
 export function computeSimpleDiff(oldText: string, newText: string, fileLabel: string): string {
@@ -239,8 +293,18 @@ export class ProposalManager {
     notifyChatKey?: string | null;
     store?: BotSqliteStore;
     skipIfDuplicate?: boolean;
+    allowManualOverride?: boolean;
   }): CreateProposalResult {
     const bot = new BotRegistry(this.customHome).getBot(input.botId);
+    if (bot.evolution.skillGovernance === 'manual' && !input.allowManualOverride) {
+      return {
+        proposal: null,
+        autoApplied: false,
+        skipped: true,
+        skipReason: 'skillGovernance is set to manual',
+      };
+    }
+
     const { safeName, absPath, relPath } = this.resolveTargetPath(
       input.botId,
       input.targetType,
@@ -309,25 +373,57 @@ export class ProposalManager {
       if (!proposal) {
         throw new Error(`Evolution proposal "${proposalId}" not found`);
       }
+      if (proposal.status !== 'pending') {
+        throw new Error(
+          `Evolution proposal "${proposalId}" is not pending (current status: ${proposal.status})`,
+        );
+      }
 
-      // Re-validate path containment before writing
+      // Re-validate path containment and symlink boundaries before writing
+      const paths = getBotPaths(botId, this.customHome);
       const { absPath } = this.resolveTargetPath(botId, proposal.targetType, proposal.targetName);
       if (resolve(proposal.targetPath) !== absPath) {
         throw new Error('Proposal targetPath mismatch');
       }
 
-      ensureDir(dirname(absPath));
-      writeFileSync(absPath, proposal.fullContent, 'utf8');
+      const allowedBase = proposal.targetType === 'rule_update' ? paths.rulesDir : paths.skillsDir;
+      assertNoSymlinkEscape(paths.workspaceDir, absPath);
+      assertNoSymlinkEscape(allowedBase, absPath);
 
-      const gitSha = new GitVersioner(botId, this.customHome).snapshot(
-        `[skill-evolution] ${proposal.targetType}: ${proposal.targetName} (${proposal.id})`,
-      );
+      // Atomically claim the pending -> approved transition to prevent concurrent double-apply
+      const claimed = store.updateProposalStatusIfPending(proposalId, { status: 'approved' });
+      if (!claimed) {
+        const latest = store.getProposal(proposalId);
+        throw new Error(
+          `Evolution proposal "${proposalId}" is no longer pending (current status: ${latest?.status ?? 'unknown'})`,
+        );
+      }
+
+      try {
+        ensureDir(dirname(absPath));
+        assertNoSymlinkEscape(paths.workspaceDir, absPath);
+        assertNoSymlinkEscape(allowedBase, absPath);
+        writeTextAtomic(absPath, proposal.fullContent);
+      } catch (err) {
+        store.updateProposalStatus(proposalId, { status: 'pending' });
+        throw err;
+      }
+
+      let gitSha: string | null = null;
+      try {
+        gitSha = new GitVersioner(botId, this.customHome).snapshot(
+          `[skill-evolution] ${proposal.targetType}: ${proposal.targetName} (${proposal.id})`,
+        );
+      } catch (err) {
+        console.warn(
+          `[agy-bot] Proposal ${proposal.id} file written but git snapshot failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       const updated = store.updateProposalStatus(proposalId, {
         status: 'applied',
         gitCommit: gitSha,
       })!;
 
-      const paths = getBotPaths(botId, this.customHome);
       writeJsonAtomic(join(paths.proposalsDir, `${proposalId}.json`), updated);
       return updated;
     } finally {
@@ -343,9 +439,21 @@ export class ProposalManager {
     const ownStore = !externalStore;
     const store = externalStore ?? BotSqliteStore.forBot(botId, this.customHome);
     try {
-      const updated = store.updateProposalStatus(proposalId, { status: 'rejected' });
-      if (!updated) {
+      const existing = store.getProposal(proposalId);
+      if (!existing) {
         throw new Error(`Evolution proposal "${proposalId}" not found`);
+      }
+      if (existing.status !== 'pending') {
+        throw new Error(
+          `Evolution proposal "${proposalId}" is not pending (current status: ${existing.status})`,
+        );
+      }
+      const updated = store.updateProposalStatusIfPending(proposalId, { status: 'rejected' });
+      if (!updated) {
+        const latest = store.getProposal(proposalId);
+        throw new Error(
+          `Evolution proposal "${proposalId}" is no longer pending (current status: ${latest?.status ?? 'unknown'})`,
+        );
       }
       const paths = getBotPaths(botId, this.customHome);
       writeJsonAtomic(join(paths.proposalsDir, `${proposalId}.json`), updated);

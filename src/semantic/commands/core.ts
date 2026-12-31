@@ -58,7 +58,13 @@ export async function handleCoreCommand(
       }
       const client = ctx.deps.runtimePool.getRunningClient(botId);
       if (client && active.sessionId) {
-        await client.cancel(active.sessionId).catch(() => undefined);
+        try {
+          await client.cancel(active.sessionId);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await adapter.sendText(target, `⚠️ 已标记本地中止，但通知运行时取消失败：${msg}`);
+          return true;
+        }
       }
       await adapter.sendText(target, '🛑 已发送停止信号，正在中止当前任务…');
       return true;
@@ -120,6 +126,14 @@ export async function handleCoreCommand(
     }
 
     case 'memory': {
+      const adminCheck = ctx.checkAdminAccess(adapter, {
+        chatType: message.chatType,
+        senderId: message.senderId,
+      });
+      if (!adminCheck.allowed) {
+        await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限访问长期记忆管理'}`);
+        return true;
+      }
       await handleMemoryCommand(ctx, adapter, target, parsed.args);
       return true;
     }
@@ -130,6 +144,14 @@ export async function handleCoreCommand(
     }
 
     case 'rollback': {
+      const adminCheck = ctx.checkAdminAccess(adapter, {
+        chatType: message.chatType,
+        senderId: message.senderId,
+      });
+      if (!adminCheck.allowed) {
+        await adapter.sendText(target, `🔒 ${adminCheck.reason ?? '无权限执行回滚操作'}`);
+        return true;
+      }
       await handleRollbackCommand(ctx, adapter, target, parsed.args);
       return true;
     }
@@ -317,18 +339,49 @@ export async function handleMenuCardAction(
   }
 
   if (act === 'menu_compact') {
+    const adminCheck = ctx.checkAdminAccess(adapter, {
+      chatType: target.chatType,
+      senderId: action.operatorId,
+    });
+    if (!adminCheck.allowed) {
+      return `🔒 ${adminCheck.reason ?? '无权限执行会话压缩'}`;
+    }
+    if (ctx.deps.dispatcher.isBusy(target.chatKey)) {
+      return '⚠️ 当前任务运行中，请等待完成或先 /stop 后再压缩上下文。';
+    }
     if (ctx.deps.onCompactRequested) {
-      void ctx.deps.onCompactRequested(botId, target);
+      void ctx.deps.onCompactRequested(botId, target).catch(async (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        await adapter.sendText(target, `❌ 会话压缩失败：${msg}`).catch(() => undefined);
+      });
       return '🗜️ 已开始后台压缩交接';
     }
     return null;
   }
 
   if (act === 'menu_evolve') {
+    const adminCheck = ctx.checkAdminAccess(adapter, {
+      chatType: target.chatType,
+      senderId: action.operatorId,
+    });
+    if (!adminCheck.allowed) {
+      return `🔒 ${adminCheck.reason ?? '无权限触发自进化反思'}`;
+    }
     if (ctx.deps.onEvolveRequested) {
-      void ctx.deps.onEvolveRequested(botId, target).then((summary) =>
-        adapter.sendStatusCard(target, '自进化反思完成', summary),
-      );
+      if (ctx.evolveInFlight.has(botId)) {
+        return '⏳ 当前 Bot 正在执行自进化反思，请稍候…';
+      }
+      ctx.evolveInFlight.add(botId);
+      void ctx.deps
+        .onEvolveRequested(botId, target)
+        .then((summary) => adapter.sendStatusCard(target, '自进化反思完成', summary))
+        .catch(async (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          await adapter.sendText(target, `❌ 自进化反思失败：${msg}`).catch(() => undefined);
+        })
+        .finally(() => {
+          ctx.evolveInFlight.delete(botId);
+        });
       return '🧬 已启动自进化反思分析';
     }
     return null;
@@ -397,6 +450,13 @@ export async function handleMenuCardAction(
   }
 
   if (act === 'menu_set_approval' && action.selectedOption) {
+    const adminCheck = ctx.checkAdminAccess(adapter, {
+      chatType: target.chatType,
+      senderId: action.operatorId,
+    });
+    if (!adminCheck.allowed) {
+      return `🔒 ${adminCheck.reason ?? '无权限修改审批策略'}`;
+    }
     const mode = action.selectedOption as ApprovalPolicyMode;
     if (!['smart', 'turbo', 'strict'].includes(mode)) {
       return `无效的审批策略：${action.selectedOption}`;

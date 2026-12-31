@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 
 export const BotIdSchema = z
@@ -5,6 +6,32 @@ export const BotIdSchema = z
   .min(1)
   .max(64)
   .regex(/^[a-z0-9][a-z0-9_-]*$/, 'botId must match ^[a-z0-9][a-z0-9_-]*$');
+
+export const ChannelBindingIdSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(
+    /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/,
+    'channel id must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$',
+  )
+  .refine((id) => !id.includes('..'), 'channel id must not contain ".."');
+
+export const SafePoolEntryNameSchema = z
+  .string()
+  .trim()
+  .min(1, 'Mounted asset name must not be empty')
+  .max(128)
+  .refine(
+    (s) =>
+      s !== '.' &&
+      s !== '..' &&
+      !s.includes('..') &&
+      !s.includes('/') &&
+      !s.includes('\\') &&
+      !/[\x00-\x1f\x7f]/.test(s),
+    'Mounted asset name must not contain path separators, "..", or control characters',
+  );
 
 export const StdioMcpServerSchema = z.object({
   type: z.literal('stdio').optional(),
@@ -28,7 +55,7 @@ export const SharedMcpPoolSchema = z.object({
 export type SharedMcpPool = z.infer<typeof SharedMcpPoolSchema>;
 
 export const FeishuChannelBindingSchema = z.object({
-  id: z.string().min(1),
+  id: ChannelBindingIdSchema,
   type: z.literal('feishu'),
   enabled: z.boolean().default(true),
   appId: z.string().min(1),
@@ -58,7 +85,7 @@ export const FeishuChannelBindingSchema = z.object({
 export type FeishuChannelBinding = z.infer<typeof FeishuChannelBindingSchema>;
 
 export const WeixinChannelBindingSchema = z.object({
-  id: z.string().min(1),
+  id: ChannelBindingIdSchema,
   type: z.literal('weixin'),
   enabled: z.boolean().default(true),
   accountId: z.string().min(1),
@@ -92,7 +119,7 @@ export const WeixinChannelBindingSchema = z.object({
 export type WeixinChannelBinding = z.infer<typeof WeixinChannelBindingSchema>;
 
 export const TelegramChannelBindingSchema = z.object({
-  id: z.string().min(1),
+  id: ChannelBindingIdSchema,
   type: z.literal('telegram'),
   enabled: z.boolean().default(true),
   botToken: z.string().min(1),
@@ -149,7 +176,7 @@ export const WebhookEndpointSchema = z.object({
   name: z.string().min(1),
   enabled: z.boolean().default(true),
   /** Raw secret or env:VAR_NAME */
-  secret: z.string().min(1),
+  secret: z.string().trim().min(1),
   authMode: z.enum(['bearer', 'github-hmac', 'hmac-v2', 'either']).default('either'),
   action: z.enum(['prompt', 'text']).default('prompt'),
   executionMode: z.enum(['acp', 'headless']).default('acp'),
@@ -255,9 +282,9 @@ export const BotConfigSchema = z.object({
       /** Always defaults to false: completely shield host ~/.gemini/config/ */
       includeDefaultCustomizations: z.boolean().default(false),
       shieldHostGeminiConfig: z.boolean().default(true),
-      mountedSharedSkills: z.array(z.string()).default([]),
-      mountedSharedRules: z.array(z.string()).default([]),
-      mountedSharedMcp: z.array(z.string()).default([]),
+      mountedSharedSkills: z.array(SafePoolEntryNameSchema).default([]),
+      mountedSharedRules: z.array(SafePoolEntryNameSchema).default([]),
+      mountedSharedMcp: z.array(SafePoolEntryNameSchema).default([]),
       localMcpServers: z.record(z.string(), McpServerSpecSchema).default({}),
     })
     .default({}),
@@ -291,14 +318,19 @@ export const GlobalConfigSchema = z.object({
       enabled: z.boolean().default(true),
       host: z.string().default('127.0.0.1'),
       port: z.number().int().min(0).max(65535).default(18790),
-      token: z.string().min(16),
+      token: z
+        .string()
+        .min(16)
+        .refine((t) => !/^0+$/.test(t.trim()), 'Weak placeholder token is not allowed'),
+      allowedHosts: z.array(z.string().trim().min(1)).default([]),
     })
-    .default({
+    .default(() => ({
       enabled: true,
       host: '127.0.0.1',
       port: 18790,
-      token: '0000000000000000',
-    }),
+      token: randomBytes(24).toString('hex'),
+      allowedHosts: [],
+    })),
   watchdog: WatchdogConfigSchema.default({}),
   logging: z
     .object({
@@ -313,9 +345,12 @@ export function resolveSecretValue(value: string, extraEnv?: Record<string, stri
     return value;
   }
   const envName = value.slice(4).trim();
+  if (!envName) {
+    throw new Error('Empty environment variable name referenced by secret config');
+  }
   const resolved = extraEnv?.[envName] ?? process.env[envName];
-  if (!resolved) {
-    throw new Error(`Missing environment variable "${envName}" referenced by secret config`);
+  if (!resolved || !resolved.trim()) {
+    throw new Error(`Missing or empty environment variable "${envName}" referenced by secret config`);
   }
   return resolved;
 }

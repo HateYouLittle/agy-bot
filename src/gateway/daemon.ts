@@ -1,5 +1,5 @@
 import { BotRegistry } from '../bots/bot-registry.js';
-import { resolveSecretValue } from '../config/schema.js';
+import { resolveSecretValue, type ChannelBinding } from '../config/schema.js';
 import { loadGlobalConfig, reloadHomeEnv } from '../config/store.js';
 import { ControlPlaneServer } from '../api/control-server.js';
 import { createChannelAdapter } from '../channels/factory.js';
@@ -114,7 +114,10 @@ export class AgyBotGateway {
     { botId: string; source: string; timestamps: number[]; lastError: string }
   >();
   private readonly lastChannelAuthError = new Map<string, string>();
-  private stopping: Promise<void> | null = null;
+  private readonly channelSignatures = new Map<string, string>();
+  private syncChain: Promise<void> = Promise.resolve();
+  private stopping = false;
+  private stoppingPromise: Promise<void> | null = null;
 
   constructor(private readonly options: GatewayDaemonOptions = {}) {
     const baseLog = options.logger ?? ((m) => console.log(`[agy-bot] ${m}`));
@@ -228,6 +231,7 @@ export class AgyBotGateway {
     });
     this.controlServer = new ControlPlaneServer({
       customHome: options.customHome,
+      allowedHosts: cfg.controlPlane.allowedHosts,
       sessionStore: this.sessionStore,
       channelManager: this.channelManager,
       evolutionEngine: this.evolutionEngine,
@@ -528,25 +532,71 @@ export class AgyBotGateway {
     return totalRecovered;
   }
 
+  private computeChannelSignature(botId: string, channel: ChannelBinding): string {
+    const resolveSecret = (value?: string): string | undefined => {
+      if (!value) return value;
+      if (value.startsWith('env:')) {
+        return `${value}=${process.env[value.slice(4)] ?? ''}`;
+      }
+      return value;
+    };
+    const secretFingerprint =
+      channel.type === 'feishu'
+        ? [resolveSecret(channel.appId), resolveSecret(channel.appSecret)]
+        : [resolveSecret(channel.botToken)];
+    return JSON.stringify({ botId, channel, secretFingerprint });
+  }
+
   async syncChannels(targetBotId?: string): Promise<{ started: string[]; stopped: string[] }> {
+    let result: { started: string[]; stopped: string[] } = { started: [], stopped: [] };
+    const run = this.syncChain.then(async () => {
+      result = await this.syncChannelsInternal(targetBotId);
+    });
+    this.syncChain = run.catch(() => undefined);
+    await run;
+    return result;
+  }
+
+  private async syncChannelsInternal(
+    targetBotId?: string,
+  ): Promise<{ started: string[]; stopped: string[] }> {
+    if (this.stopping) {
+      return { started: [], stopped: [] };
+    }
+
     reloadHomeEnv(this.options.customHome);
     const bots = new BotRegistry(this.options.customHome).listBots();
-    const desired = new Map<string, { botId: string; channel: (typeof bots)[number]['channels'][number] }>();
+    const desired = new Map<string, { botId: string; channel: ChannelBinding; signature: string }>();
 
     for (const bot of bots) {
       if (targetBotId && bot.id !== targetBotId) continue;
       for (const ch of bot.channels) {
         if (!ch.enabled) continue;
-        desired.set(ch.id, { botId: bot.id, channel: ch });
+        desired.set(ch.id, {
+          botId: bot.id,
+          channel: ch,
+          signature: this.computeChannelSignature(bot.id, ch),
+        });
       }
     }
 
     const stopped: string[] = [];
     for (const existing of this.channelManager.list()) {
       if (targetBotId && existing.botId !== targetBotId) continue;
-      if (!desired.has(existing.channelId)) {
+      const next = desired.get(existing.channelId);
+      const prevSig = this.channelSignatures.get(existing.channelId);
+      if (next && next.botId === existing.botId && prevSig === undefined) {
+        // Adopt externally/pre-registered adapter for matching bot/channel and record baseline signature
+        this.channelSignatures.set(existing.channelId, next.signature);
+        continue;
+      }
+      const configChanged =
+        !next || next.botId !== existing.botId || prevSig !== next.signature;
+
+      if (configChanged) {
         await existing.stop().catch(() => undefined);
         this.channelManager.unregister(existing.channelId);
+        this.channelSignatures.delete(existing.channelId);
         stopped.push(existing.channelId);
         this.controlServer.emitEvent({
           type: 'channel_stopped',
@@ -557,29 +607,57 @@ export class AgyBotGateway {
     }
 
     const started: string[] = [];
-    for (const [channelId, { botId, channel }] of desired) {
+    for (const [channelId, { botId, channel, signature }] of desired) {
+      if (this.stopping) break;
       if (this.channelManager.get(channelId)) continue;
-      const adapter = createChannelAdapter(botId, channel, {
-        customHome: this.options.customHome,
-        onLog: this.log,
-      });
-      this.channelManager.register(adapter);
-      await adapter.start({
-        onMessage: (msg) => this.turnCoordinator.handleInboundMessage(adapter, msg),
-        onCardAction: (action) => this.turnCoordinator.handleCardAction(adapter, action),
-      });
-      started.push(channelId);
-      this.controlServer.emitEvent({
-        type: 'channel_started',
-        data: { botId, channelId, type: channel.type },
-      });
-      this.log(`Started ${channel.type} channel "${channelId}" for bot "${botId}"`);
+
+      let adapter: ChannelAdapter | undefined;
+      try {
+        adapter = createChannelAdapter(botId, channel, {
+          customHome: this.options.customHome,
+          onLog: this.log,
+        });
+        const createdAdapter = adapter;
+        await createdAdapter.start({
+          onMessage: (msg) => this.turnCoordinator.handleInboundMessage(createdAdapter, msg),
+          onCardAction: (action) => this.turnCoordinator.handleCardAction(createdAdapter, action),
+        });
+        if (this.stopping) {
+          await createdAdapter.stop().catch(() => undefined);
+          break;
+        }
+        this.channelManager.register(createdAdapter);
+        this.channelSignatures.set(channelId, signature);
+        started.push(channelId);
+        this.controlServer.emitEvent({
+          type: 'channel_started',
+          data: { botId, channelId, type: channel.type },
+        });
+        this.log(`Started ${channel.type} channel "${channelId}" for bot "${botId}"`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log(
+          `Failed to start ${channel.type} channel "${channelId}" for bot "${botId}": ${msg}`,
+        );
+        if (adapter) {
+          await adapter.stop().catch(() => undefined);
+        }
+        this.channelManager.unregister(channelId);
+        this.channelSignatures.delete(channelId);
+        this.controlServer.emitEvent({
+          type: 'channel_start_failed',
+          data: { botId, channelId, type: channel.type, error: msg },
+        });
+      }
     }
 
     return { started, stopped };
   }
 
   async start(): Promise<void> {
+    this.stopping = false;
+    this.stoppingPromise = null;
+    this.sessionStore.reopen();
     await this.controlServer.start();
     this.log(`Control Plane API listening on ${this.controlServer.baseUrl}`);
 
@@ -598,11 +676,12 @@ export class AgyBotGateway {
   }
 
   stop(opts?: GatewayStopOptions): Promise<void> {
-    if (this.stopping) {
-      return this.stopping;
+    if (this.stoppingPromise) {
+      return this.stoppingPromise;
     }
 
-    this.stopping = (async () => {
+    this.stopping = true;
+    this.stoppingPromise = (async () => {
       try {
         if (this.drainer.getState() !== 'stopped') {
           const drainRes = await this.drainer.beginDrain(opts?.drainTimeoutMs ?? 30_000);
@@ -616,15 +695,27 @@ export class AgyBotGateway {
         }
 
         // Stop ingress & schedulers first so no new work starts during teardown
-        await this.controlServer.stop();
+        await this.controlServer.stop().catch(() => undefined);
+        await this.syncChain.catch(() => undefined);
         this.scheduler.stop();
         this.watchdogService.stop();
         this.evolutionEngine.stop();
         this.runtimePool.stopIdleReaper();
         // Cancel pending interactions while channels are still open so UI cards can resolve
         this.interactionBridge.cancelAll('Gateway stopping');
-        await this.runtimePool.stopAll();
-        await this.channelManager.stopAll();
+        const cancelled = this.turnCoordinator.dispatcher.cancelAll('Gateway shutting down');
+        for (const active of cancelled) {
+          if (active.botId && active.sessionId) {
+            const client = this.runtimePool.getRunningClient(active.botId);
+            if (client) {
+              void client.cancel(active.sessionId).catch(() => undefined);
+            }
+          }
+        }
+        await this.turnCoordinator.dispatcher.waitForIdle(3000).catch(() => undefined);
+        await this.runtimePool.stopAll().catch(() => undefined);
+        await this.channelManager.stopAll().catch(() => undefined);
+        this.channelSignatures.clear();
         // Recover interrupted tasks only after runtimes have stopped writing
         this.recoverInterruptedTasks('Gateway stopped before task completed');
         this.sessionStore.closeAll();
@@ -633,6 +724,6 @@ export class AgyBotGateway {
       }
     })();
 
-    return this.stopping;
+    return this.stoppingPromise;
   }
 }
