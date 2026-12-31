@@ -64,6 +64,18 @@ function readCliVersion(): string {
   return process.env.npm_package_version ?? '0.0.0';
 }
 
+function isGatewayOfflineError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') return false;
+  const cause = (err as Error & { cause?: { code?: string; message?: string } }).cause;
+  const code = cause?.code ?? (err as Error & { code?: string }).code ?? '';
+  if (['ECONNREFUSED', 'ENOENT', 'ENOTFOUND', 'EHOSTUNREACH'].includes(code)) {
+    return true;
+  }
+  const msg = `${err.message} ${cause?.message ?? ''}`;
+  return /ECONNREFUSED|connect\s+ECONNREFUSED/i.test(msg);
+}
+
 export function buildCli(): Command {
   const program = new Command();
   program
@@ -897,7 +909,7 @@ export function buildCli(): Command {
                 'content-type': 'application/json',
               },
               body: '{}',
-              signal: AbortSignal.timeout(10_000),
+              signal: AbortSignal.timeout(180_000),
             },
           );
           if (resp.ok) {
@@ -905,9 +917,21 @@ export function buildCli(): Command {
             console.log(JSON.stringify(data, null, 2));
             return;
           }
-          await resp.body?.cancel().catch(() => undefined);
-        } catch {
-          // gateway offline: fall back to local execution
+          const errText = await resp.text().catch(() => '');
+          console.error(
+            `Gateway returned HTTP ${resp.status} for cron run${errText ? `: ${errText.slice(0, 300)}` : ''}`,
+          );
+          process.exitCode = 1;
+          return;
+        } catch (err) {
+          if (!isGatewayOfflineError(err)) {
+            console.error(
+              `Gateway cron run request did not complete cleanly (skipping local fallback to avoid duplicate execution): ${err instanceof Error ? err.message : String(err)}`,
+            );
+            process.exitCode = 1;
+            return;
+          }
+          // gateway offline (ECONNREFUSED): fall back to local execution
         }
       }
       const sessionStore = new SessionStore(homeOf());
@@ -1000,7 +1024,7 @@ export function buildCli(): Command {
                 'content-type': 'application/json',
               },
               body: JSON.stringify({ force: Boolean(opts.force) }),
-              signal: AbortSignal.timeout(10_000),
+              signal: AbortSignal.timeout(60_000),
             },
           );
           if (resp.ok) {
@@ -1008,9 +1032,21 @@ export function buildCli(): Command {
             console.log(JSON.stringify(data, null, 2));
             return;
           }
-          await resp.body?.cancel().catch(() => undefined);
-        } catch {
-          // gateway offline: fall back to local check
+          const errText = await resp.text().catch(() => '');
+          console.error(
+            `Gateway returned HTTP ${resp.status} for quota check${errText ? `: ${errText.slice(0, 300)}` : ''}`,
+          );
+          process.exitCode = 1;
+          return;
+        } catch (err) {
+          if (!isGatewayOfflineError(err)) {
+            console.error(
+              `Gateway quota check request did not complete cleanly (skipping local fallback): ${err instanceof Error ? err.message : String(err)}`,
+            );
+            process.exitCode = 1;
+            return;
+          }
+          // gateway offline (ECONNREFUSED): fall back to local check
         }
       }
       const sessionStore = new SessionStore(homeOf());

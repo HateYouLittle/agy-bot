@@ -65,7 +65,7 @@ export class BotRuntimePool {
   private readonly totalCrashes = new Map<string, number>();
   private readonly cooldownUntil = new Map<string, number>();
   private readonly manualStops = new WeakSet<AcpClient>();
-  private readonly stoppedClients = new WeakSet<AcpClient>();
+  private readonly stopPromises = new WeakMap<AcpClient, Promise<void>>();
   private readonly botStopGen = new Map<string, number>();
   private globalStopGen = 0;
   private reaperTimer: NodeJS.Timeout | null = null;
@@ -85,11 +85,13 @@ export class BotRuntimePool {
 
   private stopClientOnce(client: AcpClient): Promise<void> {
     this.manualStops.add(client);
-    if (this.stoppedClients.has(client)) {
-      return Promise.resolve();
+    const existing = this.stopPromises.get(client);
+    if (existing) {
+      return existing;
     }
-    this.stoppedClients.add(client);
-    return client.stop();
+    const p = client.stop();
+    this.stopPromises.set(client, p);
+    return p;
   }
 
   async getClient(botId: string): Promise<AcpClient> {

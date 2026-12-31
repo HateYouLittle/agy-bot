@@ -369,6 +369,7 @@ export class TurnCoordinator {
     string,
     Promise<{ sessionId: string; configOptions: AcpConfigOption[] }>
   >();
+  private readonly pendingForceNewCount = new Map<string, number>();
   private readonly activeTaskCancels = new Map<string, ActiveTaskCancelEntry>();
   private readonly activeTurnContexts = new Map<string, ActiveTurnContext>();
   private readonly activeSessionTargets = new Map<
@@ -782,21 +783,38 @@ export class TurnCoordinator {
     },
   ): Promise<{ sessionId: string; configOptions: AcpConfigOption[] }> {
     const flightKey = `${botId}:${target.chatKey}`;
-    const existingFlight = this.sessionInitInFlight.get(flightKey);
-    if (existingFlight) {
-      if (!opts?.forceNew) {
-        return await existingFlight;
-      }
-      await existingFlight.catch(() => undefined);
+    if (opts?.forceNew) {
+      this.pendingForceNewCount.set(flightKey, (this.pendingForceNewCount.get(flightKey) ?? 0) + 1);
     }
-
-    const task = this.ensureAcpSessionInternal(botId, target, opts);
-    this.sessionInitInFlight.set(flightKey, task);
     try {
-      return await task;
+      while (true) {
+        const existingFlight = this.sessionInitInFlight.get(flightKey);
+        if (!existingFlight) {
+          break;
+        }
+        if (!opts?.forceNew && (this.pendingForceNewCount.get(flightKey) ?? 0) === 0) {
+          return await existingFlight;
+        }
+        await existingFlight.catch(() => undefined);
+      }
+
+      const task = this.ensureAcpSessionInternal(botId, target, opts);
+      this.sessionInitInFlight.set(flightKey, task);
+      try {
+        return await task;
+      } finally {
+        if (this.sessionInitInFlight.get(flightKey) === task) {
+          this.sessionInitInFlight.delete(flightKey);
+        }
+      }
     } finally {
-      if (this.sessionInitInFlight.get(flightKey) === task) {
-        this.sessionInitInFlight.delete(flightKey);
+      if (opts?.forceNew) {
+        const next = Math.max(0, (this.pendingForceNewCount.get(flightKey) ?? 1) - 1);
+        if (next === 0) {
+          this.pendingForceNewCount.delete(flightKey);
+        } else {
+          this.pendingForceNewCount.set(flightKey, next);
+        }
       }
     }
   }

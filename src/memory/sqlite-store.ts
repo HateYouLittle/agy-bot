@@ -223,6 +223,9 @@ export class BotSqliteStore {
     this.txDepth = depth + 1;
     try {
       const result = fn();
+      if (result && typeof (result as { then?: unknown }).then === 'function') {
+        throw new TypeError('runInTransaction callback must be synchronous');
+      }
       if (depth === 0) {
         this.db.exec('COMMIT;');
       } else {

@@ -444,9 +444,18 @@ export class AcpClient extends EventEmitter {
         `ACP stdout buffer exceeded limit (${AcpClient.MAX_STDOUT_BUFFER_CHARS} chars)`,
       );
       this.pushStderrLine(err.message);
+      const proc = this.proc;
+      this.proc = null;
+      this.initialized = false;
+      this.sessionHandlers.clear();
       this.buffer = '';
       this.stdoutDecoder = new StringDecoder('utf8');
+      this.stderrDecoder = new StringDecoder('utf8');
       this.rejectAllPending(err);
+      if (proc) {
+        void this.terminateProcess(proc).catch(() => undefined);
+      }
+      this.emit('exit', { code: null, signal: 'SIGKILL' });
       return;
     }
     let idx = this.buffer.indexOf('\n');

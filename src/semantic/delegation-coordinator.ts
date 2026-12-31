@@ -418,10 +418,16 @@ You are handling a delegated task inside an isolated bot runtime.
       );
     }
 
-    // Cycle & depth guard (enforce minimum maxDepth across entire chain using hop-count semantics)
-    const effectiveChain = request.callChain?.length
-      ? request.callChain.map((id) => id.trim()).filter(Boolean)
-      : [sourceBotId];
+    // Cycle & depth guard (enforce minimum maxDepth across entire chain using hop-count semantics).
+    // When parentTaskId matches an active delegation on this coordinator, prefer the authoritative
+    // server-side callChain so callers cannot truncate upstream hops to bypass cycle/depth checks.
+    const activeParent = request.parentTaskId ? this.active.get(request.parentTaskId) : undefined;
+    const rawChain = activeParent?.callChain?.length
+      ? activeParent.callChain
+      : request.callChain?.length
+        ? request.callChain
+        : [sourceBotId];
+    const effectiveChain = rawChain.map((id) => id.trim()).filter(Boolean);
     if (!effectiveChain.includes(sourceBotId)) {
       effectiveChain.push(sourceBotId);
     }
@@ -769,10 +775,14 @@ You are handling a delegated task inside an isolated bot runtime.
         {
           callChain,
           parentTaskId: taskId,
-          originChannelId: originTarget?.channelId ?? request.originChannelId,
-          originChatId: originTarget?.chatId ?? request.originChatId,
-          originChatType: originTarget?.chatType ?? request.originChatType,
-          originUserId: request.originUserId,
+          ...(originAuthorized && originTarget
+            ? {
+                originChannelId: originTarget.channelId,
+                originChatId: originTarget.chatId,
+                originChatType: originTarget.chatType,
+                originUserId: request.originUserId?.trim() || undefined,
+              }
+            : {}),
         },
       );
       const effectiveMode = targetBot.runtime.defaultMode;
@@ -841,7 +851,7 @@ You are handling a delegated task inside an isolated bot runtime.
         let abortListener: (() => void) | null = null;
 
         try {
-          const remainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
+          const deadlineAt = startedAt + timeoutMs;
           const session = await this.resolveOrCreateSession({
             client,
             sourceStore,
@@ -894,6 +904,7 @@ You are handling a delegated task inside an isolated bot runtime.
                 params,
                 attribution,
                 allowedOperatorId: request.originUserId?.trim() || undefined,
+                signal: abortController.signal,
               });
             }
             return rejectPermissionOutcome(params);
@@ -912,6 +923,7 @@ You are handling a delegated task inside an isolated bot runtime.
                 params,
                 attribution,
                 allowedOperatorId: request.originUserId?.trim() || undefined,
+                signal: abortController.signal,
               });
             }
             return { action: 'cancel' };
@@ -934,6 +946,18 @@ You are handling a delegated task inside an isolated bot runtime.
 
           if (entry.cancelled || abortController.signal.aborted) {
             throw createAbortError('Delegation cancelled');
+          }
+
+          const remainingMs = deadlineAt - Date.now();
+          if (remainingMs <= 0) {
+            timedOut = true;
+            void client.cancel(sessionId).catch(() => undefined);
+            this.options.interactionBridge?.cancelTaskInteractions(
+              taskId,
+              originAdapter ?? undefined,
+              '委派任务已超时',
+            );
+            throw new Error(`Delegation timed out after ${Math.round(timeoutMs / 1000)}s`);
           }
 
           const promptPromise = client.prompt(
