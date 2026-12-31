@@ -1445,6 +1445,7 @@ export function buildCli(): Command {
     .option('--channel <channelId>', 'Explicit target channel ID')
     .option('--chat <chatId>', 'Explicit target chat ID')
     .option('--chat-type <type>', 'p2p or group')
+    .option('--ignore-senders <list>', 'Comma-separated sender logins/addresses to ignore with zero LLM cost')
     .action((botId: string, hookId: string, opts) => {
       const registry = new BotRegistry(homeOf());
       const bot = registry.getBot(botId);
@@ -1467,6 +1468,14 @@ export function buildCli(): Command {
         .replace(/[^A-Z0-9_]/g, '_');
       const secretRef = secretInput.startsWith('env:') ? secretInput : `env:${envKey}`;
 
+      const ignoreSenders =
+        typeof opts.ignoreSenders === 'string'
+          ? opts.ignoreSenders
+              .split(',')
+              .map((s: string) => s.trim())
+              .filter(Boolean)
+          : [];
+
       // Validate WebhookEndpointSchema BEFORE writing secret into .env
       const endpoint = WebhookEndpointSchema.parse({
         id: hookId,
@@ -1480,6 +1489,7 @@ export function buildCli(): Command {
         targetChannelId: opts.channel,
         targetChatId: opts.chat,
         targetChatType: opts.chatType,
+        ...(ignoreSenders.length > 0 ? { ignoreSenders } : {}),
       });
 
       if (!secretInput.startsWith('env:')) {

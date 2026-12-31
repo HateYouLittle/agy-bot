@@ -191,6 +191,8 @@ export const WebhookEndpointSchema = z.object({
   targetChatId: z.string().min(1).optional(),
   targetChatType: z.enum(['p2p', 'group']).optional(),
   maxPayloadChars: z.number().int().min(500).max(50000).default(8000),
+  /** Case-insensitive sender/actor logins or addresses to suppress with zero LLM cost (e.g. own GitHub username). */
+  ignoreSenders: z.array(z.string().trim().min(1)).default([]),
 });
 export type WebhookEndpointConfig = z.infer<typeof WebhookEndpointSchema>;
 

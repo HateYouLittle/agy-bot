@@ -194,15 +194,48 @@ function parseChatKey(chatKey: string): {
   };
 }
 
+function extractSenderIdentity(
+  parsed: Record<string, unknown>,
+  notification: Record<string, unknown> | undefined,
+  headers: Record<string, string | string[] | undefined>,
+): string {
+  const headerSender = getHeader(headers, 'x-webhook-sender').trim();
+  if (headerSender) return headerSender;
+
+  const pickNested = (obj: unknown): string => {
+    if (typeof obj === 'string') return obj.trim();
+    if (!obj || typeof obj !== 'object') return '';
+    const rec = obj as Record<string, unknown>;
+    for (const key of ['login', 'username', 'name', 'email']) {
+      if (typeof rec[key] === 'string' && rec[key].trim()) {
+        return rec[key].trim();
+      }
+    }
+    return '';
+  };
+
+  for (const candidate of [
+    pickNested(parsed.sender),
+    pickNested(parsed.actor),
+    pickNested(notification?.sender),
+    pickNested(parsed.user),
+    typeof parsed.from === 'string' ? parsed.from.trim() : '',
+  ]) {
+    if (candidate) return candidate;
+  }
+  return '';
+}
+
 function extractWebhookFields(
   hook: WebhookEndpointConfig,
   rawText: string,
   headers: Record<string, string | string[] | undefined>,
-): { event: string; source: string; subject: string; payloadText: string } {
+): { event: string; source: string; sender: string; subject: string; payloadText: string } {
   const ghEvent = getHeader(headers, 'x-github-event').trim();
   const headerSource = getHeader(headers, 'x-webhook-source').trim();
   let event = ghEvent || 'webhook';
   let source = headerSource || (ghEvent ? 'github' : 'external');
+  let sender = getHeader(headers, 'x-webhook-sender').trim();
   let subject = hook.name;
   let payloadText = rawText;
 
@@ -213,6 +246,7 @@ function extractWebhookFields(
         parsed.notification && typeof parsed.notification === 'object'
           ? (parsed.notification as Record<string, unknown>)
           : undefined;
+      sender = extractSenderIdentity(parsed, notification, headers) || sender;
 
       if (typeof parsed.event === 'string' && parsed.event.trim()) {
         event = parsed.event.trim();
@@ -275,7 +309,7 @@ function extractWebhookFields(
     payloadText = `${payloadText.slice(0, hook.maxPayloadChars)}\n... [truncated]`;
   }
 
-  return { event, source, subject, payloadText };
+  return { event, source, sender, subject, payloadText };
 }
 
 export class WebhookService {
@@ -505,7 +539,53 @@ export class WebhookService {
     };
 
     const rawText = rawBody.toString('utf8').trim();
-    const { event, source, subject, payloadText } = extractWebhookFields(hook, rawText, headers);
+    const { event, source, sender, subject, payloadText } = extractWebhookFields(
+      hook,
+      rawText,
+      headers,
+    );
+
+    // Zero-token suppression for configured ignored senders (e.g. own GitHub username / noisy bots)
+    const ignoredSet = new Set(
+      (hook.ignoreSenders ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean),
+    );
+    if (sender && ignoredSet.has(sender.toLowerCase())) {
+      const store = this.options.sessionStore.getStore(botId);
+      const summary = `Ignored sender "${sender}" (matched ignoreSenders)`;
+      const run = store.recordWebhookRun({
+        hookId: hook.id,
+        event,
+        source,
+        subject,
+        status: 'suppressed',
+        delivered: false,
+        summary,
+        error: null,
+      });
+      this.options.onEvent?.({
+        type: 'webhook_triggered',
+        data: {
+          botId,
+          hookId: hook.id,
+          event,
+          source,
+          sender,
+          subject,
+          status: 'suppressed',
+          delivered: false,
+          runId: run.id,
+        },
+      });
+      return {
+        ok: true,
+        botId,
+        hookId: hook.id,
+        status: 'suppressed',
+        delivered: false,
+        summary,
+        run,
+      };
+    }
 
     const safeHeaderSummary = Object.entries(headers)
       .filter(
@@ -519,6 +599,7 @@ export class WebhookService {
     const rendered = renderWebhookTemplate(hook.promptTemplate, {
       event,
       source,
+      sender,
       subject,
       payload: payloadText || '(empty payload)',
       headers: safeHeaderSummary,

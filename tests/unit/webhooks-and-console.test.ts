@@ -400,4 +400,89 @@ describe('Webhooks & Web Console on ControlPlaneServer', () => {
       sessionStore.closeAll();
     }
   });
+
+  it('suppresses webhook events from configured ignoreSenders with zero LLM execution', async () => {
+    const home = createTempHome();
+    const registry = new BotRegistry(home);
+    registry.createBot({ id: 'alpha', name: 'Alpha Bot' });
+    registry.addWebhook('alpha', {
+      id: 'github',
+      name: 'GitHub Hook',
+      enabled: true,
+      secret: 'gh_secret_123',
+      authMode: 'either',
+      action: 'prompt',
+      executionMode: 'headless',
+      promptTemplate: 'Event={{event}} Sender={{sender}} {{payload}}',
+      maxPayloadChars: 8000,
+      ignoreSenders: ['HateYouLittle', 'dependabot[bot]'],
+    });
+
+    const sessionStore = new SessionStore(home);
+    sessionStore.saveSession('alpha', {
+      chatKey: 'feishu-a:p2p:oc_chat1',
+      channelId: 'feishu-a',
+      agySessionId: 'sess_1',
+    });
+
+    const sentCards: Array<{ title: string; md: string }> = [];
+    const channelManager = new ChannelManager();
+    channelManager.register(createMockAdapter('alpha', 'feishu-a', sentCards));
+
+    let promptCalls = 0;
+    const webhookService = new WebhookService({
+      customHome: home,
+      sessionStore,
+      channelManager,
+      runPrompt: async ({ prompt }) => {
+        promptCalls += 1;
+        return `Processed: ${prompt}`;
+      },
+    });
+
+    try {
+      // 1. Self-authored GitHub event (case-insensitive) -> suppressed with 0 LLM calls and 0 task runs
+      const selfBody = Buffer.from(
+        JSON.stringify({
+          action: 'created',
+          repository: { full_name: 'HateYouLittle/hermes-feishu-card2' },
+          sender: { login: 'hateyoulittle' },
+          issue: { title: 'PR #29' },
+        }),
+      );
+      const resSelf = await webhookService.trigger('alpha', 'github', selfBody, {
+        authorization: 'Bearer gh_secret_123',
+        'x-github-event': 'issue_comment',
+      });
+      expect(resSelf.ok).toBe(true);
+      expect(resSelf.status).toBe('suppressed');
+      expect(resSelf.delivered).toBe(false);
+      expect(resSelf.summary).toContain('Ignored sender');
+      expect(promptCalls).toBe(0);
+      expect(sentCards).toHaveLength(0);
+      expect(sessionStore.getStore('alpha').listTaskRuns()).toHaveLength(0);
+
+      // 2. External contributor GitHub event -> runs prompt and delivers normally
+      const otherBody = Buffer.from(
+        JSON.stringify({
+          action: 'synchronize',
+          repository: { full_name: 'HateYouLittle/hermes-feishu-card2' },
+          sender: { login: 'Clarence-G' },
+          pull_request: { title: 'PR #29' },
+        }),
+      );
+      const resOther = await webhookService.trigger('alpha', 'github', otherBody, {
+        authorization: 'Bearer gh_secret_123',
+        'x-github-event': 'pull_request',
+      });
+      expect(resOther.ok).toBe(true);
+      expect(resOther.status).toBe('ok');
+      expect(resOther.delivered).toBe(true);
+      expect(promptCalls).toBe(1);
+      expect(sentCards).toHaveLength(1);
+      expect(sentCards[0].md).toContain('Sender=Clarence-G');
+    } finally {
+      sessionStore.closeAll();
+    }
+  });
 });
