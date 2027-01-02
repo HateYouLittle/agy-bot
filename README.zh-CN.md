@@ -40,6 +40,32 @@
 </table>
 
 <p align="center">
+  <strong>本地 Web Console 2.0（<code>127.0.0.1:18790</code>）</strong><br />
+  免打包单文件控制台，集成 SSE 实时日志、多池额度监控、记忆 CRUD、Cron 编辑器与自进化回滚。<br /><br />
+  <img src="./docs/images/web-console-2.png" alt="agy-bot Web Console 2.0 控制台" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>飞书 Card 2.0 流式输出与表格实录</strong><br />
+      思考态 + 卡内 <code>■ 停止</code> 按钮 → 流式出字 → 表格排版与页脚耗时/工具/模型统计。<br /><br />
+      <img src="./docs/images/feishu-stream-demo.gif" alt="飞书 Card 2.0 流式输出动图" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>交互控制菜单（<code>/m</code>）</strong><br />
+      新会话、停止、压缩、反思进化、模型/思考强度/模式与持久化审批策略一卡搞定。<br /><br />
+      <img src="./docs/images/feishu-menu-card.png" alt="飞书 /m 交互控制台卡片" />
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <strong>长期记忆健康度体检（<code>/memory stats</code>）</strong><br />
+  <img src="./docs/images/feishu-memory-stats.png" alt="飞书 /memory stats 记忆健康度卡片" width="70%" />
+</p>
+
+<p align="center">
   <strong>多模态识图 + 原生实时 CoT 思考过程 + Card 2.0 流式回复</strong><br />
   <img src="./docs/images/feishu-multimodal-cot.png" alt="飞书多模态识图与实时 CoT 流式回复" width="100%" />
 </p>

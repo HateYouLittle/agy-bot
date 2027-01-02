@@ -40,6 +40,32 @@ Native `agy acp` · Isolated Multi-Bot Workspaces · Feishu Card 2.0 + Live CoT 
 </table>
 
 <p align="center">
+  <strong>Local Web Console 2.0 (<code>127.0.0.1:18790</code>)</strong><br />
+  Zero-bundler dashboard with SSE live logs, multi-pool quota bars, Memory CRUD, Cron editor &amp; evolution rollback.<br /><br />
+  <img src="./docs/images/web-console-2.png" alt="agy-bot Web Console 2.0" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Feishu Card 2.0 Live Streaming &amp; Table Demo</strong><br />
+      Thinking state with in-card <code>■ 停止</code> button, live streaming, 3-row table &amp; footer stats.<br /><br />
+      <img src="./docs/images/feishu-stream-demo.gif" alt="Feishu Card 2.0 Streaming Demo" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>Interactive Control Menu (<code>/m</code>)</strong><br />
+      Session controls, model/effort/mode selectors &amp; persistent approval policy in one card.<br /><br />
+      <img src="./docs/images/feishu-menu-card.png" alt="Feishu /m Interactive Menu Card" />
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <strong>Memory Governance Diagnostics (<code>/memory stats</code>)</strong><br />
+  <img src="./docs/images/feishu-memory-stats.png" alt="Feishu /memory stats Card" width="70%" />
+</p>
+
+<p align="center">
   <strong>Multimodal Vision + Native Live CoT + Streaming Card 2.0 Reply</strong><br />
   <img src="./docs/images/feishu-multimodal-cot.png" alt="Feishu Multimodal Vision, Live CoT and Streaming Reply" width="100%" />
 </p>
