@@ -9,6 +9,7 @@ import { SharedPoolManager } from '../bots/shared-pool.js';
 import { auditBotSkills, formatSkillAuditMarkdown } from '../bots/skill-auditor.js';
 import { detectAgyBinary, getBotPaths, getHomePaths } from '../config/paths.js';
 import {
+  BotDelegationConfigSchema,
   FeishuChannelBindingSchema,
   resolveSecretValue,
   TelegramChannelBindingSchema,
@@ -24,7 +25,8 @@ import {
 } from '../evolution/memory-consolidator.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
 import { AgyBotGateway } from '../gateway/daemon.js';
-import { BotSqliteStore, type CronJobType } from '../memory/sqlite-store.js';
+import { BotSqliteStore, type CronExecutionMode, type CronJobType } from '../memory/sqlite-store.js';
+import type { TaskKind } from '../memory/task-ledger-store.js';
 import { runBotAcpProxy } from '../runtime/acp-proxy.js';
 import { formatScheduledTime } from '../scheduler/cron-expr.js';
 import {
@@ -39,6 +41,7 @@ import { runBotOnboardWizard, triggerGatewayReload } from './onboard.js';
 import {
   controlBackgroundService,
   installBackgroundService,
+  safeRestartBackgroundService,
   uninstallBackgroundService,
 } from './service.js';
 import { runInteractiveSetupMenu } from './setup-menu.js';
@@ -61,6 +64,18 @@ function readCliVersion(): string {
   return process.env.npm_package_version ?? '0.0.0';
 }
 
+function isGatewayOfflineError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') return false;
+  const cause = (err as Error & { cause?: { code?: string; message?: string } }).cause;
+  const code = cause?.code ?? (err as Error & { code?: string }).code ?? '';
+  if (['ECONNREFUSED', 'ENOENT', 'ENOTFOUND', 'EHOSTUNREACH'].includes(code)) {
+    return true;
+  }
+  const msg = `${err.message} ${cause?.message ?? ''}`;
+  return /ECONNREFUSED|connect\s+ECONNREFUSED/i.test(msg);
+}
+
 export function buildCli(): Command {
   const program = new Command();
   program
@@ -77,18 +92,21 @@ export function buildCli(): Command {
     await gateway.start();
 
     let shuttingDown = false;
-    const shutdown = async () => {
-      if (shuttingDown) return;
+    const shutdown = async (signal: string) => {
+      if (shuttingDown) {
+        console.log(`\n[agy-bot] Received second ${signal}; forcing immediate exit.`);
+        process.exit(130);
+      }
       shuttingDown = true;
-      console.log('\n[agy-bot] Shutting down...');
+      console.log(`\n[agy-bot] Received ${signal}; draining in-flight tasks before shutdown...`);
       try {
-        await gateway.stop();
+        await gateway.stop({ drainTimeoutMs: 60_000 });
       } finally {
         process.exit(0);
       }
     };
-    process.on('SIGINT', () => void shutdown());
-    process.on('SIGTERM', () => void shutdown());
+    process.on('SIGINT', () => void shutdown('SIGINT'));
+    process.on('SIGTERM', () => void shutdown('SIGTERM'));
   };
 
   const printStatus = async () => {
@@ -242,6 +260,14 @@ export function buildCli(): Command {
     .option('--effort <effort>', 'Default effort (low|medium|high|xhigh|max)')
     .option('--mode <mode>', 'Default mode (default|accept-edits|auto|plan)')
     .option('--approval <policy>', 'Tool approval policy (smart|turbo|strict)')
+    .option('--fallback-models <csv>', 'Comma-separated fallback model chain (empty clears)')
+    .option('--auto-fallback <state>', 'Enable or disable auto fallback (on|off)')
+    .option('--fallback-quota-pct <n>', 'Low-quota threshold percentage (0-95) to trigger fallback')
+    .option('--chat-model <model>', 'Entrypoint model override for chat (empty clears)')
+    .option('--cron-model <model>', 'Entrypoint model override for cron (empty clears)')
+    .option('--webhook-model <model>', 'Entrypoint model override for webhook (empty clears)')
+    .option('--delegation-model <model>', 'Entrypoint model override for delegation (empty clears)')
+    .option('--idle-timeout-min <n>', 'ACP idle reaper timeout in minutes (> 0)')
     .option('--governance <mode>', 'Skill evolution governance (approval|auto|manual)')
     .option('--evo-lang <lang>', 'Preferred language for evolution proposals & memory (auto|zh-CN|en|...)')
     .option('--evo-model <model>', 'Model ID for background evolution reflection (auto|<modelId>)')
@@ -255,23 +281,80 @@ export function buildCli(): Command {
         }
         consolidationIntervalMinutes = parsed;
       }
-      const updated = new BotRegistry(homeOf()).updateBot(id, (bot) => ({
-        ...bot,
-        runtime: {
-          ...bot.runtime,
-          ...(opts.model !== undefined ? { defaultModel: opts.model } : {}),
-          ...(opts.effort !== undefined ? { defaultEffort: opts.effort } : {}),
-          ...(opts.mode !== undefined ? { defaultMode: opts.mode } : {}),
-          ...(opts.approval !== undefined ? { approvalPolicy: opts.approval } : {}),
-        },
-        evolution: {
-          ...bot.evolution,
-          ...(opts.governance !== undefined ? { skillGovernance: opts.governance } : {}),
-          ...(opts.evoLang !== undefined ? { language: opts.evoLang } : {}),
-          ...(opts.evoModel !== undefined ? { reflectionModel: opts.evoModel } : {}),
-          ...(consolidationIntervalMinutes !== undefined ? { consolidationIntervalMinutes } : {}),
-        },
-      }));
+      let autoFallbackEnabled: boolean | undefined;
+      if (opts.autoFallback !== undefined) {
+        const raw = String(opts.autoFallback).trim().toLowerCase();
+        if (raw === 'on' || raw === 'true' || raw === '1') autoFallbackEnabled = true;
+        else if (raw === 'off' || raw === 'false' || raw === '0') autoFallbackEnabled = false;
+        else throw new Error('--auto-fallback must be "on" or "off"');
+      }
+      let onQuotaBelowPct: number | undefined;
+      if (opts.fallbackQuotaPct !== undefined) {
+        const parsed = Number(opts.fallbackQuotaPct);
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 95) {
+          throw new Error('--fallback-quota-pct must be an integer between 0 and 95');
+        }
+        onQuotaBelowPct = parsed;
+      }
+      let idleTimeoutMs: number | undefined;
+      if (opts.idleTimeoutMin !== undefined) {
+        const parsed = Number(opts.idleTimeoutMin);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          throw new Error('--idle-timeout-min must be a positive number');
+        }
+        idleTimeoutMs = Math.round(parsed * 60_000);
+      }
+      let fallbackModels: string[] | undefined;
+      if (opts.fallbackModels !== undefined) {
+        fallbackModels = String(opts.fallbackModels)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+      const applyOptionalOverride = (
+        target: Record<string, string | undefined>,
+        key: string,
+        raw: unknown,
+      ) => {
+        if (raw === undefined) return;
+        const trimmed = String(raw).trim();
+        if (trimmed) target[key] = trimmed;
+        else delete target[key];
+      };
+      const updated = new BotRegistry(homeOf()).updateBot(id, (bot) => {
+        const nextEntrypointModels: Record<string, string | undefined> = {
+          ...bot.runtime.entrypointModels,
+        };
+        applyOptionalOverride(nextEntrypointModels, 'chat', opts.chatModel);
+        applyOptionalOverride(nextEntrypointModels, 'cron', opts.cronModel);
+        applyOptionalOverride(nextEntrypointModels, 'webhook', opts.webhookModel);
+        applyOptionalOverride(nextEntrypointModels, 'delegation', opts.delegationModel);
+        return {
+          ...bot,
+          runtime: {
+            ...bot.runtime,
+            ...(opts.model !== undefined ? { defaultModel: opts.model } : {}),
+            ...(opts.effort !== undefined ? { defaultEffort: opts.effort } : {}),
+            ...(opts.mode !== undefined ? { defaultMode: opts.mode } : {}),
+            ...(opts.approval !== undefined ? { approvalPolicy: opts.approval } : {}),
+            ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+            ...(fallbackModels !== undefined ? { fallbackModels } : {}),
+            autoFallback: {
+              ...bot.runtime.autoFallback,
+              ...(autoFallbackEnabled !== undefined ? { enabled: autoFallbackEnabled } : {}),
+              ...(onQuotaBelowPct !== undefined ? { onQuotaBelowPct } : {}),
+            },
+            entrypointModels: nextEntrypointModels,
+          },
+          evolution: {
+            ...bot.evolution,
+            ...(opts.governance !== undefined ? { skillGovernance: opts.governance } : {}),
+            ...(opts.evoLang !== undefined ? { language: opts.evoLang } : {}),
+            ...(opts.evoModel !== undefined ? { reflectionModel: opts.evoModel } : {}),
+            ...(consolidationIntervalMinutes !== undefined ? { consolidationIntervalMinutes } : {}),
+          },
+        };
+      });
       console.log(`Updated defaults for "${id}":`, JSON.stringify({
         runtime: updated.runtime,
         evolution: updated.evolution,
@@ -299,6 +382,81 @@ export function buildCli(): Command {
         mcp: opts.mcp,
       });
       console.log(`Updated mounts for "${botId}":`, JSON.stringify(updated.isolation, null, 2));
+    });
+
+  const delegationCmd = botCmd
+    .command('delegation')
+    .description('Inspect and configure multi-bot delegation policy');
+
+  delegationCmd
+    .command('show <botId>')
+    .description('Show delegation configuration for a bot')
+    .action((botId: string) => {
+      const bot = new BotRegistry(homeOf()).getBot(botId);
+      console.log(JSON.stringify({ botId: bot.id, ...bot.delegation }, null, 2));
+    });
+
+  delegationCmd
+    .command('set <botId>')
+    .description('Update and persist multi-bot delegation configuration atomically')
+    .option('--enable', 'Enable outgoing delegation')
+    .option('--disable', 'Disable outgoing delegation')
+    .option('--targets <csv>', 'Comma-separated allowlist of target bot IDs')
+    .option('--clear-targets', 'Clear allowedTargets list')
+    .option('--max-depth <n>', 'Maximum delegation call-chain depth (1-10)')
+    .option('--max-out <n>', 'Maximum concurrent outgoing delegations (1-20)')
+    .option('--max-in <n>', 'Maximum concurrent incoming delegations (1-20)')
+    .option('--sync-timeout <sec>', 'Default synchronous timeout in seconds (5-3600)')
+    .option('--async-timeout <sec>', 'Default asynchronous timeout in seconds (10-86400)')
+    .action((botId: string, opts) => {
+      if (opts.enable && opts.disable) {
+        throw new Error('Cannot specify both --enable and --disable');
+      }
+      if (opts.targets !== undefined && opts.clearTargets) {
+        throw new Error('Cannot specify both --targets and --clear-targets');
+      }
+      const parseIntFlag = (raw: unknown, flag: string, min: number, max: number): number => {
+        const parsed = Number(raw);
+        if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+          throw new Error(`${flag} must be an integer between ${min} and ${max}`);
+        }
+        return parsed;
+      };
+      const patch: Record<string, unknown> = {};
+      if (opts.enable) patch.enabled = true;
+      if (opts.disable) patch.enabled = false;
+      if (opts.clearTargets) {
+        patch.allowedTargets = [];
+      } else if (opts.targets !== undefined) {
+        patch.allowedTargets = Array.from(
+          new Set(
+            String(opts.targets)
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean),
+          ),
+        );
+      }
+      if (opts.maxDepth !== undefined) {
+        patch.maxDepth = parseIntFlag(opts.maxDepth, '--max-depth', 1, 10);
+      }
+      if (opts.maxOut !== undefined) {
+        patch.maxConcurrentOutgoing = parseIntFlag(opts.maxOut, '--max-out', 1, 20);
+      }
+      if (opts.maxIn !== undefined) {
+        patch.maxConcurrentIncoming = parseIntFlag(opts.maxIn, '--max-in', 1, 20);
+      }
+      if (opts.syncTimeout !== undefined) {
+        patch.defaultSyncTimeoutSec = parseIntFlag(opts.syncTimeout, '--sync-timeout', 5, 3600);
+      }
+      if (opts.asyncTimeout !== undefined) {
+        patch.defaultAsyncTimeoutSec = parseIntFlag(opts.asyncTimeout, '--async-timeout', 10, 86400);
+      }
+      const updated = new BotRegistry(homeOf()).updateBot(botId, (bot) => ({
+        ...bot,
+        delegation: BotDelegationConfigSchema.parse({ ...bot.delegation, ...patch }),
+      }));
+      console.log(JSON.stringify({ botId: updated.id, ...updated.delegation }, null, 2));
     });
 
   const channelCmd = botCmd.command('channel').description('Manage IM channel bindings for a bot');
@@ -600,6 +758,7 @@ export function buildCli(): Command {
     .requiredOption('-s, --schedule <expr>', '5-field cron expression or shortcut (@hourly/@daily/@weekly)')
     .option('-p, --prompt <text>', 'Prompt or reminder text', '')
     .option('--type <type>', 'Job type: prompt | text | usage_report', 'prompt')
+    .option('--exec-mode <mode>', 'Execution mode: acp | headless', 'acp')
     .option('--name <name>', 'Optional display name')
     .option('--model <model>', 'Optional model override for prompt jobs')
     .option('--preflight <cmd>', 'Optional shell preflight command (exit 0 runs job, non-zero skips silently)')
@@ -609,6 +768,11 @@ export function buildCli(): Command {
     .option('--chat <chatId>', 'Target chat ID (optional, auto-routes if omitted)', '')
     .option('--chat-type <chatType>', 'Target chat type: p2p | group', 'p2p')
     .action((botId: string, opts) => {
+      const rawExecMode = String(opts.execMode ?? 'acp').trim().toLowerCase();
+      if (rawExecMode !== 'acp' && rawExecMode !== 'headless') {
+        throw new Error('--exec-mode must be "acp" or "headless"');
+      }
+      const executionMode: CronExecutionMode = rawExecMode;
       const sessionStore = new SessionStore(homeOf());
       try {
         const scheduler = new SchedulerService({
@@ -628,6 +792,7 @@ export function buildCli(): Command {
           schedule: opts.schedule,
           timezone: opts.tz,
           jobType,
+          executionMode,
           prompt: opts.prompt,
           model: opts.model,
           preflightCmd: opts.preflight,
@@ -637,7 +802,7 @@ export function buildCli(): Command {
           chatType: opts.chatType === 'group' ? 'group' : 'p2p',
         });
         console.log(
-          `Created cron job ${created.id} (${created.name}) | schedule="${created.schedule}" | next=${formatScheduledTime(created.nextRunAt, created.timezone)}`,
+          `Created cron job ${created.id} (${created.name}) | schedule="${created.schedule}" | execMode=${created.executionMode} | next=${formatScheduledTime(created.nextRunAt, created.timezone)}`,
         );
       } finally {
         sessionStore.closeAll();
@@ -744,7 +909,7 @@ export function buildCli(): Command {
                 'content-type': 'application/json',
               },
               body: '{}',
-              signal: AbortSignal.timeout(10_000),
+              signal: AbortSignal.timeout(180_000),
             },
           );
           if (resp.ok) {
@@ -752,9 +917,21 @@ export function buildCli(): Command {
             console.log(JSON.stringify(data, null, 2));
             return;
           }
-          await resp.body?.cancel().catch(() => undefined);
-        } catch {
-          // gateway offline: fall back to local execution
+          const errText = await resp.text().catch(() => '');
+          console.error(
+            `Gateway returned HTTP ${resp.status} for cron run${errText ? `: ${errText.slice(0, 300)}` : ''}`,
+          );
+          process.exitCode = 1;
+          return;
+        } catch (err) {
+          if (!isGatewayOfflineError(err)) {
+            console.error(
+              `Gateway cron run request did not complete cleanly (skipping local fallback to avoid duplicate execution): ${err instanceof Error ? err.message : String(err)}`,
+            );
+            process.exitCode = 1;
+            return;
+          }
+          // gateway offline (ECONNREFUSED): fall back to local execution
         }
       }
       const sessionStore = new SessionStore(homeOf());
@@ -847,7 +1024,7 @@ export function buildCli(): Command {
                 'content-type': 'application/json',
               },
               body: JSON.stringify({ force: Boolean(opts.force) }),
-              signal: AbortSignal.timeout(10_000),
+              signal: AbortSignal.timeout(60_000),
             },
           );
           if (resp.ok) {
@@ -855,9 +1032,21 @@ export function buildCli(): Command {
             console.log(JSON.stringify(data, null, 2));
             return;
           }
-          await resp.body?.cancel().catch(() => undefined);
-        } catch {
-          // gateway offline: fall back to local check
+          const errText = await resp.text().catch(() => '');
+          console.error(
+            `Gateway returned HTTP ${resp.status} for quota check${errText ? `: ${errText.slice(0, 300)}` : ''}`,
+          );
+          process.exitCode = 1;
+          return;
+        } catch (err) {
+          if (!isGatewayOfflineError(err)) {
+            console.error(
+              `Gateway quota check request did not complete cleanly (skipping local fallback): ${err instanceof Error ? err.message : String(err)}`,
+            );
+            process.exitCode = 1;
+            return;
+          }
+          // gateway offline (ECONNREFUSED): fall back to local check
         }
       }
       const sessionStore = new SessionStore(homeOf());
@@ -1068,6 +1257,26 @@ export function buildCli(): Command {
     .action(() => controlBackgroundService('restart', { customHome: homeOf() }));
 
   serviceCmd
+    .command('safe-restart')
+    .description('Gracefully drain in-flight tasks via Control Plane before restarting the service')
+    .option('--timeout <sec>', 'Drain timeout in seconds', '30')
+    .option('--force', 'Restart even if in-flight tasks remain after drain timeout', false)
+    .action(async (opts) => {
+      const timeoutSec = Number(opts.timeout);
+      if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
+        throw new Error('--timeout must be a positive number of seconds');
+      }
+      const res = await safeRestartBackgroundService({
+        customHome: homeOf(),
+        timeoutSec,
+        force: Boolean(opts.force),
+      });
+      if (!res.restarted) {
+        process.exitCode = 1;
+      }
+    });
+
+  serviceCmd
     .command('status')
     .description('Show background service status')
     .action(() => controlBackgroundService('status', { customHome: homeOf() }));
@@ -1084,6 +1293,121 @@ export function buildCli(): Command {
         customHome: homeOf(),
       }),
     );
+
+  const tasksCmd = program.command('tasks').description('Inspect and manage persistent bot task ledger');
+
+  tasksCmd
+    .command('list <botId>')
+    .description('List recent or active task runs for a bot')
+    .option('--active', 'Show only queued/running tasks', false)
+    .option('--kind <kind>', 'Filter by task kind (im_turn|cron|webhook|delegation)')
+    .option('-n, --limit <n>', 'Maximum rows to display', '30')
+    .action((botId: string, opts) => {
+      let kind: TaskKind | undefined;
+      if (opts.kind !== undefined) {
+        const raw = String(opts.kind).trim();
+        if (!['im_turn', 'cron', 'webhook', 'delegation'].includes(raw)) {
+          throw new Error('--kind must be one of: im_turn, cron, webhook, delegation');
+        }
+        kind = raw as TaskKind;
+      }
+      const limit = Math.max(1, Math.min(500, Math.trunc(Number(opts.limit) || 30)));
+      const store = BotSqliteStore.forBot(botId, homeOf());
+      try {
+        const tasks = store.listTaskRuns({
+          activeOnly: opts.active ? true : undefined,
+          kind,
+          limit,
+        });
+        if (tasks.length === 0) {
+          console.log('No matching tasks.');
+          return;
+        }
+        for (const t of tasks) {
+          const modelInfo =
+            t.fallbackReason && t.actualModel
+              ? `${t.requestedModel ?? 'default'}->${t.actualModel} (${t.fallbackReason})`
+              : (t.actualModel ?? t.requestedModel ?? 'default');
+          const dur =
+            t.durationMs !== null && t.durationMs !== undefined
+              ? `${(t.durationMs / 1000).toFixed(1)}s`
+              : '-';
+          console.log(
+            `[${t.status}] ${t.taskId} | ${t.kind} | model=${modelInfo} | dur=${dur} | ${t.title ?? t.summary ?? ''}`,
+          );
+        }
+      } finally {
+        store.close();
+      }
+    });
+
+  tasksCmd
+    .command('show <botId> <taskId>')
+    .description('Show full JSON details of a task run')
+    .action((botId: string, taskId: string) => {
+      const store = BotSqliteStore.forBot(botId, homeOf());
+      try {
+        const task = store.getTaskRun(taskId);
+        if (!task) {
+          console.error(`Task "${taskId}" not found on bot "${botId}".`);
+          process.exitCode = 1;
+          return;
+        }
+        console.log(JSON.stringify(task, null, 2));
+      } finally {
+        store.close();
+      }
+    });
+
+  tasksCmd
+    .command('cancel <botId> <taskId>')
+    .description('Cancel an active task (prefers running Control Plane, falls back to local SQLite)')
+    .action(async (botId: string, taskId: string) => {
+      const cfg = loadGlobalConfig(homeOf());
+      if (cfg.controlPlane.enabled) {
+        try {
+          const resp = await fetch(
+            `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/bots/${encodeURIComponent(botId)}/tasks/${encodeURIComponent(taskId)}/cancel`,
+            {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${cfg.controlPlane.token}`,
+                'content-type': 'application/json',
+              },
+              body: '{}',
+            },
+          );
+          if (resp.ok || resp.status === 404) {
+            const data = await resp.json();
+            console.log(JSON.stringify(data, null, 2));
+            if (!resp.ok) process.exitCode = 1;
+            return;
+          }
+        } catch {
+          // gateway offline: fall back to local SQLite task ledger
+        }
+      }
+      const store = BotSqliteStore.forBot(botId, homeOf());
+      try {
+        const existing = store.getTaskRun(taskId);
+        if (!existing) {
+          console.error(`Task "${taskId}" not found on bot "${botId}".`);
+          process.exitCode = 1;
+          return;
+        }
+        if (existing.status !== 'queued' && existing.status !== 'running') {
+          console.log(JSON.stringify({ ok: true, cancelled: false, task: existing }, null, 2));
+          return;
+        }
+        const updated = store.finishTaskRun(taskId, {
+          status: 'cancelled',
+          errorMessage: 'Cancelled via CLI (offline ledger fallback)',
+        });
+        console.log(JSON.stringify({ ok: true, cancelled: Boolean(updated), task: updated }, null, 2));
+      } finally {
+        store.close();
+      }
+    });
 
   const hookCmd = program
     .command('hook')
@@ -1114,12 +1438,14 @@ export function buildCli(): Command {
     .option('--name <name>', 'Display name')
     .option('--auth <mode>', 'bearer, github-hmac, hmac-v2, or either', 'either')
     .option('--action <action>', 'prompt or text', 'prompt')
+    .option('--exec-mode <mode>', 'Execution mode: acp | headless', 'acp')
     .option('--model <model>', 'Optional model override for prompt action')
     .option('--template <text>', 'Prompt/text template with {{event}}, {{source}}, {{subject}}, {{payload}}')
     .option('--secret <secret>', 'Explicit secret or env:VAR_NAME (auto-generated if omitted)')
     .option('--channel <channelId>', 'Explicit target channel ID')
     .option('--chat <chatId>', 'Explicit target chat ID')
     .option('--chat-type <type>', 'p2p or group')
+    .option('--ignore-senders <list>', 'Comma-separated sender logins/addresses to ignore with zero LLM cost')
     .action((botId: string, hookId: string, opts) => {
       const registry = new BotRegistry(homeOf());
       const bot = registry.getBot(botId);
@@ -1133,10 +1459,22 @@ export function buildCli(): Command {
         generatedSecret = randomBytes(24).toString('hex');
         secretInput = generatedSecret;
       }
+      const rawExecMode = String(opts.execMode ?? 'acp').trim().toLowerCase();
+      if (rawExecMode !== 'acp' && rawExecMode !== 'headless') {
+        throw new Error('--exec-mode must be "acp" or "headless"');
+      }
       const envKey = `WEBHOOK_SECRET_${botId}_${hookId}`
         .toUpperCase()
         .replace(/[^A-Z0-9_]/g, '_');
       const secretRef = secretInput.startsWith('env:') ? secretInput : `env:${envKey}`;
+
+      const ignoreSenders =
+        typeof opts.ignoreSenders === 'string'
+          ? opts.ignoreSenders
+              .split(',')
+              .map((s: string) => s.trim())
+              .filter(Boolean)
+          : [];
 
       // Validate WebhookEndpointSchema BEFORE writing secret into .env
       const endpoint = WebhookEndpointSchema.parse({
@@ -1144,12 +1482,14 @@ export function buildCli(): Command {
         name: opts.name ?? hookId,
         authMode: opts.auth,
         action: opts.action,
+        executionMode: rawExecMode,
         model: opts.model,
         ...(opts.template ? { promptTemplate: opts.template } : {}),
         secret: secretRef,
         targetChannelId: opts.channel,
         targetChatId: opts.chat,
         targetChatType: opts.chatType,
+        ...(ignoreSenders.length > 0 ? { ignoreSenders } : {}),
       });
 
       if (!secretInput.startsWith('env:')) {
@@ -1204,6 +1544,112 @@ export function buildCli(): Command {
       const text = await resp.text();
       console.log(`HTTP ${resp.status}:`, text);
       if (!resp.ok) process.exitCode = 1;
+    });
+
+  program
+    .command('delegate <fromBot> <toBot> <prompt...>')
+    .description('Delegate a task from one bot to another via the running local Control Plane API')
+    .option('--async', 'Run delegation asynchronously in the background', false)
+    .option('--continue', 'Continue the latest delegation session between these bots', false)
+    .option('--session <id>', 'Explicit delegation session ID to resume')
+    .option('--timeout <sec>', 'Override delegation timeout in seconds')
+    .action(async (fromBot: string, toBot: string, promptParts: string[], opts) => {
+      const task = promptParts.join(' ').trim();
+      if (!task) {
+        throw new Error('Delegation prompt cannot be empty');
+      }
+      const body: Record<string, unknown> = {
+        targetBotId: toBot,
+        task,
+        mode: opts.async ? 'async' : 'sync',
+        sourceChatKey: `cli:${fromBot}`,
+      };
+      if (opts.continue) body.continueLatest = true;
+      if (opts.session !== undefined && String(opts.session).trim()) {
+        body.sessionId = String(opts.session).trim();
+      }
+      if (opts.timeout !== undefined) {
+        const timeoutSec = Number(opts.timeout);
+        if (!Number.isFinite(timeoutSec) || timeoutSec <= 0 || timeoutSec > 86_400) {
+          throw new Error('--timeout must be a positive number of seconds (<= 86400)');
+        }
+        body.timeoutSec = timeoutSec;
+      }
+      const cfg = loadGlobalConfig(homeOf());
+      if (!cfg.controlPlane.enabled) {
+        throw new Error('Control Plane is disabled in config.json');
+      }
+      const url = `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/bots/${encodeURIComponent(fromBot)}/delegate`;
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${cfg.controlPlane.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+        const text = await resp.text();
+        let data: {
+          ok?: boolean;
+          error?: string;
+          result?: {
+            taskId?: string;
+            sessionId?: string;
+            targetBotId?: string;
+            status?: string;
+            summary?: string;
+            response?: string;
+            artifacts?: Array<{ fileName?: string; delivered?: boolean }>;
+            durationMs?: number;
+            actualModel?: string;
+            fallbackReason?: string;
+            error?: string;
+          };
+        } = {};
+        try {
+          data = text ? (JSON.parse(text) as typeof data) : {};
+        } catch {
+          data = { error: text };
+        }
+        if (!resp.ok) {
+          console.error(`Delegation failed (HTTP ${resp.status}): ${data.error ?? text}`);
+          process.exitCode = 1;
+          return;
+        }
+        const r = data.result ?? {};
+        const header = [
+          `[${r.status ?? 'unknown'}]`,
+          `${fromBot} -> ${r.targetBotId ?? toBot}`,
+          r.taskId ? `task=${r.taskId}` : '',
+          r.sessionId ? `session=${r.sessionId}` : '',
+          r.actualModel ? `model=${r.actualModel}` : '',
+          r.fallbackReason ? `fallback=${r.fallbackReason}` : '',
+          typeof r.durationMs === 'number' ? `${(r.durationMs / 1000).toFixed(1)}s` : '',
+        ]
+          .filter(Boolean)
+          .join(' | ');
+        console.log(header);
+        if (r.response) console.log(r.response);
+        else if (r.summary) console.log(r.summary);
+        else if (r.error) console.error(r.error);
+        else if (r.status === 'running') {
+          console.log(`Async delegation started. Track with: agy-bot tasks show ${fromBot} ${r.taskId ?? ''}`);
+        }
+        if (r.artifacts && r.artifacts.length > 0) {
+          console.log(
+            `Artifacts (${r.artifacts.length}): ${r.artifacts.map((a) => a.fileName ?? 'artifact').join(', ')}`,
+          );
+        }
+        if (r.status === 'failed') {
+          process.exitCode = 1;
+        }
+      } catch (err) {
+        console.error(
+          `Gateway is not reachable at ${url}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        process.exitCode = 1;
+      }
     });
 
   program

@@ -18,7 +18,8 @@ interface QueuedTurn {
 
 export interface BusyTurnDispatcherOptions {
   maxQueuePerChat?: number;
-  onError?: (err: unknown, message: InboundMessage) => void;
+  onError?: (error: unknown, message: InboundMessage) => void;
+  onCancel?: (handle: ActiveTurnHandle) => void;
 }
 
 /**
@@ -32,11 +33,17 @@ export class BusyTurnDispatcher {
   private readonly queues = new Map<string, QueuedTurn[]>();
   private readonly loopPromises = new Map<string, Promise<void>>();
   private readonly maxQueuePerChat: number;
-  private readonly onError?: (err: unknown, message: InboundMessage) => void;
+  private readonly onError?: (error: unknown, message: InboundMessage) => void;
+  private onCancel?: (handle: ActiveTurnHandle) => void;
 
   constructor(options?: BusyTurnDispatcherOptions) {
     this.maxQueuePerChat = Math.max(1, options?.maxQueuePerChat ?? 20);
     this.onError = options?.onError;
+    this.onCancel = options?.onCancel;
+  }
+
+  setOnCancel(handler: ((handle: ActiveTurnHandle) => void) | undefined): void {
+    this.onCancel = handler;
   }
 
   isBusy(chatKey: string): boolean {
@@ -62,6 +69,11 @@ export class BusyTurnDispatcher {
     const turn = this.active.get(chatKey);
     if (!turn) return undefined;
     turn.abortController.abort(new Error('Cancelled by user (/stop)'));
+    try {
+      this.onCancel?.(turn);
+    } catch {
+      // Never block turn cancellation
+    }
     return turn;
   }
 

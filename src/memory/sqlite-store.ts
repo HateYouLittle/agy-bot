@@ -2,7 +2,36 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { getBotPaths } from '../config/paths.js';
 import { ensureDir } from '../config/store.js';
-import { dirname } from 'node:path';
+import { basename, dirname } from 'node:path';
+import {
+  DelegationStore,
+  type DelegationSessionRecord,
+  type UpsertDelegationSessionInput,
+} from './delegation-store.js';
+import {
+  TaskLedgerStore,
+  type CreateTaskInput,
+  type FinishTaskOutcome,
+  type ListTasksOptions,
+  type TaskKind,
+  type TaskRunRecord,
+  type TaskStatus,
+  type TerminalTaskStatus,
+  type UpdateTaskPatch,
+} from './task-ledger-store.js';
+
+export type {
+  CreateTaskInput,
+  DelegationSessionRecord,
+  FinishTaskOutcome,
+  ListTasksOptions,
+  TaskKind,
+  TaskRunRecord,
+  TaskStatus,
+  TerminalTaskStatus,
+  UpdateTaskPatch,
+  UpsertDelegationSessionInput,
+};
 
 export interface SessionRecord {
   id: string;
@@ -66,12 +95,15 @@ export interface OutboundArtifactQueueItem {
 
 export type CronJobType = 'prompt' | 'text' | 'usage_report';
 
+export type CronExecutionMode = 'acp' | 'headless';
+
 export interface CronJobRecord {
   id: string;
   name: string;
   schedule: string;
   timezone: string;
   jobType: CronJobType;
+  executionMode: CronExecutionMode;
   prompt: string;
   model: string | null;
   preflightCmd: string | null;
@@ -146,16 +178,23 @@ export function escapeLikePattern(value: string): string {
 
 export class BotSqliteStore {
   private readonly db: DatabaseSync;
+  readonly taskLedger: TaskLedgerStore;
+  readonly delegationStore: DelegationStore;
   private ftsEnabled = false;
   private txDepth = 0;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, botId?: string) {
     ensureDir(dirname(dbPath));
     this.db = new DatabaseSync(dbPath);
     try {
       this.db.exec('PRAGMA busy_timeout = 5000;');
       this.db.exec('PRAGMA journal_mode = WAL;');
       this.migrate();
+      const dirName = basename(dirname(dbPath));
+      const resolvedBotId =
+        botId?.trim() || (dirName && dirName !== '.' && dirName !== '/' ? dirName : 'default');
+      this.taskLedger = new TaskLedgerStore(this.db, resolvedBotId);
+      this.delegationStore = new DelegationStore(this.db, resolvedBotId);
     } catch (err) {
       try {
         this.db.close();
@@ -167,7 +206,7 @@ export class BotSqliteStore {
   }
 
   static forBot(botId: string, customHome?: string): BotSqliteStore {
-    return new BotSqliteStore(getBotPaths(botId, customHome).stateDbFile);
+    return new BotSqliteStore(getBotPaths(botId, customHome).stateDbFile, botId);
   }
 
   close(): void {
@@ -184,6 +223,9 @@ export class BotSqliteStore {
     this.txDepth = depth + 1;
     try {
       const result = fn();
+      if (result && typeof (result as { then?: unknown }).then === 'function') {
+        throw new TypeError('runInTransaction callback must be synchronous');
+      }
       if (depth === 0) {
         this.db.exec('COMMIT;');
       } else {
@@ -277,6 +319,7 @@ export class BotSqliteStore {
         schedule TEXT NOT NULL,
         timezone TEXT NOT NULL DEFAULT 'auto',
         job_type TEXT NOT NULL DEFAULT 'prompt',
+        execution_mode TEXT NOT NULL DEFAULT 'acp',
         prompt TEXT NOT NULL DEFAULT '',
         model TEXT,
         preflight_cmd TEXT,
@@ -357,6 +400,7 @@ export class BotSqliteStore {
     `);
     this.ensureColumn('cron_jobs', 'preflight_cmd', 'TEXT');
     this.ensureColumn('cron_jobs', 'silent_token', 'TEXT');
+    this.ensureColumn('cron_jobs', 'execution_mode', "TEXT NOT NULL DEFAULT 'acp'");
 
     // Enable FTS5 full-text index when supported by the runtime SQLite build
     // (Node 22.13–22.15 may omit SQLITE_ENABLE_FTS5; searchMessages gracefully falls back to LIKE).
@@ -893,6 +937,7 @@ export class BotSqliteStore {
     schedule: string;
     timezone?: string;
     jobType?: CronJobType;
+    executionMode?: CronExecutionMode;
     prompt: string;
     model?: string | null;
     preflightCmd?: string | null;
@@ -909,11 +954,11 @@ export class BotSqliteStore {
     this.db
       .prepare(
         `INSERT INTO cron_jobs (
-           id, name, schedule, timezone, job_type, prompt, model,
+           id, name, schedule, timezone, job_type, execution_mode, prompt, model,
            preflight_cmd, silent_token,
            channel_id, chat_id, chat_type, thread_id, enabled,
            next_run_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -921,6 +966,7 @@ export class BotSqliteStore {
         input.schedule,
         input.timezone ?? 'auto',
         input.jobType ?? 'prompt',
+        input.executionMode === 'headless' ? 'headless' : 'acp',
         input.prompt,
         input.model ?? null,
         input.preflightCmd ?? null,
@@ -962,6 +1008,7 @@ export class BotSqliteStore {
       schedule: string;
       timezone: string;
       jobType: CronJobType;
+      executionMode: CronExecutionMode;
       prompt: string;
       model: string | null;
       preflightCmd: string | null;
@@ -985,7 +1032,7 @@ export class BotSqliteStore {
       this.db
         .prepare(
           `UPDATE cron_jobs
-           SET name = ?, schedule = ?, timezone = ?, job_type = ?, prompt = ?, model = ?,
+           SET name = ?, schedule = ?, timezone = ?, job_type = ?, execution_mode = ?, prompt = ?, model = ?,
                preflight_cmd = ?, silent_token = ?,
                channel_id = ?, chat_id = ?, chat_type = ?, thread_id = ?, enabled = ?,
                last_run_at = ?, last_status = ?, last_error = ?, last_summary = ?,
@@ -997,6 +1044,7 @@ export class BotSqliteStore {
           patch.schedule ?? existing.schedule,
           patch.timezone ?? existing.timezone,
           patch.jobType ?? existing.jobType,
+          patch.executionMode ?? existing.executionMode,
           patch.prompt ?? existing.prompt,
           patch.model !== undefined ? patch.model : existing.model,
           patch.preflightCmd !== undefined ? patch.preflightCmd : existing.preflightCmd,
@@ -1079,6 +1127,7 @@ export class BotSqliteStore {
       schedule: String(row.schedule),
       timezone: String(row.timezone || 'auto'),
       jobType: (row.job_type as CronJobType) || 'prompt',
+      executionMode: row.execution_mode === 'headless' ? 'headless' : 'acp',
       prompt: String(row.prompt ?? ''),
       model: row.model ? String(row.model) : null,
       preflightCmd: row.preflight_cmd ? String(row.preflight_cmd) : null,
@@ -1274,6 +1323,46 @@ export class BotSqliteStore {
            updated_at = excluded.updated_at`,
       )
       .run(key, value, Date.now());
+  }
+
+  // ── Task Ledger Forwarding Methods ───────────────────────────────────────
+
+  createTaskRun(input: CreateTaskInput): TaskRunRecord {
+    return this.taskLedger.createTask(input);
+  }
+
+  updateTaskRun(taskId: string, patch: UpdateTaskPatch): TaskRunRecord | null {
+    return this.taskLedger.updateTask(taskId, patch);
+  }
+
+  finishTaskRun(taskId: string, outcome: FinishTaskOutcome): TaskRunRecord | null {
+    return this.taskLedger.finishTask(taskId, outcome);
+  }
+
+  getTaskRun(taskId: string): TaskRunRecord | null {
+    return this.taskLedger.getTask(taskId);
+  }
+
+  listTaskRuns(opts?: ListTasksOptions): TaskRunRecord[] {
+    return this.taskLedger.listTasks(opts);
+  }
+
+  markRunningTasksInterrupted(reason?: string): number {
+    return this.taskLedger.markRunningTasksInterrupted(reason);
+  }
+
+  // ── Delegation Session Forwarding Methods ────────────────────────────────
+
+  getDelegationSession(sourceChatKey: string, targetBotId: string): DelegationSessionRecord | null {
+    return this.delegationStore.getSession(sourceChatKey, targetBotId);
+  }
+
+  upsertDelegationSession(input: UpsertDelegationSessionInput): DelegationSessionRecord {
+    return this.delegationStore.upsertSession(input);
+  }
+
+  listDelegationSessions(limit?: number): DelegationSessionRecord[] {
+    return this.delegationStore.listSessions(limit);
   }
 
   // ── Webhook Run History ──────────────────────────────────────────────────

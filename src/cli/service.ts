@@ -4,9 +4,38 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveAgyBotHome } from '../config/paths.js';
+import { loadGlobalConfig } from '../config/store.js';
 
 export const SYSTEMD_SERVICE_NAME = 'agy-bot.service';
 export const LAUNCHD_LABEL = 'com.agy-bot.gateway';
+export const SYSTEMD_SAFE_RESTART_DELAY = '30s';
+
+export interface DrainControlPlaneResult {
+  reachable: boolean;
+  ok: boolean;
+  httpStatus?: number;
+  state: string;
+  drained: boolean;
+  remaining: string[];
+  durationMs: number;
+  error?: string;
+}
+
+export interface SafeRestartOptions {
+  timeoutSec?: number;
+  force?: boolean;
+  customHome?: string;
+  platform?: NodeJS.Platform;
+  drainFn?: (opts: { customHome?: string; timeoutSec: number }) => Promise<DrainControlPlaneResult>;
+  restartFn?: (opts: { customHome?: string; platform: NodeJS.Platform }) => void;
+  logFn?: (line: string) => void;
+}
+
+export interface SafeRestartResult {
+  restarted: boolean;
+  drain: DrainControlPlaneResult;
+  message: string;
+}
 
 export interface ServiceTemplateOptions {
   nodeBin: string;
@@ -231,4 +260,154 @@ export function controlBackgroundService(
   }
 
   throw new Error(`Unsupported platform "${process.platform}" for service management.`);
+}
+
+export async function requestControlPlaneDrain(opts?: {
+  customHome?: string;
+  timeoutSec?: number;
+  shutdown?: boolean;
+  fetchImpl?: typeof fetch;
+}): Promise<DrainControlPlaneResult> {
+  const cfg = loadGlobalConfig(opts?.customHome);
+  if (!cfg.controlPlane.enabled) {
+    return {
+      reachable: false,
+      ok: false,
+      state: 'disabled',
+      drained: false,
+      remaining: [],
+      durationMs: 0,
+      error: 'Control Plane is disabled in config.json',
+    };
+  }
+  const timeoutSec = Math.max(1, Math.min(300, opts?.timeoutSec ?? 30));
+  const url = `http://${cfg.controlPlane.host}:${cfg.controlPlane.port}/api/v1/drain`;
+  const fetchFn = opts?.fetchImpl ?? fetch;
+  try {
+    const resp = await fetchFn(url, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${cfg.controlPlane.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        timeoutMs: timeoutSec * 1000,
+        shutdown: Boolean(opts?.shutdown),
+      }),
+      signal: AbortSignal.timeout((timeoutSec + 10) * 1000),
+    });
+    const text = await resp.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      data = {};
+    }
+    if (!resp.ok) {
+      return {
+        reachable: true,
+        ok: false,
+        httpStatus: resp.status,
+        state: 'error',
+        drained: false,
+        remaining: [],
+        durationMs: 0,
+        error: typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`,
+      };
+    }
+    return {
+      reachable: true,
+      ok: data.ok !== false,
+      httpStatus: resp.status,
+      state: typeof data.state === 'string' ? data.state : 'draining',
+      drained: Boolean(data.drained),
+      remaining: Array.isArray(data.remaining) ? data.remaining.map(String) : [],
+      durationMs: Number(data.durationMs ?? 0) || 0,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      ok: false,
+      state: 'unreachable',
+      drained: false,
+      remaining: [],
+      durationMs: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function safeRestartBackgroundService(
+  opts: SafeRestartOptions = {},
+): Promise<SafeRestartResult> {
+  const timeoutSec = Math.max(1, Math.min(300, opts.timeoutSec ?? 30));
+  const platform = opts.platform ?? process.platform;
+  const log = opts.logFn ?? ((line: string) => console.log(line));
+  const drainFn =
+    opts.drainFn ??
+    ((p: { customHome?: string; timeoutSec: number }) =>
+      requestControlPlaneDrain({ customHome: p.customHome, timeoutSec: p.timeoutSec }));
+
+  log(`[safe-restart] Requesting Control Plane drain (timeout=${timeoutSec}s)...`);
+  const drain = await drainFn({ customHome: opts.customHome, timeoutSec });
+
+  if (drain.reachable && !drain.ok) {
+    const message = `Drain request failed (${drain.error ?? `HTTP ${drain.httpStatus ?? 'error'}`}); aborting restart to protect in-flight work.`;
+    log(`[safe-restart] ${message}`);
+    return { restarted: false, drain, message };
+  }
+
+  if (drain.reachable) {
+    log(
+      `[safe-restart] Drain finished: drained=${drain.drained} state=${drain.state} durationMs=${drain.durationMs} remaining=${drain.remaining.length}`,
+    );
+    if (drain.remaining.length > 0) {
+      log(`[safe-restart] Remaining in-flight work: ${drain.remaining.join(', ')}`);
+      if (!opts.force) {
+        const message = `Aborting restart because ${drain.remaining.length} task(s) are still in flight (use --force to override).`;
+        log(`[safe-restart] ${message}`);
+        return { restarted: false, drain, message };
+      }
+      log('[safe-restart] --force set; proceeding with restart despite remaining in-flight work.');
+    }
+  } else {
+    log(
+      `[safe-restart] Control Plane unreachable (${drain.error ?? 'offline'}); proceeding with service restart.`,
+    );
+  }
+
+  const performRestart =
+    opts.restartFn ??
+    ((p: { customHome?: string; platform: NodeJS.Platform }) => {
+      if (p.platform === 'linux') {
+        const res = spawnSync(
+          'systemd-run',
+          [
+            '--user',
+            `--on-active=${SYSTEMD_SAFE_RESTART_DELAY}`,
+            'systemctl',
+            '--user',
+            'restart',
+            SYSTEMD_SERVICE_NAME,
+          ],
+          { stdio: 'inherit' },
+        );
+        if (res.error || res.status !== 0) {
+          const reason = res.error?.message ?? `status=${res.status} signal=${res.signal}`;
+          throw new Error(
+            `systemd-run failed (${reason}); refusing synchronous restart of ${SYSTEMD_SERVICE_NAME}`,
+          );
+        }
+        return;
+      }
+      controlBackgroundService('restart', { customHome: p.customHome });
+    });
+
+  performRestart({ customHome: opts.customHome, platform });
+  const message =
+    platform === 'linux'
+      ? `Scheduled drained restart via systemd-run (--on-active=${SYSTEMD_SAFE_RESTART_DELAY}) for ${SYSTEMD_SERVICE_NAME}.`
+      : `Completed drained restart for ${LAUNCHD_LABEL}.`;
+  log(`[safe-restart] ${message}`);
+  return { restarted: true, drain, message };
 }

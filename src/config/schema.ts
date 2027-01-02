@@ -179,6 +179,7 @@ export const WebhookEndpointSchema = z.object({
   secret: z.string().trim().min(1),
   authMode: z.enum(['bearer', 'github-hmac', 'hmac-v2', 'either']).default('either'),
   action: z.enum(['prompt', 'text']).default('prompt'),
+  executionMode: z.enum(['acp', 'headless']).default('acp'),
   promptTemplate: z
     .string()
     .default(
@@ -190,8 +191,56 @@ export const WebhookEndpointSchema = z.object({
   targetChatId: z.string().min(1).optional(),
   targetChatType: z.enum(['p2p', 'group']).optional(),
   maxPayloadChars: z.number().int().min(500).max(50000).default(8000),
+  /** Case-insensitive sender/actor logins or addresses to suppress with zero LLM cost (e.g. own GitHub username). */
+  ignoreSenders: z.array(z.string().trim().min(1)).default([]),
 });
 export type WebhookEndpointConfig = z.infer<typeof WebhookEndpointSchema>;
+
+export const FallbackErrorKindSchema = z.enum([
+  'rate_limit',
+  'quota_exhausted',
+  'upstream_5xx',
+  'timeout',
+]);
+
+export const AutoFallbackConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  onQuotaBelowPct: z.number().int().min(0).max(95).default(5),
+  onErrors: z
+    .array(FallbackErrorKindSchema)
+    .default(['rate_limit', 'quota_exhausted', 'upstream_5xx']),
+  notifyOnFallback: z.boolean().default(true),
+});
+export type AutoFallbackConfig = z.infer<typeof AutoFallbackConfigSchema>;
+
+export const EntrypointModelsConfigSchema = z.object({
+  chat: z.string().trim().min(1).optional(),
+  cron: z.string().trim().min(1).optional(),
+  webhook: z.string().trim().min(1).optional(),
+  delegation: z.string().trim().min(1).optional(),
+});
+export type EntrypointModelsConfig = z.infer<typeof EntrypointModelsConfigSchema>;
+
+export const BotDelegationConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  allowedTargets: z.array(z.string().trim().min(1)).default([]),
+  maxDepth: z.number().int().min(1).max(10).default(2),
+  maxConcurrentOutgoing: z.number().int().min(1).max(20).default(3),
+  maxConcurrentIncoming: z.number().int().min(1).max(20).default(2),
+  defaultSyncTimeoutSec: z.number().int().min(5).max(3600).default(300),
+  defaultAsyncTimeoutSec: z.number().int().min(10).max(86400).default(1800),
+});
+export type BotDelegationConfig = z.infer<typeof BotDelegationConfigSchema>;
+
+export const WatchdogConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  checkIntervalSeconds: z.number().int().min(5).max(3600).default(60),
+  channelDisconnectThresholdSeconds: z.number().int().min(10).max(86400).default(300),
+  crashLoopThreshold: z.number().int().min(1).max(100).default(3),
+  crashLoopWindowSeconds: z.number().int().min(10).max(86400).default(300),
+  alertCooldownSeconds: z.number().int().min(0).max(86400).default(900),
+});
+export type WatchdogConfig = z.infer<typeof WatchdogConfigSchema>;
 
 export const HindsightConfigSchema = z.object({
   enabled: z.boolean().default(false),
@@ -225,6 +274,9 @@ export const BotConfigSchema = z.object({
       sandbox: z.boolean().default(false),
       extraDirs: z.array(z.string()).default([]),
       idleTimeoutMs: z.number().int().positive().default(30 * 60_000),
+      fallbackModels: z.array(z.string().trim().min(1)).default([]),
+      autoFallback: AutoFallbackConfigSchema.default({}),
+      entrypointModels: EntrypointModelsConfigSchema.default({}),
     })
     .default({}),
   isolation: z
@@ -254,6 +306,7 @@ export const BotConfigSchema = z.object({
     .default({}),
   quotaAlert: QuotaAlertConfigSchema.default({}),
   hindsight: HindsightConfigSchema.default({}),
+  delegation: BotDelegationConfigSchema.default({}),
   webhooks: z.array(WebhookEndpointSchema).default([]),
   channels: z.array(ChannelBindingSchema).default([]),
 });
@@ -280,6 +333,7 @@ export const GlobalConfigSchema = z.object({
       token: randomBytes(24).toString('hex'),
       allowedHosts: [],
     })),
+  watchdog: WatchdogConfigSchema.default({}),
   logging: z
     .object({
       level: z.enum(['debug', 'info', 'warn', 'error']).default('info'),

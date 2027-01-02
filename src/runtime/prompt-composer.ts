@@ -43,6 +43,28 @@ You have dedicated MCP tools under \`hermes-memory\` scoped exclusively to bot \
 5. **Persistent Bot Settings**: Users can persistently configure this bot's default model, thinking level, execution mode, and tool approval policy (\`smart\` / \`turbo\` / \`strict\`) via IM slash commands (\`/m\`, \`/model\`, \`/effort\`, \`/permission\`, \`/approval\`, \`/turbo\`, \`/smart\`) or host CLI \`agy-bot bot set ${bot.id}\`. Any change made through those commands persists across \`/new\` sessions.${hindsightHint}`,
   ];
 
+  if (bot.delegation.enabled && bot.delegation.allowedTargets.length > 0) {
+    const targetLines = bot.delegation.allowedTargets.map((targetId) => {
+      try {
+        const target = registry.getBot(targetId);
+        const desc = target.description?.trim() ? ` — ${target.description.trim()}` : '';
+        return `- \`${target.id}\` (${target.name})${desc}`;
+      } catch {
+        return `- \`${targetId}\``;
+      }
+    });
+    sections.push(
+      '---',
+      `# Multi-Bot Collaboration & Delegation Protocol
+You may delegate scoped subtasks to the following explicitly allowlisted bots via MCP tools:
+${targetLines.join('\n')}
+
+- **Tools**: \`bot_list\` (inspect target status), \`bot_delegate\` (run a task on an allowed target), \`bot_task_status\` (poll async task progress), \`bot_task_cancel\` (cancel an active async task).
+- **Sync vs Async**: Use \`mode="sync"\` for quick tasks (seconds to a couple of minutes) where you need the result directly in this turn. Use \`mode="async"\` for long-running tasks and immediately report the returned \`taskId\` to the user so this chat stays responsive. Pass \`sessionId\` or \`continueLatest: true\` to follow up with the same target bot.
+- **Strict Isolation**: Each bot maintains its own isolated workspace, memory, rules, and skills. Only your explicit task brief and the target's structured result cross bot boundaries. Targets outside the allowlist above are blocked (fail-closed).`,
+    );
+  }
+
   if (options?.extraSection?.trim()) {
     sections.push('---', options.extraSection.trim());
   }

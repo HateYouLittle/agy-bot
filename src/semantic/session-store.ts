@@ -1,3 +1,4 @@
+import { assertValidBotId } from '../config/paths.js';
 import { BotSqliteStore, type SessionRecord } from '../memory/sqlite-store.js';
 
 function matchChatKeySegment(chatKey: string, channelId: string, chatId: string): boolean {
@@ -23,10 +24,11 @@ export class SessionStore {
     if (this.closed) {
       throw new Error(`SessionStore is closed; cannot open store for bot "${botId}"`);
     }
-    let store = this.stores.get(botId);
+    const validBotId = assertValidBotId(botId);
+    let store = this.stores.get(validBotId);
     if (!store) {
-      store = BotSqliteStore.forBot(botId, this.customHome);
-      this.stores.set(botId, store);
+      store = BotSqliteStore.forBot(validBotId, this.customHome);
+      this.stores.set(validBotId, store);
     }
     return store;
   }

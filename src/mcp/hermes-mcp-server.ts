@@ -1,9 +1,12 @@
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { BotRegistry } from '../bots/bot-registry.js';
+import type { BotConfig } from '../config/schema.js';
 import { getBotPaths } from '../config/paths.js';
 import { BotIdSchema } from '../config/schema.js';
 import { buildSkillMarkdown, ProposalManager } from '../evolution/proposal-manager.js';
@@ -89,6 +92,386 @@ async function notifyControlPlane(
   } catch {
     // Non-fatal: SQLite state still holds the record
   }
+}
+
+export function parseCallChainEnv(raw?: string): string[] {
+  const trimmed = raw?.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((item) => (typeof item === 'string' ? item.trim() : ''))
+          .filter(Boolean);
+      }
+    } catch {
+      // Fall through to comma-separated parsing
+    }
+  }
+  return trimmed
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function getControlPlaneConfig(): { baseUrl: string; token: string } | null {
+  const rawUrl = process.env.AGY_BOT_CONTROL_URL?.trim();
+  const token = process.env.AGY_BOT_CONTROL_TOKEN?.trim();
+  if (!rawUrl || !token) return null;
+  return { baseUrl: rawUrl.replace(/\/+$/, ''), token };
+}
+
+async function callControlPlaneJson(
+  method: 'GET' | 'POST',
+  path: string,
+  body?: Record<string, unknown>,
+): Promise<
+  | { ok: true; status: number; data: unknown }
+  | { ok: false; status: number; error: string }
+> {
+  const cfg = getControlPlaneConfig();
+  if (!cfg) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Control plane unavailable: AGY_BOT_CONTROL_URL or AGY_BOT_CONTROL_TOKEN is not set',
+    };
+  }
+  try {
+    const res = await fetch(`${cfg.baseUrl}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${cfg.token}`,
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = { raw: text };
+      }
+    }
+    if (!res.ok) {
+      const errMsg =
+        parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
+          ? (parsed as { error: string }).error
+          : `Control plane returned HTTP ${res.status}`;
+      return { ok: false, status: res.status, error: errMsg };
+    }
+    return { ok: true, status: res.status, data: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      error: `Control plane request failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+function loadBotConfigSafe(botId: string, customHome?: string): BotConfig | null {
+  try {
+    return new BotRegistry(customHome).getBot(botId);
+  } catch {
+    return null;
+  }
+}
+
+function formatToolJson(payload: unknown, isError = false) {
+  return {
+    ...(isError ? { isError: true } : {}),
+    content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }],
+  };
+}
+
+function trimEnvVar(name: string): string | undefined {
+  const value = process.env[name]?.trim();
+  return value ? value : undefined;
+}
+
+/**
+ * Issues a Control Plane HTTP/HTTPS request using node:http/node:https directly so long sync
+ * delegations (timeoutSec >= 300) are not aborted by undici fetch's 300s headersTimeout.
+ */
+export async function callControlPlaneJsonLong(
+  method: 'GET' | 'POST',
+  path: string,
+  body?: Record<string, unknown>,
+  timeoutMs?: number,
+): Promise<
+  | { ok: true; status: number; data: unknown }
+  | { ok: false; status: number; error: string }
+> {
+  const cfg = getControlPlaneConfig();
+  if (!cfg) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Control plane unavailable: AGY_BOT_CONTROL_URL or AGY_BOT_CONTROL_TOKEN is not set',
+    };
+  }
+  const url = new URL(`${cfg.baseUrl}${path}`);
+  const payload = body !== undefined ? JSON.stringify(body) : undefined;
+  const requester = url.protocol === 'https:' ? httpsRequest : httpRequest;
+
+  return await new Promise((resolvePromise) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (
+      result:
+        | { ok: true; status: number; data: unknown }
+        | { ok: false; status: number; error: string },
+    ) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolvePromise(result);
+    };
+
+    const req = requester(
+      url,
+      {
+        method,
+        headers: {
+          authorization: `Bearer ${cfg.token}`,
+          ...(payload !== undefined
+            ? {
+                'content-type': 'application/json',
+                'content-length': Buffer.byteLength(payload),
+              }
+            : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+        });
+        res.on('error', (err) => {
+          finish({
+            ok: false,
+            status: 503,
+            error: `Control plane request failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        });
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const status = res.statusCode ?? 0;
+          let parsed: unknown = null;
+          if (text) {
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              parsed = { raw: text };
+            }
+          }
+          if (status < 200 || status >= 300) {
+            const errMsg =
+              parsed &&
+              typeof parsed === 'object' &&
+              'error' in parsed &&
+              typeof (parsed as { error?: unknown }).error === 'string'
+                ? (parsed as { error: string }).error
+                : `Control plane returned HTTP ${status}`;
+            finish({ ok: false, status, error: errMsg });
+            return;
+          }
+          finish({ ok: true, status, data: parsed });
+        });
+      },
+    );
+
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        req.destroy(new Error(`Control plane request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+    }
+
+    req.on('error', (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTimeout = /timed out/i.test(msg);
+      finish({
+        ok: false,
+        status: isTimeout ? 504 : 503,
+        error: `Control plane request failed: ${msg}`,
+      });
+    });
+
+    if (payload !== undefined) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
+
+function registerDelegationTools(
+  server: McpServer,
+  botId: string,
+  _initialBot: BotConfig,
+  customHome?: string,
+): void {
+  server.tool(
+    'bot_list',
+    'List target bots that this bot is explicitly allowed to delegate tasks to, including their runtime status.',
+    {},
+    async () => {
+      if (!getControlPlaneConfig()) {
+        const latestBot = loadBotConfigSafe(botId, customHome);
+        const latestTargets = latestBot?.delegation?.enabled
+          ? latestBot.delegation.allowedTargets
+          : [];
+        const registry = new BotRegistry(customHome);
+        const targets = latestTargets.map((targetId) => {
+          try {
+            const target = registry.getBot(targetId);
+            return {
+              id: target.id,
+              name: target.name,
+              description: target.description,
+              running: false,
+              activeTurns: 0,
+            };
+          } catch {
+            return {
+              id: targetId,
+              name: targetId,
+              description: '',
+              running: false,
+              activeTurns: 0,
+            };
+          }
+        });
+        return formatToolJson({ targets, source: 'registry-fallback' });
+      }
+
+      const res = await callControlPlaneJson(
+        'GET',
+        `/api/v1/internal/delegations/targets?botId=${encodeURIComponent(botId)}`,
+      );
+      if (!res.ok) {
+        return formatToolJson({ ok: false, status: res.status, error: res.error }, true);
+      }
+      return formatToolJson(res.data);
+    },
+  );
+
+  server.tool(
+    'bot_delegate',
+    'Delegate a scoped subtask to an allowlisted target bot in sync or async mode.',
+    {
+      targetBotId: z.string().min(1),
+      task: z.string().min(1),
+      mode: z.enum(['sync', 'async']).optional(),
+      sessionId: z.string().min(1).optional(),
+      continueLatest: z.boolean().optional(),
+      timeoutSec: z.number().int().min(1).max(86400).optional(),
+    },
+    async ({ targetBotId, task, mode, sessionId, continueLatest, timeoutSec }) => {
+      const latestBot = loadBotConfigSafe(botId, customHome);
+      const latestAllowedTargets = latestBot?.delegation?.enabled
+        ? latestBot.delegation.allowedTargets
+        : [];
+      if (!latestAllowedTargets.includes(targetBotId)) {
+        return formatToolJson(
+          {
+            ok: false,
+            error: `Delegation denied: target "${targetBotId}" is not in allowedTargets for bot "${botId}"`,
+          },
+          true,
+        );
+      }
+
+      const callChain = parseCallChainEnv(process.env.AGY_BOT_CALL_CHAIN);
+      const originChatTypeRaw = trimEnvVar('AGY_BOT_ORIGIN_CHAT_TYPE');
+      const originChatType =
+        originChatTypeRaw === 'p2p' || originChatTypeRaw === 'group'
+          ? originChatTypeRaw
+          : undefined;
+
+      const payload: Record<string, unknown> = {
+        sourceBotId: botId,
+        targetBotId,
+        task,
+      };
+      if (mode !== undefined) payload.mode = mode;
+      if (sessionId !== undefined) payload.sessionId = sessionId;
+      if (continueLatest !== undefined) payload.continueLatest = continueLatest;
+      if (timeoutSec !== undefined) payload.timeoutSec = timeoutSec;
+      if (callChain.length > 0) payload.callChain = callChain;
+      const parentTaskId = trimEnvVar('AGY_BOT_PARENT_TASK_ID');
+      if (parentTaskId) payload.parentTaskId = parentTaskId;
+      const sourceChatKey = trimEnvVar('AGY_BOT_CHAT_KEY');
+      if (sourceChatKey) payload.sourceChatKey = sourceChatKey;
+      const originChannelId = trimEnvVar('AGY_BOT_ORIGIN_CHANNEL_ID');
+      if (originChannelId) payload.originChannelId = originChannelId;
+      const originChatId = trimEnvVar('AGY_BOT_ORIGIN_CHAT_ID');
+      if (originChatId) payload.originChatId = originChatId;
+      if (originChatType) payload.originChatType = originChatType;
+      const originUserId = trimEnvVar('AGY_BOT_ORIGIN_USER_ID');
+      if (originUserId) payload.originUserId = originUserId;
+
+      const effectiveMode = mode ?? 'sync';
+      if (effectiveMode === 'sync') {
+        payload.mode = 'sync';
+      }
+      const effectiveTimeoutSec = timeoutSec ?? latestBot?.delegation?.defaultSyncTimeoutSec ?? 300;
+      const res =
+        effectiveMode === 'sync'
+          ? await callControlPlaneJsonLong(
+              'POST',
+              '/api/v1/internal/delegations/run',
+              payload,
+              Math.max(1000, effectiveTimeoutSec * 1000 + 30_000),
+            )
+          : await callControlPlaneJson('POST', '/api/v1/internal/delegations/run', payload);
+      if (!res.ok) {
+        return formatToolJson({ ok: false, status: res.status, error: res.error }, true);
+      }
+      return formatToolJson(res.data);
+    },
+  );
+
+  server.tool(
+    'bot_task_status',
+    'Query the status, summary, model, timing, and error details of a delegated task by taskId.',
+    {
+      taskId: z.string().min(1),
+    },
+    async ({ taskId }) => {
+      const res = await callControlPlaneJson(
+        'GET',
+        `/api/v1/internal/delegations/tasks/${encodeURIComponent(taskId)}?botId=${encodeURIComponent(botId)}`,
+      );
+      if (!res.ok) {
+        return formatToolJson({ ok: false, status: res.status, error: res.error }, true);
+      }
+      return formatToolJson(res.data);
+    },
+  );
+
+  server.tool(
+    'bot_task_cancel',
+    'Cancel an active delegated task by taskId.',
+    {
+      taskId: z.string().min(1),
+    },
+    async ({ taskId }) => {
+      const res = await callControlPlaneJson(
+        'POST',
+        `/api/v1/internal/delegations/tasks/${encodeURIComponent(taskId)}/cancel`,
+        { botId },
+      );
+      if (!res.ok) {
+        return formatToolJson({ ok: false, status: res.status, error: res.error }, true);
+      }
+      return formatToolJson(res.data);
+    },
+  );
 }
 
 export function createHermesMcpServer(botId: string, customHome?: string): McpServer {
@@ -369,6 +752,11 @@ export function createHermesMcpServer(botId: string, customHome?: string): McpSe
       };
     },
   );
+
+  const botConfig = loadBotConfigSafe(botId, customHome);
+  if (botConfig?.delegation?.enabled && botConfig.delegation.allowedTargets.length > 0) {
+    registerDelegationTools(server, botId, botConfig, customHome);
+  }
 
   return server;
 }

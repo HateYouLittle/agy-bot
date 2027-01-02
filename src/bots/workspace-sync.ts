@@ -16,6 +16,15 @@ import { resolveSecretValue, type BotConfig, type McpServerSpec } from '../confi
 import { ensureDir, writeJsonAtomic } from '../config/store.js';
 import { SharedPoolManager } from './shared-pool.js';
 
+export interface DelegationMcpContext {
+  callChain?: string[];
+  parentTaskId?: string;
+  originChannelId?: string;
+  originChatId?: string;
+  originChatType?: 'p2p' | 'group';
+  originUserId?: string;
+}
+
 export interface AcpMcpServerEntry {
   name: string;
   type?: 'http' | 'sse';
@@ -235,6 +244,7 @@ export class WorkspaceSync {
       controlUrl?: string;
       controlToken?: string;
       activeTurnChatKey?: string;
+      delegationContext?: DelegationMcpContext;
     },
   ): AcpMcpServerEntry[] {
     const homePaths = getHomePaths(this.customHome);
@@ -255,6 +265,31 @@ export class WorkspaceSync {
     }
     if (options?.activeTurnChatKey) {
       hermesEnv.push({ name: 'AGY_BOT_CHAT_KEY', value: options.activeTurnChatKey });
+    }
+    const delegationCtx = options?.delegationContext;
+    if (delegationCtx?.callChain && delegationCtx.callChain.length > 0) {
+      hermesEnv.push({
+        name: 'AGY_BOT_CALL_CHAIN',
+        value: JSON.stringify(delegationCtx.callChain),
+      });
+    }
+    if (delegationCtx?.parentTaskId) {
+      hermesEnv.push({ name: 'AGY_BOT_PARENT_TASK_ID', value: delegationCtx.parentTaskId });
+    }
+    if (delegationCtx?.originChannelId) {
+      hermesEnv.push({
+        name: 'AGY_BOT_ORIGIN_CHANNEL_ID',
+        value: delegationCtx.originChannelId,
+      });
+    }
+    if (delegationCtx?.originChatId) {
+      hermesEnv.push({ name: 'AGY_BOT_ORIGIN_CHAT_ID', value: delegationCtx.originChatId });
+    }
+    if (delegationCtx?.originChatType) {
+      hermesEnv.push({ name: 'AGY_BOT_ORIGIN_CHAT_TYPE', value: delegationCtx.originChatType });
+    }
+    if (delegationCtx?.originUserId) {
+      hermesEnv.push({ name: 'AGY_BOT_ORIGIN_USER_ID', value: delegationCtx.originUserId });
     }
     serversByName.set('hermes-memory', {
       name: 'hermes-memory',

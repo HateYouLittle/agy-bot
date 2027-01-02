@@ -1,12 +1,14 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { ZodError } from 'zod';
+import { z, ZodError } from 'zod';
 import { BotRegistry } from '../bots/bot-registry.js';
 import { GitVersioner } from '../bots/git-versioner.js';
 import { SharedPoolManager } from '../bots/shared-pool.js';
 import { auditBotSkills } from '../bots/skill-auditor.js';
 import { WorkspaceSync } from '../bots/workspace-sync.js';
 import {
+  BotConfigSchema,
+  BotIdSchema,
   ChannelBindingSchema,
   QuotaAlertConfigSchema,
   WebhookEndpointSchema,
@@ -18,9 +20,13 @@ import { analyzeMemoryHealth } from '../evolution/memory-consolidator.js';
 import { ProposalManager } from '../evolution/proposal-manager.js';
 import { WebhookHttpError, type WebhookService } from '../hooks/webhook-service.js';
 import { syncBotMemoryMarkdown } from '../memory/markdown-sync.js';
-import type { CronJobType } from '../memory/sqlite-store.js';
+import type { CronExecutionMode, CronJobType } from '../memory/sqlite-store.js';
+import type { TaskKind, TaskStatus } from '../memory/task-ledger-store.js';
+import type { BotRuntimePool } from '../runtime/bot-runtime-pool.js';
+import type { GatewayDrainer } from '../runtime/gateway-drainer.js';
 import { fetchAgyUsage, type AgyUsageResult } from '../runtime/usage-fetcher.js';
 import type { SchedulerService, UpdateCronJobInput } from '../scheduler/cron-service.js';
+import type { WatchdogService } from '../scheduler/watchdog-service.js';
 import type { ChannelManager } from '../semantic/channel-adapter.js';
 import type { SessionStore } from '../semantic/session-store.js';
 import { renderDashboardHtml } from './dashboard-html.js';
@@ -65,6 +71,150 @@ function inferLogSource(msg: string): string {
   return m ? m[1] : 'gateway';
 }
 
+export interface DelegationTargetSummary {
+  id: string;
+  name: string;
+  description: string;
+  running: boolean;
+  activeTurns: number;
+}
+
+export interface DelegationRunRequest {
+  sourceBotId: string;
+  targetBotId: string;
+  task: string;
+  mode?: 'sync' | 'async';
+  sessionId?: string;
+  continueLatest?: boolean;
+  timeoutSec?: number;
+  callChain?: string[];
+  parentTaskId?: string;
+  sourceChatKey?: string;
+  originChannelId?: string;
+  originChatId?: string;
+  originChatType?: 'p2p' | 'group';
+  originUserId?: string;
+}
+
+export interface DelegationArtifactSummary {
+  filePath: string;
+  fileName: string;
+  caption?: string;
+  delivered: boolean;
+}
+
+export interface DelegationRunResult {
+  taskId: string;
+  sessionId?: string;
+  targetBotId: string;
+  status: string;
+  summary?: string;
+  response?: string;
+  artifacts?: DelegationArtifactSummary[];
+  durationMs?: number;
+  requestedModel?: string;
+  actualModel?: string;
+  fallbackReason?: string;
+  error?: string;
+}
+
+export interface ActiveDelegationSummary {
+  taskId: string;
+  sourceBotId: string;
+  targetBotId: string;
+  mode: 'sync' | 'async';
+  startedAt: number;
+  callChain: string[];
+}
+
+export interface DelegationControlBridge {
+  listAllowedTargets(sourceBotId: string): DelegationTargetSummary[];
+  delegate(req: DelegationRunRequest): Promise<DelegationRunResult>;
+  getTaskStatus(sourceBotId: string, taskId: string): unknown | null;
+  cancelTask(botId: string, taskId: string): Promise<boolean>;
+  listActiveDelegations(): ActiveDelegationSummary[];
+}
+
+export interface PendingInteractionSummary {
+  interactionId: string;
+  kind: 'approval' | 'question';
+  botId: string;
+  delegatedByBotId?: string;
+  taskId?: string;
+  title: string;
+  summary?: string;
+  options?: Array<{ id?: string; label: string }>;
+  createdAt: number;
+}
+
+export interface ActiveTurnContext {
+  botId?: string;
+  parentTaskId?: string;
+  callChain?: string[];
+  originChannelId?: string;
+  originChatId?: string;
+  originChatType?: 'p2p' | 'group';
+  originUserId?: string;
+}
+
+export interface RespondInteractionPayload {
+  decision?: 'allow' | 'deny';
+  optionId?: string;
+  answer?: string;
+}
+
+export interface RespondInteractionResult {
+  ok: boolean;
+  error?: string;
+}
+
+const DelegationRunBodySchema = z.object({
+  sourceBotId: z.string().trim().min(1).optional(),
+  targetBotId: z.string().trim().min(1),
+  task: z.string().trim().min(1),
+  mode: z.enum(['sync', 'async']).optional(),
+  sessionId: z.string().trim().min(1).optional(),
+  continueLatest: z.boolean().optional(),
+  timeoutSec: z.number().finite().positive().max(86_400).optional(),
+  callChain: z.array(z.string().trim().min(1)).optional(),
+  parentTaskId: z.string().trim().min(1).optional(),
+  sourceChatKey: z.string().trim().min(1).optional(),
+  originChannelId: z.string().trim().min(1).optional(),
+  originChatId: z.string().trim().min(1).optional(),
+  originChatType: z.enum(['p2p', 'group']).optional(),
+  originUserId: z.string().trim().min(1).optional(),
+});
+
+const RespondInteractionBodySchema = z.object({
+  decision: z.enum(['allow', 'deny']).optional(),
+  optionId: z.string().trim().min(1).optional(),
+  answer: z.string().optional(),
+});
+
+function mapDelegationErrorStatus(err: unknown): number {
+  if (err && typeof err === 'object' && 'statusCode' in err) {
+    const code = (err as { statusCode?: unknown }).statusCode;
+    if (typeof code === 'number' && code >= 400 && code < 600) return code;
+  }
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (msg.includes('draining') || msg.includes('not configured') || msg.includes('unavailable')) {
+    return 503;
+  }
+  if (msg.includes('not allowed') || msg.includes('not enabled') || msg.includes('allowlist') || msg.includes('forbidden') || msg.includes('disabled') || msg.includes('unauthorized') || msg.includes('policy')) {
+    return 403;
+  }
+  if (msg.includes('cycle') || msg.includes('loop') || msg.includes('depth') || msg.includes('concurrent') || msg.includes('concurrency') || msg.includes('conflict') || msg.includes('limit') || msg.includes('busy')) {
+    return 409;
+  }
+  if (msg.includes('not found')) {
+    return 404;
+  }
+  if (msg.includes('required') || msg.includes('invalid') || msg.includes('missing') || msg.includes('must be')) {
+    return 400;
+  }
+  return 500;
+}
+
 export interface ControlServerOptions {
   customHome?: string;
   sessionStore: SessionStore;
@@ -72,9 +222,120 @@ export interface ControlServerOptions {
   evolutionEngine: EvolutionEngine;
   scheduler?: SchedulerService;
   webhookService?: WebhookService;
+  runtimePool?: BotRuntimePool;
+  drainer?: GatewayDrainer;
+  watchdogService?: WatchdogService;
+  delegationBridge?: DelegationControlBridge;
+  resolveActiveTurnContext?: (chatKey: string) => ActiveTurnContext | null;
+  listPendingInteractions?: () => PendingInteractionSummary[];
+  onRespondInteraction?: (
+    interactionId: string,
+    payload: RespondInteractionPayload,
+  ) => Promise<RespondInteractionResult>;
+  onCancelTask?: (botId: string, taskId: string) => Promise<boolean> | boolean;
+  onDrainShutdown?: () => Promise<void> | void;
   fetchUsage?: () => Promise<AgyUsageResult>;
   onReloadChannels?: (botId?: string) => Promise<{ started: string[]; stopped: string[] }>;
   allowedHosts?: string[];
+}
+
+const VALID_TASK_KINDS = new Set<TaskKind>(['im_turn', 'cron', 'webhook', 'delegation']);
+const VALID_TASK_STATUSES = new Set<TaskStatus>([
+  'queued',
+  'running',
+  'succeeded',
+  'failed',
+  'cancelled',
+  'interrupted',
+]);
+const ACTIVE_TASK_STATUSES = new Set<TaskStatus>(['queued', 'running']);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function mergeEntrypointModels(
+  current: BotConfig['runtime']['entrypointModels'],
+  patch: unknown,
+): BotConfig['runtime']['entrypointModels'] {
+  if (!isPlainObject(patch)) return current;
+  const next: Record<string, string | undefined> = { ...current };
+  for (const key of ['chat', 'cron', 'webhook', 'delegation'] as const) {
+    if (!(key in patch)) continue;
+    const raw = patch[key];
+    if (raw === null || raw === undefined) {
+      delete next[key];
+    } else if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed) next[key] = trimmed;
+      else delete next[key];
+    } else {
+      next[key] = raw as string;
+    }
+  }
+  return next;
+}
+
+function mergeRuntimePatch(
+  current: BotConfig['runtime'],
+  patch: Record<string, unknown>,
+): BotConfig['runtime'] {
+  const next: Record<string, unknown> = { ...current };
+  if ('defaultModel' in patch) {
+    if (patch.defaultModel === null || patch.defaultModel === '') {
+      next.defaultModel = undefined;
+    } else if (typeof patch.defaultModel === 'string') {
+      next.defaultModel = patch.defaultModel.trim() || undefined;
+    } else {
+      next.defaultModel = patch.defaultModel;
+    }
+  }
+  if ('defaultEffort' in patch) {
+    if (patch.defaultEffort === null || patch.defaultEffort === '') {
+      next.defaultEffort = undefined;
+    } else {
+      next.defaultEffort = patch.defaultEffort;
+    }
+  }
+  if ('defaultMode' in patch) next.defaultMode = patch.defaultMode;
+  if ('approvalPolicy' in patch) next.approvalPolicy = patch.approvalPolicy;
+  if ('idleTimeoutMs' in patch) next.idleTimeoutMs = patch.idleTimeoutMs;
+  if ('fallbackModels' in patch) next.fallbackModels = patch.fallbackModels;
+  if ('autoFallback' in patch) {
+    next.autoFallback = isPlainObject(patch.autoFallback)
+      ? { ...current.autoFallback, ...patch.autoFallback }
+      : patch.autoFallback;
+  }
+  if ('entrypointModels' in patch) {
+    next.entrypointModels = mergeEntrypointModels(current.entrypointModels, patch.entrypointModels);
+  }
+  return next as BotConfig['runtime'];
+}
+
+function parseCronExecutionMode(value: unknown): { ok: true; value?: CronExecutionMode } | { ok: false; error: string } {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (value === 'acp' || value === 'headless') return { ok: true, value };
+  return { ok: false, error: 'Field "executionMode" must be "acp" or "headless"' };
+}
+
+function validateInternalBotId(
+  registry: BotRegistry,
+  res: ServerResponse,
+  rawBotId: string,
+  label = 'botId',
+): string | null {
+  const parsed = BotIdSchema.safeParse(rawBotId);
+  if (!parsed.success) {
+    sendJson(res, 400, {
+      error: `Invalid ${label}: ${parsed.error.issues[0]?.message ?? rawBotId}`,
+    });
+    return null;
+  }
+  if (!registry.hasBot(parsed.data)) {
+    sendJson(res, 404, { error: `Bot "${parsed.data}" not found` });
+    return null;
+  }
+  return parsed.data;
 }
 
 const MAX_BODY_BYTES = 512 * 1024;
@@ -461,6 +722,8 @@ export class ControlPlaneServer {
         sendJson(res, statusCode, { error: err instanceof Error ? err.message : String(err) });
       });
     });
+    // Disable Node's default 300s requestTimeout so long synchronous delegations are not aborted mid-flight
+    this.server.requestTimeout = 0;
 
     await new Promise<void>((resolve, reject) => {
       this.server!.once('error', reject);
@@ -651,16 +914,83 @@ export class ControlPlaneServer {
     }
 
     if (path === '/api/v1/status' && method === 'GET') {
-      const bots = registry.listBots().map((b) => ({
-        id: b.id,
-        name: b.name,
-        channels: this.options.channelManager.listByBot(b.id).map((c) => ({
-          id: c.channelId,
-          type: c.type,
-          ...c.getStatus(),
-        })),
-      }));
-      sendJson(res, 200, { bots });
+      const botList = registry.listBots();
+      let activeTasksCount = 0;
+      const bots = botList.map((b) => {
+        activeTasksCount += this.options.sessionStore
+          .getStore(b.id)
+          .listTaskRuns({ activeOnly: true, limit: 200 }).length;
+        return {
+          id: b.id,
+          name: b.name,
+          channels: this.options.channelManager.listByBot(b.id).map((c) => ({
+            id: c.channelId,
+            type: c.type,
+            ...c.getStatus(),
+          })),
+        };
+      });
+      const watchdogStatus = this.options.watchdogService?.getStatus() ?? null;
+      sendJson(res, 200, {
+        bots,
+        drainState: this.options.drainer?.getState() ?? 'running',
+        activeTasksCount,
+        pool: this.options.runtimePool?.getPoolStatus() ?? [],
+        watchdog: watchdogStatus
+          ? {
+              enabled: watchdogStatus.enabled,
+              running: watchdogStatus.running,
+              activeFindingsCount: watchdogStatus.activeFindings.length,
+              lastCheckAt: watchdogStatus.lastCheckAt,
+            }
+          : {
+              enabled: false,
+              running: false,
+              activeFindingsCount: 0,
+              lastCheckAt: null,
+            },
+      });
+      return;
+    }
+
+    if (path === '/api/v1/watchdog' && method === 'GET') {
+      sendJson(res, 200, {
+        watchdog: this.options.watchdogService?.getStatus() ?? null,
+        pool: this.options.runtimePool?.getPoolStatus() ?? [],
+        drainState: this.options.drainer?.getState() ?? 'running',
+        activeDrainTasks: this.options.drainer?.getActiveLabels() ?? [],
+      });
+      return;
+    }
+
+    if (path === '/api/v1/drain' && method === 'POST') {
+      const body = await readJsonBody(req);
+      let timeoutMs = 30_000;
+      if (body.timeoutMs !== undefined) {
+        const parsed = Number(body.timeoutMs);
+        if (!Number.isFinite(parsed) || parsed < 0) {
+          sendJson(res, 400, { error: 'Field "timeoutMs" must be a non-negative finite number' });
+          return;
+        }
+        timeoutMs = Math.min(300_000, parsed);
+      }
+      const result = this.options.drainer
+        ? await this.options.drainer.beginDrain(timeoutMs)
+        : { drained: true, remaining: [], durationMs: 0 };
+      const state = this.options.drainer?.getState() ?? 'running';
+      sendJson(res, 200, { ok: true, ...result, state });
+      if (body.shutdown === true && this.options.onDrainShutdown) {
+        const shutdownFn = this.options.onDrainShutdown;
+        const timer = setTimeout(() => {
+          void Promise.resolve(shutdownFn()).catch((err) => {
+            this.appendLog(
+              `[drain] shutdown callback failed: ${err instanceof Error ? err.message : String(err)}`,
+              { level: 'error', source: 'drain' },
+            );
+          });
+        }, 50);
+        timer.unref?.();
+      }
       return;
     }
 
@@ -671,6 +1001,67 @@ export class ControlPlaneServer {
 
     if (path === '/api/v1/pool/mcp' && method === 'GET') {
       sendJson(res, 200, { servers: Object.keys(pool.listMcpServers()) });
+      return;
+    }
+
+    if (path === '/api/v1/delegations/graph' && method === 'GET') {
+      const allBots = registry.listBots();
+      const bots = allBots.map((b) => ({
+        id: b.id,
+        name: b.name,
+        description: b.description,
+        delegation: b.delegation,
+      }));
+      const edges: Array<{ from: string; to: string }> = [];
+      for (const b of allBots) {
+        if (!b.delegation.enabled) continue;
+        const seen = new Set<string>();
+        for (const target of b.delegation.allowedTargets) {
+          if (seen.has(target)) continue;
+          seen.add(target);
+          edges.push({ from: b.id, to: target });
+        }
+      }
+      sendJson(res, 200, {
+        bots,
+        edges,
+        active: this.options.delegationBridge?.listActiveDelegations() ?? [],
+        pendingInteractions: this.options.listPendingInteractions?.() ?? [],
+      });
+      return;
+    }
+
+    const interactionRespondMatch = /^\/api\/v1\/interactions\/([^/]+)\/respond$/.exec(path);
+    if (interactionRespondMatch && method === 'POST') {
+      if (!this.options.onRespondInteraction) {
+        sendJson(res, 503, { error: 'Interaction response handler is not configured' });
+        return;
+      }
+      let interactionId = interactionRespondMatch[1];
+      try {
+        interactionId = decodeURIComponent(interactionId);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid URL-encoded interactionId' });
+        return;
+      }
+      const payload = RespondInteractionBodySchema.parse(await readJsonBody(req));
+      const outcome = await this.options.onRespondInteraction(interactionId, payload);
+      if (!outcome.ok) {
+        const errMsg = outcome.error ?? 'Interaction not found';
+        const status =
+          !outcome.error || /not found|missing|unknown|expired/i.test(errMsg)
+            ? 404
+            : /already|resolved|conflict/i.test(errMsg)
+              ? 409
+              : 400;
+        sendJson(res, status, { ok: false, error: errMsg });
+        return;
+      }
+      this.emitEvent({
+        type: 'interaction_responded',
+        data: { interactionId, decision: payload.decision ?? null },
+      });
+      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -701,21 +1092,158 @@ export class ControlPlaneServer {
       }
 
       if (!sub && method === 'PATCH') {
+        if (!registry.hasBot(botId)) {
+          sendJson(res, 404, { error: `Bot "${botId}" not found` });
+          return;
+        }
         const body = await readJsonBody(req);
-        const runtimePatch = (body.runtime ?? {}) as Record<string, unknown>;
-        const evolutionPatch = (body.evolution ?? {}) as Record<string, unknown>;
-        const hindsightPatch = (body.hindsight ?? {}) as Record<string, unknown>;
+        const runtimePatch = isPlainObject(body.runtime) ? body.runtime : {};
+        const evolutionPatch = isPlainObject(body.evolution) ? body.evolution : {};
+        const hindsightPatch: Record<string, unknown> = isPlainObject(body.hindsight)
+          ? { ...body.hindsight }
+          : {};
+        const delegationPatch = isPlainObject(body.delegation) ? body.delegation : {};
+        let pendingHindsightSecret: { envKey: string; value: string } | null = null;
+        if ('apiKey' in hindsightPatch) {
+          if (hindsightPatch.apiKey === null) {
+            hindsightPatch.apiKey = undefined;
+          } else if (typeof hindsightPatch.apiKey === 'string') {
+            const trimmed = hindsightPatch.apiKey.trim();
+            if (!trimmed || trimmed === '***') {
+              delete hindsightPatch.apiKey;
+            } else if (!trimmed.startsWith('env:')) {
+              const envKey = `AGY_BOT_HINDSIGHT_KEY_${botId.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+              pendingHindsightSecret = { envKey, value: trimmed };
+              hindsightPatch.apiKey = `env:${envKey}`;
+            } else {
+              hindsightPatch.apiKey = trimmed;
+            }
+          }
+        }
         const updated = await this.withWriteLock(`bot:${botId}`, () =>
-          registry.updateBot(botId, (bot) => ({
-            ...bot,
-            ...(typeof body.name === 'string' ? { name: body.name } : {}),
-            ...(typeof body.description === 'string' ? { description: body.description } : {}),
-            runtime: { ...bot.runtime, ...runtimePatch },
-            evolution: { ...bot.evolution, ...evolutionPatch },
-            hindsight: { ...bot.hindsight, ...hindsightPatch },
-          })),
+          registry.updateBot(botId, (bot) => {
+            const parsed = BotConfigSchema.parse({
+              ...bot,
+              ...(typeof body.name === 'string' ? { name: body.name } : {}),
+              ...(typeof body.description === 'string' ? { description: body.description } : {}),
+              runtime: mergeRuntimePatch(bot.runtime, runtimePatch),
+              evolution: { ...bot.evolution, ...evolutionPatch },
+              hindsight: { ...bot.hindsight, ...hindsightPatch },
+              delegation: { ...bot.delegation, ...delegationPatch },
+            });
+            if (pendingHindsightSecret) {
+              upsertHomeEnvSecret(
+                pendingHindsightSecret.envKey,
+                pendingHindsightSecret.value,
+                this.options.customHome,
+              );
+            }
+            return parsed;
+          }),
         );
         sendJson(res, 200, { bot: redactBotForApi(updated) });
+        return;
+      }
+
+      if (sub === 'delegate' && method === 'POST') {
+        if (!this.options.delegationBridge) {
+          sendJson(res, 503, { error: 'Delegation bridge is not available' });
+          return;
+        }
+        if (!registry.hasBot(botId)) {
+          sendJson(res, 404, { error: `Bot "${botId}" not found` });
+          return;
+        }
+        const parsed = DelegationRunBodySchema.parse(await readJsonBody(req));
+        try {
+          const result = await this.options.delegationBridge.delegate({
+            ...parsed,
+            sourceBotId: botId,
+            sourceChatKey: parsed.sourceChatKey ?? `control-plane:${botId}`,
+          });
+          sendJson(res, 200, { ok: true, result });
+        } catch (err) {
+          sendJson(res, mapDelegationErrorStatus(err), {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      if (sub === 'tasks' && method === 'GET') {
+        if (!registry.hasBot(botId)) {
+          sendJson(res, 404, { error: `Bot "${botId}" not found` });
+          return;
+        }
+        const rawStatus = (url.searchParams.get('status') ?? '').trim();
+        let status: TaskStatus | TaskStatus[] | undefined;
+        if (rawStatus) {
+          const parts = rawStatus
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          for (const s of parts) {
+            if (!VALID_TASK_STATUSES.has(s as TaskStatus)) {
+              sendJson(res, 400, { error: `Invalid task status filter: "${s}"` });
+              return;
+            }
+          }
+          status = parts.length === 1 ? (parts[0] as TaskStatus) : (parts as TaskStatus[]);
+        }
+        const rawKind = (url.searchParams.get('kind') ?? '').trim();
+        let kind: TaskKind | undefined;
+        if (rawKind) {
+          if (!VALID_TASK_KINDS.has(rawKind as TaskKind)) {
+            sendJson(res, 400, { error: `Invalid task kind filter: "${rawKind}"` });
+            return;
+          }
+          kind = rawKind as TaskKind;
+        }
+        const rawActiveOnly = url.searchParams.get('activeOnly');
+        const activeOnly =
+          rawActiveOnly === 'true' ? true : rawActiveOnly === 'false' ? false : undefined;
+        const limitParam = Number(url.searchParams.get('limit') ?? 50);
+        const limit = Number.isFinite(limitParam)
+          ? Math.min(500, Math.max(1, Math.trunc(limitParam)))
+          : 50;
+        const tasks = this.options.sessionStore
+          .getStore(botId)
+          .listTaskRuns({ status, kind, activeOnly, limit });
+        sendJson(res, 200, { tasks });
+        return;
+      }
+
+      const taskCancelMatch = /^tasks\/([^/]+)\/cancel$/.exec(sub);
+      if (taskCancelMatch && method === 'POST') {
+        if (!registry.hasBot(botId)) {
+          sendJson(res, 404, { error: `Bot "${botId}" not found` });
+          return;
+        }
+        let taskId = taskCancelMatch[1];
+        try {
+          taskId = decodeURIComponent(taskId);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid URL-encoded taskId' });
+          return;
+        }
+        let cancelled = Boolean(await this.options.onCancelTask?.(botId, taskId));
+        const store = this.options.sessionStore.getStore(botId);
+        let task = store.getTaskRun(taskId);
+        if (!cancelled && task && ACTIVE_TASK_STATUSES.has(task.status)) {
+          task = store.finishTaskRun(taskId, {
+            status: 'cancelled',
+            errorMessage: 'Cancelled via Control Plane',
+          });
+          cancelled = Boolean(task);
+        }
+        if (cancelled) {
+          this.emitEvent({ type: 'task_cancelled', data: { botId, taskId } });
+        }
+        if (!cancelled && !task) {
+          sendJson(res, 404, { ok: false, cancelled: false, task: null, error: 'Task not found' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, cancelled, task });
         return;
       }
 
@@ -1052,11 +1580,17 @@ export class ControlPlaneServer {
           return;
         }
         const body = await readJsonBody(req);
+        const execMode = parseCronExecutionMode(body.executionMode);
+        if (!execMode.ok) {
+          sendJson(res, 400, { error: execMode.error });
+          return;
+        }
         const created = this.options.scheduler.createJob(botId, {
           name: typeof body.name === 'string' ? body.name : undefined,
           schedule: String(body.schedule ?? ''),
           timezone: typeof body.timezone === 'string' ? body.timezone : 'auto',
           jobType: (typeof body.jobType === 'string' ? body.jobType : 'prompt') as CronJobType,
+          ...(execMode.value !== undefined ? { executionMode: execMode.value } : {}),
           prompt: String(body.prompt ?? ''),
           model: typeof body.model === 'string' ? body.model : null,
           preflightCmd: typeof body.preflightCmd === 'string' ? body.preflightCmd : null,
@@ -1108,6 +1642,14 @@ export class ControlPlaneServer {
         if (typeof body.schedule === 'string') patch.schedule = body.schedule;
         if (typeof body.timezone === 'string') patch.timezone = body.timezone;
         if (typeof body.jobType === 'string') patch.jobType = body.jobType as CronJobType;
+        if ('executionMode' in body && body.executionMode !== undefined) {
+          const execMode = parseCronExecutionMode(body.executionMode);
+          if (!execMode.ok) {
+            sendJson(res, 400, { error: execMode.error });
+            return;
+          }
+          patch.executionMode = execMode.value;
+        }
         if (typeof body.prompt === 'string') patch.prompt = body.prompt;
         if (body.model === null || typeof body.model === 'string') patch.model = body.model;
         if (body.preflightCmd === null || typeof body.preflightCmd === 'string') {
@@ -1184,6 +1726,134 @@ export class ControlPlaneServer {
       }
       const result = await this.options.onReloadChannels(botId);
       sendJson(res, 200, result);
+      return;
+    }
+
+    if (path === '/api/v1/internal/delegations/targets' && method === 'GET') {
+      if (!this.options.delegationBridge) {
+        sendJson(res, 503, { error: 'Delegation bridge is not available' });
+        return;
+      }
+      const rawBotId = (url.searchParams.get('botId') ?? '').trim();
+      if (!rawBotId) {
+        sendJson(res, 400, { error: 'Query parameter "botId" is required' });
+        return;
+      }
+      const botId = validateInternalBotId(registry, res, rawBotId, 'botId');
+      if (!botId) return;
+      try {
+        const targets = this.options.delegationBridge.listAllowedTargets(botId);
+        sendJson(res, 200, { targets });
+      } catch (err) {
+        sendJson(res, mapDelegationErrorStatus(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    if (path === '/api/v1/internal/delegations/run' && method === 'POST') {
+      if (!this.options.delegationBridge) {
+        sendJson(res, 503, { error: 'Delegation bridge is not available' });
+        return;
+      }
+      const parsed = DelegationRunBodySchema.parse(await readJsonBody(req));
+      if (!parsed.sourceBotId) {
+        sendJson(res, 400, { error: 'Field "sourceBotId" is required' });
+        return;
+      }
+      const sourceBotId = validateInternalBotId(registry, res, parsed.sourceBotId, 'sourceBotId');
+      if (!sourceBotId) return;
+      const targetBotId = validateInternalBotId(registry, res, parsed.targetBotId, 'targetBotId');
+      if (!targetBotId) return;
+
+      const reqPayload: DelegationRunRequest = {
+        ...parsed,
+        sourceBotId,
+        targetBotId,
+      };
+      if (parsed.sourceChatKey && !parsed.sourceChatKey.startsWith('delegation:')) {
+        const live = this.options.resolveActiveTurnContext?.(parsed.sourceChatKey) ?? null;
+        if (live && (!live.botId || live.botId === sourceBotId)) {
+          if ('parentTaskId' in live) reqPayload.parentTaskId = live.parentTaskId;
+          if ('callChain' in live) reqPayload.callChain = live.callChain;
+          if ('originChannelId' in live) reqPayload.originChannelId = live.originChannelId;
+          if ('originChatId' in live) reqPayload.originChatId = live.originChatId;
+          if ('originChatType' in live) reqPayload.originChatType = live.originChatType;
+          if ('originUserId' in live) reqPayload.originUserId = live.originUserId;
+        }
+      }
+      try {
+        const result = await this.options.delegationBridge.delegate(reqPayload);
+        sendJson(res, 200, { ok: true, result });
+      } catch (err) {
+        sendJson(res, mapDelegationErrorStatus(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    const internalDelCancelMatch = /^\/api\/v1\/internal\/delegations\/tasks\/([^/]+)\/cancel$/.exec(path);
+    if (internalDelCancelMatch && method === 'POST') {
+      if (!this.options.delegationBridge) {
+        sendJson(res, 503, { error: 'Delegation bridge is not available' });
+        return;
+      }
+      let taskId = internalDelCancelMatch[1];
+      try {
+        taskId = decodeURIComponent(taskId);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid URL-encoded taskId' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const rawBotId = typeof body.botId === 'string' ? body.botId.trim() : '';
+      if (!rawBotId) {
+        sendJson(res, 400, { error: 'Field "botId" is required' });
+        return;
+      }
+      const botId = validateInternalBotId(registry, res, rawBotId, 'botId');
+      if (!botId) return;
+      try {
+        const cancelled = await this.options.delegationBridge.cancelTask(botId, taskId);
+        sendJson(res, 200, { ok: true, cancelled });
+      } catch (err) {
+        sendJson(res, mapDelegationErrorStatus(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    const internalDelTaskMatch = /^\/api\/v1\/internal\/delegations\/tasks\/([^/]+)$/.exec(path);
+    if (internalDelTaskMatch && method === 'GET') {
+      if (!this.options.delegationBridge) {
+        sendJson(res, 503, { error: 'Delegation bridge is not available' });
+        return;
+      }
+      let taskId = internalDelTaskMatch[1];
+      try {
+        taskId = decodeURIComponent(taskId);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid URL-encoded taskId' });
+        return;
+      }
+      const rawBotId = (url.searchParams.get('botId') ?? '').trim();
+      if (!rawBotId) {
+        sendJson(res, 400, { error: 'Query parameter "botId" is required' });
+        return;
+      }
+      const botId = validateInternalBotId(registry, res, rawBotId, 'botId');
+      if (!botId) return;
+      try {
+        const task = this.options.delegationBridge.getTaskStatus(botId, taskId);
+        sendJson(res, 200, { ok: true, task });
+      } catch (err) {
+        sendJson(res, mapDelegationErrorStatus(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
       return;
     }
 
