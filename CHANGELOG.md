@@ -2,13 +2,14 @@
 
 All notable changes to `agy-bot` (`HateYouLittle/agy-bot`) are documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2027-01-02
 
 ### Added — v0.3 Stability, Routing & Modular Architecture
 - **ACP Runtime Kernel**: Idle process reaping (`runtime.idleTimeoutMs`), unexpected-exit crash-loop tracking with cooldowns, single-flight startup, per-session permission/question handler routing (`AcpClient.registerSessionHandlers`), and graceful `GatewayDrainer` (`SIGINT`/`SIGTERM` 60s drain with second-signal immediate exit).
 - **Model Fallback Router (`ModelRouter`)**: Quota-threshold initial routing (`runtime.autoFallback.onQuotaBelowPct`), entrypoint overrides (`chat`/`cron`/`webhook`/`delegation`), and automatic pre-side-effect retry on `429`/quota/`5xx`/timeout errors without clobbering persisted `session.model`.
 - **SQLite Task Ledger & Watchdog**: Pure standard SQLite `task_runs` table (Node 22.14 portable, no FTS5) tracking IM turns, cron, webhook, and delegation runs with boot/shutdown interruption recovery, plus `WatchdogService` monitoring channel disconnects, ACP crash loops, auth failures, and Hindsight outages with cross-bot healthy channel alert fallback.
 - **Ephemeral Background ACP Runners**: Cron jobs and external webhooks now support `executionMode: 'acp' | 'headless'` (default `'acp'` with backward-compatible `'headless'` fallback obeying `--mode accept-edits --dangerously-skip-permissions`), `[NO_ALERT]` suppression, artifact delivery, drain gating (`503` on webhooks before dedup), and active cancellation.
+- **Webhook Zero-Token Sender Filtering (`87323c5`)**: Added `ignoreSenders` zero-token pre-filtering and `{{sender}}` template variable for external webhooks (e.g. skipping self-authored GitHub events before invoking AI).
 - **Operator Controls & Modularization**: Added `/tasks [active|recent|cancel]`, `/model fallback`, Control Plane `/tasks`, `/watchdog`, `/drain`, `PATCH /api/v1/bots/:id`, CLI `tasks` & `service safe-restart`, and split `dashboard-html.ts` into zero-build `src/api/console/*` modules with hardened XSS escaping.
 
 ### Added — v0.4 Multi-Bot Collaboration & Delegation
@@ -16,6 +17,15 @@ All notable changes to `agy-bot` (`HateYouLittle/agy-bot`) are documented in thi
 - **Shared `InteractionBridge` & Live Approval Proxying**: Sub-bot tool approvals and questions proxy cleanly to the origin IM chat with caller attribution and fail-closed `originUserId` operator checks, and can also be resolved via Control Plane `POST /api/v1/interactions/:id/respond`.
 - **Conditional MCP Delegation Tools & Context Propagation**: Conditionally registers `bot_list`, `bot_delegate`, `bot_task_status`, and `bot_task_cancel` in `hermes-memory` MCP only when delegation is enabled with non-empty `allowedTargets`, propagating `AGY_BOT_CALL_CHAIN`, `AGY_BOT_PARENT_TASK_ID`, and `AGY_BOT_ORIGIN_*` across live IM turns and nested delegation chains.
 - **Slash Commands, Console Panel & CLI**: Added `/ask <botId> [--async] [--continue] <task>`, cycle-safe parent-child `/tasks` tree, modular `src/semantic/commands/*`, Control Plane delegation/graph/interaction endpoints, Console `🤝 协作委派` tab, and CLI `bot delegation show|set` & `delegate`.
+
+### Fixed & Security Hardening
+- **Reverse-Proxied Webhooks (`63a602c`)**: Wired `controlPlane.allowedHosts` so trusted reverse-proxy hosts pass Host validation while preserving `403` DNS Rebinding protection for unknown hosts.
+- **Headless CLI Flag Hygiene (`f774ce2`)**: Dropped ACP-only isolation flags (`--gemini-dir`, `--include-default-customizations`) from `agy -p` and `agy usage` invocations.
+- **Cross-Model Audit & Runtime Hardening (`0ebd67d`, `2594d89`, `52b8889`, `81f79a7`, `a2c339a`)**: Resolved findings across two review passes including `kimi-k3.2-flash` cross-model audit — `AcpClient` stdout overflow cleanup, deduplicated `BotRuntimePool.stopClientOnce`, sync-only SQLite transaction enforcement, serialized `forceNew` session resets, strict offline-only CLI fallback, server-side delegation `callChain`/deadline enforcement, `botId` path traversal guards, and internal route/secret masking hardening.
+
+### Docs & CI
+- **Live Screenshots & Streaming Demo (`0d78180`)**: Added sanitized live screenshots, Feishu Card 2.0 streaming GIF, and Web Console 2.0 showcase to `README.md` and `README.zh-CN.md`.
+- **Trusted Publishing (`614a60b`)**: Switched GitHub Actions release workflow to npm Trusted Publishing (OIDC) with provenance.
 
 ## [0.2.1] - 2026-12-30
 

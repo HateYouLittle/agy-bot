@@ -1,6 +1,6 @@
 {
   "name": "agy-bot",
-  "version": "0.2.1",
+  "version": "0.4.0",
   "description": "Multi-bot, multi-channel, self-evolving IM agent platform built on official Antigravity CLI (agy acp)",
   "license": "MIT",
   "type": "module",
